@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "ChatForge backend — Hono + zod-openapi + Drizzle, RBAC admin, E2E chat relay.",
+  "description": "ChatForge backend \u2014 Hono + zod-openapi + Drizzle, RBAC admin, E2E chat relay.",
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "start": "tsx src/server.ts",
@@ -23,6 +23,7 @@
     "@hono/node-server": "^2.1.7",
     "@hono/zod-openapi": "^1.6.3",
     "@logto/node": "^3.1.11",
+    "@robyrew/astro-logto": "github:RobyRew/astro-logto#v0.2.0",
     "drizzle-orm": "^0.45.4",
     "hono": "^4.13.18",
     "pg": "^8.23.1",

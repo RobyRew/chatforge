@@ -65,7 +65,8 @@ authModule.get('/callback', async (c) => {
     const client = await makeLogtoClient(sid, () => {});
     await client.handleSignInCallback(callbackUrl);
     const { claims } = await client.getContext();
-    if (claims) await ensureAppUser(claims as LogtoIdClaims); // create the local user row now
+    // Create or refresh the local row now; the fresh ID token carries the current handle.
+    if (claims) await ensureAppUser(claims as LogtoIdClaims, { fromSignIn: true });
   } catch (err) {
     // eslint-disable-next-line no-console
     console.error('[auth/callback] sign-in failed:', err instanceof Error ? err.message : err);

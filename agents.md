@@ -720,6 +720,35 @@ with "no 'test' run that passed or failed". Tags v0.1.0–v0.3.1 predate the job
 refuse them; ChatForge already pins v0.3.1.
 **Status:** Accepted.
 
+## ADR-0036 — The handle is the Logto username, chosen at RobyRew ID (2026-11-17) · Accepted
+
+**Amends** the account work recorded under "Account: profile + unique username" (handles chosen in
+ChatForge's own settings).
+**Context:** each RobyRew app kept its own handle: ChatForge `[a-z0-9_]{3,20}` with free renames and no
+memory of old names, MapSwitch `[a-z0-9_-]{3,30}` with aliases, and a new archive app read Logto's
+username. One person could be `@robyrew` in one app and `@robyrew2` in another (production on
+2026-11-17 had exactly that), and nothing stopped someone else from taking a handle an app had just
+released.
+**Decision:**
+- The handle is the Logto `username`; RobyRew ID (`id.robyrew.com`, repo RobyRew/robyrew-id) is the
+  only place it is chosen or changed (rule `^[a-z_][a-z0-9_]{2,19}$`, reserved words, 30-day
+  cooldown, old handles reserved for their owner). The rule comes from the published package
+  `@robyrew/astro-logto/handle`, not a copy.
+- ChatForge copies it into `user.username`: from the fresh ID token in the sign-in callback, and from
+  the signed `User.Data.Updated` webhook (`/api/hooks/logto`, `@robyrew/astro-logto/webhook`). A
+  Logto username that breaks the rule is stored as null.
+- `POST /api/me/profile` no longer accepts a handle; Settings shows it read-only with a link to
+  RobyRew ID.
+- A row that still holds an incoming handle is cleared in the same transaction (Logto has already
+  given the name to someone else); both users get a `profile` frame.
+
+**Consequences:** handles change only through Logto, so ChatForge's copy can lag when a webhook is
+missed (Logto retries a 5xx three times); the next sign-in corrects it. ChatForge's avatars stay its
+own private Garage objects; the Logto `picture` is not used here. Deploying this needs the existing
+handles reconciled with Logto first (RobyRew ID's migration report): on 2026-11-17 two rows here held
+`robyrew` and `robyrew2` the other way round from Logto.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.

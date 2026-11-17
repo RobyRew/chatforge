@@ -8,6 +8,8 @@ export interface Env {
   logtoAppId: string;
   /** Logto Application secret. Server-side only; never sent to the browser. */
   logtoAppSecret: string;
+  /** Signing key of ChatForge's Logto webhook (POST /api/hooks/logto). Empty = the route answers 503. */
+  logtoWebhookSigningKey: string;
   /** Public origin used to build OIDC redirect URIs (behind Traefik, TLS is terminated upstream). */
   appBaseUrl: string;
   /** First-run owner: the user who first signs in with this email is granted the 'owner' role (once). */
@@ -40,6 +42,7 @@ export function loadEnv(): Env {
     logtoEndpoint: (process.env.LOGTO_ENDPOINT ?? 'https://auth.robyrew.com').replace(/\/+$/, ''),
     logtoAppId: process.env.LOGTO_APP_ID ?? '',
     logtoAppSecret: process.env.LOGTO_APP_SECRET ?? '',
+    logtoWebhookSigningKey: process.env.LOGTO_WEBHOOK_SIGNING_KEY ?? '',
     appBaseUrl: (process.env.APP_BASE_URL ?? corsOrigin).replace(/\/+$/, ''),
     s3: {
       endpoint: (process.env.S3_ENDPOINT ?? 'http://garage:3900').replace(/\/+$/, ''),

@@ -43,6 +43,25 @@ The SPA never calls these via fetch — they are **top-level navigations** (`win
 - **Session store**: `logto_sessions` (Postgres) holds the `@logto/node` client state per `cf_sid`;
   pruned by TTL on each sign-in. See `apps/api/src/auth/logto.ts`.
 
+## Handles come from Logto
+
+The `@handle` is the Logto `username`, chosen and changed only at RobyRew ID
+(`https://id.robyrew.com`), shared by every RobyRew app. ChatForge stores a copy in
+`user.username` and no longer edits it (`POST /api/me/profile` ignores `username`; Settings shows
+it read-only with a link to RobyRew ID).
+
+- **Rule:** `^[a-z_][a-z0-9_]{2,19}$` from `@robyrew/astro-logto/handle` (`handleFromClaims`). A
+  Logto username that breaks it (Logto's own sign-up form allows capitals) is stored as null.
+- **Copied at sign-in:** the callback passes the fresh ID token's `username` claim to
+  `applyLogtoHandle` (`auth/logto.ts`). Other requests do not copy it: the session's claims date
+  from sign-in and would undo a newer handle written by the webhook.
+- **Copied on change:** Logto POSTs `User.Data.Updated` to `/api/hooks/logto`; the signature
+  (`logto-signature-sha-256`) is checked by `@robyrew/astro-logto/webhook` with
+  `LOGTO_WEBHOOK_SIGNING_KEY`. A 500 makes Logto retry.
+- **Uniqueness:** Logto keeps usernames unique, so a row that still holds the incoming handle is
+  someone who renamed since; `applyLogtoHandle` clears it in the same transaction, and both users get
+  a live `profile` frame.
+
 ## Config
 
 | Env (API) | Meaning |

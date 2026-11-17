@@ -5,6 +5,9 @@ import { Icon } from '../../../ui/Icon';
 import { Card, ErrorText } from '../../../ui/kit';
 import { Avatar } from '../../chat/Avatar';
 
+/** Where the handle is chosen: it is the Logto username, shared by every RobyRew app. */
+const ROBYREW_ID_URL = 'https://id.robyrew.com';
+
 export function ProfileCard({ me, onSaved }: { me: Me; onSaved: () => Promise<void> }): ReactNode {
   const [p, setP] = useState<Profile>({ name: me.name ?? '', username: me.username, image: null, bio: null, about: null, statusEmoji: null, statusText: null });
   const [busy, setBusy] = useState(false);
@@ -46,7 +49,6 @@ export function ProfileCard({ me, onSaved }: { me: Me; onSaved: () => Promise<vo
     try {
       await api.updateProfile({
         name: p.name.trim() || undefined,
-        username: p.username?.trim() || undefined,
         image: p.image,
         bio: p.bio,
         about: p.about,
@@ -117,15 +119,24 @@ export function ProfileCard({ me, onSaved }: { me: Me; onSaved: () => Promise<vo
               <span className="rw-label">Display name</span>
               <input className="rw-field" value={p.name} onChange={(e) => set({ name: e.target.value })} placeholder="Your name" />
             </label>
-            <label className="cf-form__field">
-              <span className="rw-label">Username</span>
+            <div className="cf-form__field">
+              <span className="rw-label" id="cf-handle-label">
+                Handle
+              </span>
               <span className="rw-field-wrap">
                 <span className="rw-field-icon" aria-hidden="true">
                   @
                 </span>
-                <input className="rw-field" value={p.username ?? ''} onChange={(e) => set({ username: e.target.value.toLowerCase() })} placeholder="a–z, 0–9, _" />
+                <input className="rw-field" value={p.username ?? ''} readOnly aria-labelledby="cf-handle-label" aria-describedby="cf-handle-hint" placeholder="not chosen yet" />
               </span>
-            </label>
+              <span className="rw-hint" id="cf-handle-hint">
+                One handle for every RobyRew app.{' '}
+                <a href={ROBYREW_ID_URL} target="_blank" rel="noopener">
+                  {p.username ? 'Change it at RobyRew ID' : 'Choose it at RobyRew ID'}
+                </a>
+                .
+              </span>
+            </div>
           </div>
           <div className="cf-form__grid cf-form__grid--status">
             <label className="cf-form__field">

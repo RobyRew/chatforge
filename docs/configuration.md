@@ -31,6 +31,7 @@ without a backend; authenticated features still require a separately configured 
 | `LOGTO_ENDPOINT` | yes | Logto issuer base, e.g. `https://auth.robyrew.com` |
 | `LOGTO_APP_ID` | yes | The **Traditional Web** application's id, from the Logto console |
 | `LOGTO_APP_SECRET` | yes | Its secret. Server-side only — it never reaches the browser |
+| `LOGTO_WEBHOOK_SIGNING_KEY` | for handles | Signing key of ChatForge's Logto webhook (`https://chat.robyrew.com/api/hooks/logto`, event `User.Data.Updated`). Empty: the route answers 503 and handles change only at the next sign-in |
 | `APP_BASE_URL` | yes | Public origin, e.g. `https://chat.robyrew.com`. Builds the OIDC redirect URIs. **No trailing slash** |
 | `CORS_ORIGIN` | yes | The web origin allowed to call the API with credentials. Normally identical to `APP_BASE_URL` |
 | `ADMIN_EMAIL` | first run | The first person to sign in with this email is granted `owner`, once. Inert afterwards |

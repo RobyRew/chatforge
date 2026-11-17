@@ -62,6 +62,8 @@ services:
       LOGTO_ENDPOINT: ${LOGTO_ENDPOINT:?required}
       LOGTO_APP_ID: ${LOGTO_APP_ID:?required}
       LOGTO_APP_SECRET: ${LOGTO_APP_SECRET:?required}
+      # Signing key of ChatForge's Logto webhook (POST /api/hooks/logto); empty = route answers 503.
+      LOGTO_WEBHOOK_SIGNING_KEY: ${LOGTO_WEBHOOK_SIGNING_KEY:-}
       APP_BASE_URL: ${APP_BASE_URL:?required}
       CORS_ORIGIN: ${CORS_ORIGIN:?required}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}

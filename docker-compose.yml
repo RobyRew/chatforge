@@ -48,6 +48,7 @@ services:
       LOGTO_ENDPOINT: ${LOGTO_ENDPOINT:-https://auth.robyrew.com}
       LOGTO_APP_ID: ${LOGTO_APP_ID:-}
       LOGTO_APP_SECRET: ${LOGTO_APP_SECRET:-}
+      LOGTO_WEBHOOK_SIGNING_KEY: ${LOGTO_WEBHOOK_SIGNING_KEY:-}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:4321}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       S3_ENDPOINT: http://garage:3900

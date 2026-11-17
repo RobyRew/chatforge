@@ -8,6 +8,7 @@ import { authModule } from './modules/auth';
 import { blobsModule } from './modules/blobs';
 import { chatModule } from './modules/chat';
 import { conversionsModule } from './modules/conversions';
+import { hooksModule } from './modules/hooks';
 import { integrationsModule } from './modules/integrations';
 import { vaultModule } from './modules/vault';
 
@@ -39,6 +40,8 @@ export function createApp(): OpenAPIHono<Vars> {
   // endpoints drive the OIDC redirect dance and own the opaque `cf_sid` session cookie — tokens
   // stay server-side. See modules/auth.ts + auth/logto.ts.
   app.route('/api/auth', authModule);
+  // Logto → ChatForge: handle changes made at RobyRew ID (signed webhook, see modules/hooks.ts).
+  app.route('/api/hooks', hooksModule());
 
   // Container healthcheck (Docker HEALTHCHECK hits :8787/health directly; not exposed via /api).
   app.openapi(healthRoute, (c) => c.json({ ok: true, service: 'chatforge-api', ts: Date.now() }));

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import LogtoClient, { type LogtoConfig } from '@logto/node';
-import { eq, lt, sql } from 'drizzle-orm';
+import { handleFromClaims } from '@robyrew/astro-logto/handle';
+import { and, eq, lt, ne, sql } from 'drizzle-orm';
 import { getDb } from '../db';
 import { logtoSessions, user } from '../db/schema';
 import { loadEnv } from '../env';
@@ -146,14 +147,69 @@ export async function appUserIdForSub(sub: string): Promise<string | null> {
 }
 
 /**
- * Get-or-create the local user row for verified Logto claims. On first sign-in the email/name come
- * from the ID token (scopes openid profile email); the username is left null (the user picks a handle
- * via /api/me/profile). The first sign-in matching ADMIN_EMAIL is granted 'owner' (once).
+ * The handle is the Logto `username`, chosen at RobyRew ID (id.robyrew.com) and checked against the
+ * shared rule in @robyrew/astro-logto/handle; a Logto username that breaks the rule is stored as
+ * null. Logto keeps usernames unique, so a row here that still holds the same handle belongs to
+ * someone who has since renamed: it is cleared in the same transaction. Returns the ids whose
+ * handle changed (for the live `profile` frame), or null when no row has this Logto subject.
  */
-export async function ensureAppUser(claims: LogtoIdClaims): Promise<AppUserBase> {
+export async function applyLogtoHandle(logtoSub: string, username: unknown): Promise<string[] | null> {
+  const handle = handleFromClaims({ username });
+  return getDb().transaction(async (tx) => {
+    const rows = await tx.select({ id: user.id, username: user.username }).from(user).where(eq(user.logtoSub, logtoSub)).limit(1);
+    const row = rows[0];
+    if (!row) return null;
+    if (row.username === handle) return [];
+    const changed: string[] = [];
+    if (handle) {
+      const released = await tx
+        .update(user)
+        .set({ username: null, updatedAt: new Date() })
+        .where(and(eq(user.username, handle), ne(user.logtoSub, logtoSub)))
+        .returning({ id: user.id });
+      changed.push(...released.map((r) => r.id));
+    }
+    await tx.update(user).set({ username: handle, updatedAt: new Date() }).where(eq(user.id, row.id));
+    changed.push(row.id);
+    return changed;
+  });
+}
+
+/** Sends the live `profile` frame for users whose handle changed, to the people they chat with. */
+export async function broadcastProfiles(userIds: string[]): Promise<void> {
+  if (!userIds.length) return;
+  const { broadcastToPeers } = await import('../chat/broadcast');
+  for (const id of userIds) {
+    const rows = await getDb()
+      .select({ name: user.name, username: user.username, email: user.email, image: user.image, statusEmoji: user.statusEmoji, statusText: user.statusText })
+      .from(user)
+      .where(eq(user.id, id))
+      .limit(1);
+    const u = rows[0];
+    if (u) broadcastToPeers(id, { t: 'profile', userId: id, ...u });
+  }
+}
+
+/**
+ * Get-or-create the local user row for verified Logto claims. On first sign-in the email/name come
+ * from the ID token (scopes openid profile email). With `fromSignIn` (the callback, where the ID
+ * token was just issued) the handle is copied from the `username` claim; on other requests the
+ * session's claims date from sign-in and would undo a newer handle written by the webhook, so the
+ * row is left as it is. The first sign-in matching ADMIN_EMAIL is granted 'owner' (once).
+ */
+export async function ensureAppUser(claims: LogtoIdClaims, options: { fromSignIn?: boolean } = {}): Promise<AppUserBase> {
   const db = getDb();
   const found = await db.select().from(user).where(eq(user.logtoSub, claims.sub)).limit(1);
-  if (found[0]) return mapBase(found[0]);
+  if (found[0]) {
+    if (!options.fromSignIn) return mapBase(found[0]);
+    const changed = await applyLogtoHandle(claims.sub, claims.username);
+    if (changed?.length) {
+      await broadcastProfiles(changed).catch(() => undefined);
+      const fresh = await db.select().from(user).where(eq(user.logtoSub, claims.sub)).limit(1);
+      return mapBase(fresh[0]!);
+    }
+    return mapBase(found[0]);
+  }
 
   const email = (claims.email ?? `${claims.sub}@users.noreply.logto`).trim().toLowerCase();
   const name = claims.name ?? claims.username ?? email;
@@ -179,6 +235,9 @@ export async function ensureAppUser(claims: LogtoIdClaims): Promise<AppUserBase>
     })
     .onConflictDoNothing({ target: user.logtoSub });
 
+  // The new row takes its handle the same way an existing one does (clearing a stale holder).
+  const changed = await applyLogtoHandle(claims.sub, claims.username);
+  if (changed?.length) await broadcastProfiles(changed).catch(() => undefined);
   const rows = await db.select().from(user).where(eq(user.logtoSub, claims.sub)).limit(1);
   return mapBase(rows[0]!);
 }
