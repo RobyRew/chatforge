@@ -1,7 +1,8 @@
 import type { IncomingMessage, Server } from 'node:http';
-import { ClientFrameSchema, type ServerFrame } from '@chatforge/types';
+import { ClientFrameSchema, DEVICE_PROTOCOL_PREFIX, type ServerFrame } from '@chatforge/types';
 import { WebSocket, WebSocketServer } from 'ws';
-import { setBroadcaster, setDirectSender, setOnlineLister } from './broadcast';
+import { setBroadcaster, setDeviceDisconnector, setDirectSender, setOnlineLister } from './broadcast';
+import { authenticateDevice } from './devices';
 import { canManage, type ChatRepo } from './repo';
 
 /** Resolve a WS upgrade request to a user id (or null to reject). */
@@ -26,8 +27,23 @@ const RATE_BURST = 40; // token bucket: burst…
 const RATE_REFILL_PER_SEC = 20; // …and sustained messages/sec per socket
 
 export function createChatGateway({ server, repo, authenticate, path = '/ws' }: GatewayOptions): WebSocketServer {
-  const wss = new WebSocketServer({ server, path, maxPayload: MAX_PAYLOAD });
+  const wss = new WebSocketServer({
+    server,
+    path,
+    maxPayload: MAX_PAYLOAD,
+    // A linked device (ADR-0045) proves itself in the subprotocol `cf-device.<id>.<secret>`; the browser requires the
+    // server to echo the protocol it chose. Clients from before linked devices send none.
+    handleProtocols: (protocols) => {
+      for (const p of protocols) if (p.startsWith(DEVICE_PROTOCOL_PREFIX)) return p;
+      return false;
+    },
+  });
   const registry = new Map<string, Set<WebSocket>>();
+  /** Which device a socket belongs to; null for a client from before linked devices. */
+  const deviceOf = new WeakMap<WebSocket, string | null>();
+  setDeviceDisconnector((userId, deviceId) => {
+    for (const ws of registry.get(userId) ?? []) if (deviceOf.get(ws) === deviceId) ws.close(4401, 'device removed');
+  });
   const userIdOf = new WeakMap<WebSocket, string>();
   const buckets = new WeakMap<WebSocket, { tokens: number; last: number }>();
   const isAlive = new WeakMap<WebSocket, boolean>();
@@ -164,6 +180,24 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
         return;
       }
       const uid = userId;
+      const offered = String(req.headers['sec-websocket-protocol'] ?? '')
+        .split(',')
+        .map((x) => x.trim())
+        .find((x) => x.startsWith(DEVICE_PROTOCOL_PREFIX));
+      let deviceId: string | null = null;
+      if (offered) {
+        const device = await authenticateDevice(repo, uid, offered).catch(() => null);
+        if (!device) {
+          ws.close(4401, 'unknown or removed device');
+          return;
+        }
+        if (!device.approved) {
+          ws.close(4403, 'device not approved yet');
+          return;
+        }
+        deviceId = device.id;
+      }
+      deviceOf.set(ws, deviceId);
 
       let set = registry.get(uid);
       if (!set) {
@@ -284,7 +318,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               }
               // Disappearing messages: the conversation's timer at the time it is stored.
               const ttl = await repo.getMessageTtl(frame.conversationId);
-              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl });
+              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl, senderDevice: deviceOf.get(ws) ?? null });
               if (slowMode) await repo.touchLastSent(frame.conversationId, uid, msg.createdAt);
               for (const m of await repo.memberIds(frame.conversationId)) {
                 // In a DM, someone who blocked the sender does not get it (and listMessages leaves it out for them);
@@ -297,6 +331,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                     conversationId: msg.conversationId,
                     id: msg.id,
                     senderId: msg.senderId,
+                    ...(msg.senderDevice ? { senderDevice: msg.senderDevice } : {}),
                     seq: msg.seq,
                     ciphertext: msg.ciphertext,
                     createdAt: msg.createdAt,

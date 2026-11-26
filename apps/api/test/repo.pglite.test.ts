@@ -198,6 +198,40 @@ describe('DrizzleChatRepo on PGlite', () => {
     expect(await repo.hasAcceptedDm('u-ben', 'u-eve')).toBe(true);
   });
 
+  it('keeps linked devices, their KeyPackages, Welcomes, sender devices and add locks in SQL', async () => {
+    const d1 = await repo.registerDevice('u-eve', { name: 'Laptop', secretHash: 'h1', approved: true, linkCodeHash: null, linkExpiresAt: null });
+    const d2 = await repo.registerDevice('u-eve', { name: 'Phone', secretHash: 'h2', approved: false, linkCodeHash: 'code', linkExpiresAt: Date.now() + 60_000 });
+    expect(await repo.deviceAuth(d1.id)).toMatchObject({ userId: 'u-eve', secretHash: 'h1', approved: true, revoked: false });
+    expect(await repo.deviceAuth('not-a-uuid')).toBeNull();
+    expect(await repo.approvedDeviceIds('u-eve')).toEqual([d1.id]);
+    expect(await repo.approveDeviceByCode('u-eve', 'wrong', Date.now())).toBeNull();
+    expect(await repo.approveDeviceByCode('u-ben', 'code', Date.now())).toBeNull();
+    expect(await repo.approveDeviceByCode('u-eve', 'code', Date.now())).toBe(d2.id);
+    expect(await repo.approveDeviceByCode('u-eve', 'code', Date.now())).toBeNull(); // single use
+    await repo.publishKeyPackages('u-eve', d1.id, ['k1a', 'k1b']);
+    await repo.publishKeyPackages('u-eve', d2.id, ['k2a']);
+    expect(await repo.countKeyPackages('u-eve', d1.id)).toBe(2);
+    expect((await repo.claimDeviceKeyPackages('u-eve')).map((p) => p.keyPackage).sort()).toEqual(['k1a', 'k2a']);
+    expect(await repo.claimDeviceKeyPackages('u-eve', [d2.id])).toEqual([]);
+    expect(await repo.renameDevice('u-eve', d2.id, 'Work phone')).toBe(true);
+    const { id: conv } = await repo.createDm('u-eve', 'u-ana');
+    await repo.storeWelcome(conv, 'u-eve', 'u-ana', 'w-d2', d2.id);
+    await repo.storeWelcome(conv, 'u-eve', 'u-ana', 'w-any');
+    expect((await repo.listWelcomes('u-eve', d1.id)).map((w) => w.welcome)).toEqual(['w-any']);
+    expect((await repo.listWelcomes('u-eve', d2.id)).map((w) => w.welcome).sort()).toEqual(['w-any', 'w-d2']);
+    const msg = await repo.appendMessage(conv, 'u-eve', 'Y3Q=', { senderDevice: d1.id });
+    expect(msg.senderDevice).toBe(d1.id);
+    expect((await repo.listMessages(conv)).at(-1)!.senderDevice).toBe(d1.id);
+    expect(await repo.lockDeviceAdd(conv, d2.id)).toBe(true);
+    expect(await repo.lockDeviceAdd(conv, d2.id)).toBe(false);
+    await repo.releaseDeviceAdd(conv, d2.id);
+    expect(await repo.lockDeviceAdd(conv, d2.id)).toBe(true);
+    expect(await repo.revokeDevice('u-eve', d2.id)).toBe(true);
+    expect(await repo.revokeDevice('u-eve', d2.id)).toBe(false);
+    expect((await repo.listDevices('u-eve')).map((d) => d.name)).toEqual(['Laptop']);
+    expect(await repo.approvedDeviceIds('u-eve')).toEqual([d1.id]);
+  });
+
   it('keeps slow mode, the last-sent time and chat folders in SQL', async () => {
     const { id } = await repo.createGroup('u-cid', 'Slow', ['u-dee']);
     expect((await repo.groupMeta(id))!.slowModeSec).toBeNull();

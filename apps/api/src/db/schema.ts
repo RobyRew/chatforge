@@ -111,6 +111,8 @@ export const chatMessages = pgTable(
     senderId: text('sender_id')
       .notNull()
       .references(() => user.id),
+    /** The device that sent it; null for messages from before linked devices. */
+    senderDeviceId: uuid('sender_device_id'),
     seq: integer('seq').notNull(),
     ciphertext: text('ciphertext').notNull(), // opaque base64 (MLS in CH-3); '' once deleted
     createdAt: timestamp('created_at').notNull().defaultNow(),
@@ -372,6 +374,53 @@ export const userGrants = pgTable(
   (t) => ({ uqUserPerm: unique('user_grants_user_perm').on(t.userId, t.permission) }),
 );
 
+/**
+ * Linked devices (ADR-0045): each browser an account uses, with its own MLS keys. `approvedAt` null = waiting for a
+ * device already in use to approve it with `linkCode` (stored hashed, valid until `linkExpiresAt`). The secret is
+ * stored as a SHA-256 hash; requests present it in the x-cf-device header.
+ */
+export const chatDevices = pgTable(
+  'chat_devices',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    secretHash: text('secret_hash').notNull(),
+    approvedAt: timestamp('approved_at'),
+    revokedAt: timestamp('revoked_at'),
+    /**
+     * The account's first device, which already had conversations before linked devices: its leaves in those MLS groups
+     * carry the bare user id as identity (later leaves use `<user id>/<device id>`).
+     */
+    legacy: boolean('legacy').notNull().default(false),
+    linkCode: text('link_code'),
+    linkExpiresAt: timestamp('link_expires_at'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    lastSeenAt: timestamp('last_seen_at'),
+  },
+  (t) => ({ byUser: index('chat_devices_user_idx').on(t.userId) }),
+);
+
+/**
+ * Which device leaves have been added to which conversation's MLS group, by whom. The insert is the lock that keeps
+ * two of a person's devices from both adding a new sibling (two commits at one epoch would split the group).
+ */
+export const chatDeviceAdds = pgTable(
+  'chat_device_adds',
+  {
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => chatConversations.id, { onDelete: 'cascade' }),
+    deviceId: uuid('device_id')
+      .notNull()
+      .references(() => chatDevices.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.deviceId] }) }),
+);
+
 /** Relayed MLS Welcomes — the server forwards opaque `mls_welcome` bytes from inviter to invitee. */
 export const mlsWelcomes = pgTable(
   'mls_welcomes',
@@ -387,6 +436,8 @@ export const mlsWelcomes = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
     welcome: text('welcome').notNull(), // base64 wire-encoded mls_welcome
+    /** The device whose KeyPackage it was made for; null = any of the recipient's devices (before linked devices). */
+    recipientDeviceId: uuid('recipient_device_id').references(() => chatDevices.id, { onDelete: 'cascade' }),
     createdAt: timestamp('created_at').notNull().defaultNow(),
   },
   (t) => ({ byRecipient: index('mls_welcomes_recipient_idx').on(t.recipientId) }),

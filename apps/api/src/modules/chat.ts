@@ -1,5 +1,6 @@
-import { ChatFoldersSchema, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, StorySettingsSchema, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
+import { ChatFoldersSchema, DEVICE_HEADER, LINK_CODE_TTL_MS, MAX_DEVICES, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, StorySettingsSchema, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
+import { authenticateDevice, deviceNameFrom, linkCodeHash, newDeviceSecret, newLinkCode, sha256, type AuthedDevice } from '../chat/devices';
 import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
 
@@ -665,40 +666,164 @@ chatModule.post('/reports', requirePermission('chat:use'), async (c) => {
   return c.json({ id }, 201);
 });
 
+// ── Linked devices (ADR-0045) ────────────────────────────────────────────────
+
+/** Failed link-code attempts per user in the last 10 minutes (a code has 10^8 values; this keeps guessing out). */
+const linkFailures = new Map<string, number[]>();
+const LINK_FAILURE_LIMIT = 5;
+
+async function thisDevice(c: { req: { header: (name: string) => string | undefined } }, userId: string): Promise<AuthedDevice | null> {
+  return authenticateDevice(getChatRepo(), userId, c.req.header(DEVICE_HEADER));
+}
+
+async function tellDevicesChanged(userId: string): Promise<void> {
+  const { broadcastTo } = await import('../chat/broadcast');
+  broadcastTo(userId, { t: 'devices' });
+}
+
+/**
+ * Register this browser as a device. The account's first device is approved at once; any later one waits, showing a
+ * code, until a device already in use approves it. The secret is returned once and stored hashed.
+ */
+chatModule.post('/devices', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const repo = getChatRepo();
+  const existing = await thisDevice(c, me.id);
+  if (existing) return c.json({ device: { id: existing.id, approved: existing.approved } });
+  const body = (await c.req.json().catch(() => ({}))) as { name?: unknown; hasConversations?: unknown };
+  const name = (typeof body.name === 'string' && body.name.trim() ? body.name.trim() : deviceNameFrom(c.req.header('user-agent'))).slice(0, 60);
+  const devices = await repo.listDevices(me.id);
+  // Pending devices whose code expired make room; a full list of approved devices does not.
+  const now = Date.now();
+  if (devices.length >= MAX_DEVICES) return c.json({ error: `at most ${MAX_DEVICES} devices; remove one first` }, 409);
+  const first = (await repo.approvedDeviceIds(me.id)).length === 0;
+  const secret = newDeviceSecret();
+  const code = first ? null : newLinkCode();
+  const { id } = await repo.registerDevice(me.id, {
+    name,
+    secretHash: sha256(secret),
+    approved: first,
+    linkCodeHash: code ? linkCodeHash(me.id, code) : null,
+    linkExpiresAt: code ? now + LINK_CODE_TTL_MS : null,
+    // The first device of an account that already chatted: its existing MLS leaves carry the bare user id.
+    legacy: first && body.hasConversations === true,
+  });
+  await tellDevicesChanged(me.id);
+  return c.json({ device: { id, approved: first, name }, secret, ...(code ? { code, codeExpiresAt: now + LINK_CODE_TTL_MS } : {}) }, 201);
+});
+
+/** My devices; `current` marks the one asking. A pending device uses this to learn it was approved. */
+chatModule.get('/devices', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const current = await thisDevice(c, me.id);
+  const devices = (await getChatRepo().listDevices(me.id)).map((d) => (d.id === current?.id ? { ...d, current: true } : d));
+  return c.json({ devices });
+});
+
+/** Approve a waiting device by the code it shows. Only from a device that is already approved. */
+chatModule.post('/devices/approve', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const current = await thisDevice(c, me.id);
+  if (!current?.approved) return c.json({ error: 'approve from a device you already use' }, 403);
+  const now = Date.now();
+  const recent = (linkFailures.get(me.id) ?? []).filter((t) => now - t < LINK_CODE_TTL_MS);
+  if (recent.length >= LINK_FAILURE_LIMIT) return c.json({ error: 'too many wrong codes; wait a few minutes' }, 429);
+  const body = (await c.req.json().catch(() => ({}))) as { code?: unknown };
+  const code = typeof body.code === 'string' ? body.code.replace(/\D/g, '') : '';
+  const id = code.length === 8 ? await getChatRepo().approveDeviceByCode(me.id, linkCodeHash(me.id, code), now) : null;
+  if (!id) {
+    linkFailures.set(me.id, [...recent, now]);
+    return c.json({ error: 'that code is wrong or has expired' }, 404);
+  }
+  linkFailures.delete(me.id);
+  await tellDevicesChanged(me.id);
+  return c.json({ deviceId: id });
+});
+
+chatModule.patch('/devices/:id', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  if (!(await thisDevice(c, me.id))?.approved) return c.json({ error: 'from a device you already use' }, 403);
+  const body = (await c.req.json().catch(() => ({}))) as { name?: unknown };
+  const name = typeof body.name === 'string' ? body.name.trim().slice(0, 60) : '';
+  if (!name) return c.json({ error: 'name required' }, 400);
+  if (!(await getChatRepo().renameDevice(me.id, c.req.param('id'), name))) return c.json({ error: 'not found' }, 404);
+  await tellDevicesChanged(me.id);
+  return c.json({ ok: true });
+});
+
+/** Remove a device. Its sockets close; the caller's client then removes its MLS leaves from every conversation. */
+chatModule.delete('/devices/:id', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const current = await thisDevice(c, me.id);
+  const target = c.req.param('id');
+  // A device may remove itself (signing out of chat there); removing another takes an approved one.
+  if (!current || (target !== current.id && !current.approved)) return c.json({ error: 'from a device you already use' }, 403);
+  if (!(await getChatRepo().revokeDevice(me.id, target))) return c.json({ error: 'not found' }, 404);
+  const { disconnectDevice } = await import('../chat/broadcast');
+  disconnectDevice(me.id, target);
+  await tellDevicesChanged(me.id);
+  return c.json({ ok: true });
+});
+
+/** Take the lock for adding one of my devices to a conversation's MLS group (so only one of my devices does it). */
+chatModule.post('/conversations/:id/device-adds/:deviceId', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const repo = getChatRepo();
+  const id = c.req.param('id');
+  const deviceId = c.req.param('deviceId');
+  if (!(await thisDevice(c, me.id))?.approved) return c.json({ error: 'from a device you already use' }, 403);
+  if (!(await repo.isMember(id, me.id))) return c.json({ error: 'not found' }, 404);
+  if (!(await repo.approvedDeviceIds(me.id)).includes(deviceId)) return c.json({ error: 'not one of your devices' }, 400);
+  if (!(await repo.lockDeviceAdd(id, deviceId))) return c.json({ error: 'already added' }, 409);
+  return c.json({ ok: true }, 201);
+});
+
+chatModule.delete('/conversations/:id/device-adds/:deviceId', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  if (!(await getChatRepo().isMember(c.req.param('id'), me.id))) return c.json({ error: 'not found' }, 404);
+  await getChatRepo().releaseDeviceAdd(c.req.param('id'), c.req.param('deviceId'));
+  return c.json({ ok: true });
+});
+
 // ── CH-3 MLS bootstrap: publish/claim public KeyPackages + relay Welcomes (opaque base64). ──
 
-/** Publish this device's public KeyPackages so peers can claim one to start an E2E DM. */
+/** Publish this device's public KeyPackages so others can add it to conversations. */
 chatModule.post('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  const body = (await c.req.json().catch(() => ({}))) as { deviceId?: string; keyPackages?: unknown };
-  const deviceId = typeof body.deviceId === 'string' && body.deviceId ? body.deviceId : 'default';
+  const body = (await c.req.json().catch(() => ({}))) as { keyPackages?: unknown };
+  const device = await thisDevice(c, me.id);
+  // Before linked devices a client sent no device; its packages are kept under 'legacy' until it reloads. Once the
+  // account has a device, a request without a valid one (an old tab, or a removed device) cannot publish.
+  if (!device && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'reload ChatForge to set this browser up as a device' }, 409);
+  const deviceId = device?.id ?? 'legacy';
   const packages = Array.isArray(body.keyPackages)
     ? body.keyPackages.filter((x): x is string => typeof x === 'string' && x.length > 0)
     : [];
   if (!packages.length) return c.json({ error: 'keyPackages (non-empty string array) required' }, 400);
   if (packages.length > 100) return c.json({ error: 'too many key packages (max 100)' }, 413);
   if (packages.some((p) => p.length > 32_768)) return c.json({ error: 'key package too large' }, 413);
-  await getChatRepo().publishKeyPackages(me.id, deviceId.slice(0, 128), packages);
+  await getChatRepo().publishKeyPackages(me.id, deviceId, packages);
   return c.json({ published: packages.length });
 });
 
-/** How many of *my* published KeyPackages remain unclaimed (so the client knows when to replenish). */
+/** How many of this device's published KeyPackages remain unclaimed (so the client knows when to replenish). */
 chatModule.get('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  return c.json({ count: await getChatRepo().countKeyPackages(me.id) });
+  const device = await thisDevice(c, me.id);
+  return c.json({ count: await getChatRepo().countKeyPackages(me.id, device?.id) });
 });
 
 /**
- * Withdraw all of *my* unclaimed KeyPackages. A browser that deletes its chat data (ADR-0034) calls this:
- * their private halves went with it, so a peer claiming one would start a DM nobody could join. The next
- * start publishes fresh ones.
+ * Withdraw this device's unclaimed KeyPackages (all of mine without a device). A browser that deletes its chat data
+ * (ADR-0034) calls this: their private halves went with it.
  */
 chatModule.delete('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  return c.json({ withdrawn: await getChatRepo().withdrawKeyPackages(me.id) });
+  const device = await thisDevice(c, me.id);
+  return c.json({ withdrawn: await getChatRepo().withdrawKeyPackages(me.id, device?.id) });
 });
 
-/** Claim (and consume) one of a peer's KeyPackages to bootstrap a DM with them. */
+/** Claim (and consume) one of a peer's KeyPackages (clients from before linked devices). */
 chatModule.post('/keypackages/claim', requirePermission('chat:use'), async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string };
   const peerId = await resolvePeerId(body);
@@ -708,10 +833,33 @@ chatModule.post('/keypackages/claim', requirePermission('chat:use'), async (c) =
   return c.json({ userId: peerId, keyPackage });
 });
 
-/** Relay an MLS Welcome to a conversation peer (both sender + recipient must be members). */
+/**
+ * One KeyPackage per approved device of a person (optionally only `deviceIds`), to add every device they use. For my
+ * own account the asking device is left out. Someone who has not opened a linked-devices client yet has no devices:
+ * their one older KeyPackage comes back with `deviceId: null`.
+ */
+chatModule.post('/keypackages/claim-devices', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string; deviceIds?: unknown };
+  const peerId = await resolvePeerId(body);
+  if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
+  const repo = getChatRepo();
+  const only = Array.isArray(body.deviceIds) ? body.deviceIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_DEVICES) : undefined;
+  const current = peerId === me.id ? await thisDevice(c, me.id) : null;
+  const devices = (await repo.approvedDeviceIds(peerId)).filter((d) => d !== current?.id && (!only || only.includes(d)));
+  let packages: Array<{ deviceId: string | null; keyPackage: string }> = devices.length ? await repo.claimDeviceKeyPackages(peerId, devices) : [];
+  if (!packages.length && !(await repo.approvedDeviceIds(peerId)).length && peerId !== me.id) {
+    const legacy = await repo.claimKeyPackage(peerId);
+    if (legacy) packages = [{ deviceId: null, keyPackage: legacy }];
+  }
+  if (!packages.length && peerId !== me.id) return c.json({ error: 'no key package available for that user' }, 409);
+  return c.json({ userId: peerId, packages });
+});
+
+/** Relay an MLS Welcome to a conversation peer (both sender + recipient must be members), for one of their devices. */
 chatModule.post('/welcomes', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  const body = (await c.req.json().catch(() => ({}))) as { conversationId?: string; recipientId?: string; welcome?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { conversationId?: string; recipientId?: string; welcome?: string; recipientDeviceId?: unknown };
   if (!body.conversationId || !body.recipientId || !body.welcome) {
     return c.json({ error: 'conversationId, recipientId, welcome required' }, 400);
   }
@@ -719,14 +867,20 @@ chatModule.post('/welcomes', requirePermission('chat:use'), async (c) => {
   const repo = getChatRepo();
   if (!(await repo.isMember(body.conversationId, me.id))) return c.json({ error: 'forbidden' }, 403);
   if (!(await repo.isMember(body.conversationId, body.recipientId))) return c.json({ error: 'recipient is not a member' }, 400);
-  const { id } = await repo.storeWelcome(body.conversationId, body.recipientId, me.id, body.welcome);
+  let deviceId: string | null = null;
+  if (typeof body.recipientDeviceId === 'string' && body.recipientDeviceId) {
+    if (!(await repo.approvedDeviceIds(body.recipientId)).includes(body.recipientDeviceId)) return c.json({ error: 'not a device of the recipient' }, 400);
+    deviceId = body.recipientDeviceId;
+  }
+  const { id } = await repo.storeWelcome(body.conversationId, body.recipientId, me.id, body.welcome, deviceId);
   return c.json({ id });
 });
 
-/** Fetch the Welcomes waiting for me (each lets me join one conversation). */
+/** Fetch the Welcomes waiting for this device (each lets it join one conversation). */
 chatModule.get('/welcomes', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  return c.json({ welcomes: await getChatRepo().listWelcomes(me.id) });
+  const device = await thisDevice(c, me.id);
+  return c.json({ welcomes: await getChatRepo().listWelcomes(me.id, device?.id ?? null) });
 });
 
 /** Acknowledge a processed Welcome so it isn't returned again. */

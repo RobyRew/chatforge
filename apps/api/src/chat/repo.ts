@@ -12,6 +12,7 @@ import {
   type ContactDTO,
   type ConversationPeer,
   type ConversationSummary,
+  type DeviceDTO,
   type GroupRole,
   type PrivacySettings,
   type PublicProfile,
@@ -27,6 +28,8 @@ import {
   chatBlocks,
   chatContacts,
   chatConversations,
+  chatDeviceAdds,
+  chatDevices,
   chatInvites,
   chatJoinRequests,
   chatMembers,
@@ -166,7 +169,7 @@ export interface ChatRepo {
   /** The profile a `/u/<handle>` link shows (no email). */
   publicProfile(username: string): Promise<PublicProfile | null>;
   /** Store a message. With `ttl` (seconds) it expires that long after now (disappearing messages). */
-  appendMessage(conversationId: string, senderId: string, ciphertext: string, opts?: { ttl?: number | null }): Promise<ChatMessageDTO>;
+  appendMessage(conversationId: string, senderId: string, ciphertext: string, opts?: { ttl?: number | null; senderDevice?: string | null }): Promise<ChatMessageDTO>;
   listMessages(conversationId: string, opts?: ListMessagesOptions): Promise<ChatMessageDTO[]>;
   /**
    * Move a member's read position forward to `seq` (never back). With `receipt` the shared receipt position moves
@@ -183,16 +186,38 @@ export interface ChatRepo {
   /** Claim and consume one of a user's KeyPackages (single-use, for forward secrecy). */
   claimKeyPackage(userId: string): Promise<string | null>;
   /** How many unclaimed KeyPackages the user has left (so a client knows when to replenish). */
-  countKeyPackages(userId: string): Promise<number>;
+  countKeyPackages(userId: string, deviceId?: string): Promise<number>;
   /**
    * Delete all of the user's unclaimed KeyPackages; returns how many. Used when a browser deletes its
    * chat data (ADR-0034): the private halves are gone, so a peer claiming one could never be joined.
    */
-  withdrawKeyPackages(userId: string): Promise<number>;
+  withdrawKeyPackages(userId: string, deviceId?: string): Promise<number>;
   /** Relay an MLS Welcome to a recipient. */
-  storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string): Promise<{ id: string }>;
+  storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId?: string | null): Promise<{ id: string }>;
   /** List the Welcomes waiting for a recipient. */
-  listWelcomes(recipientId: string): Promise<WelcomeDTO[]>;
+  /** Welcomes for me: those made for this device, and those from before linked devices (no device). */
+  listWelcomes(recipientId: string, deviceId?: string | null): Promise<WelcomeDTO[]>;
+  // ── Linked devices (ADR-0045) ──
+  registerDevice(
+    userId: string,
+    input: { name: string; secretHash: string; approved: boolean; linkCodeHash: string | null; linkExpiresAt: number | null; legacy?: boolean },
+  ): Promise<{ id: string }>;
+  /** What authenticating a device needs (revoked devices included, so the caller can refuse them). */
+  deviceAuth(deviceId: string): Promise<{ id: string; userId: string; secretHash: string; approved: boolean; revoked: boolean } | null>;
+  /** My devices that are not removed, oldest first. */
+  listDevices(userId: string): Promise<DeviceDTO[]>;
+  /** Approve the pending, unexpired device whose link code hashes to this; its id, or null. */
+  approveDeviceByCode(userId: string, codeHash: string, now: number): Promise<string | null>;
+  renameDevice(userId: string, deviceId: string, name: string): Promise<boolean>;
+  /** Remove a device: it can no longer sign in to chat, and its unclaimed KeyPackages go. */
+  revokeDevice(userId: string, deviceId: string): Promise<boolean>;
+  touchDevice(deviceId: string, at: number): Promise<void>;
+  approvedDeviceIds(userId: string): Promise<string[]>;
+  /** One KeyPackage per approved device of the user (or of the listed ones), consumed. Devices with none are left out. */
+  claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>>;
+  /** Take the lock for adding a device to a conversation's MLS group; false if it is taken (or done). */
+  lockDeviceAdd(conversationId: string, deviceId: string): Promise<boolean>;
+  releaseDeviceAdd(conversationId: string, deviceId: string): Promise<void>;
   /** Acknowledge (delete) a processed Welcome. */
   deleteWelcome(id: string, recipientId: string): Promise<void>;
   /**
@@ -522,6 +547,130 @@ export class DrizzleChatRepo implements ChatRepo {
       .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
   }
 
+  async registerDevice(
+    userId: string,
+    input: { name: string; secretHash: string; approved: boolean; linkCodeHash: string | null; linkExpiresAt: number | null; legacy?: boolean },
+  ): Promise<{ id: string }> {
+    const rows = await this.db
+      .insert(chatDevices)
+      .values({
+        userId,
+        legacy: !!input.legacy,
+        name: input.name,
+        secretHash: input.secretHash,
+        approvedAt: input.approved ? new Date() : null,
+        linkCode: input.linkCodeHash,
+        linkExpiresAt: input.linkExpiresAt ? new Date(input.linkExpiresAt) : null,
+      })
+      .returning({ id: chatDevices.id });
+    return { id: rows[0]!.id };
+  }
+
+  async deviceAuth(deviceId: string): Promise<{ id: string; userId: string; secretHash: string; approved: boolean; revoked: boolean } | null> {
+    if (!/^[0-9a-f-]{36}$/i.test(deviceId)) return null;
+    const rows = await this.db.select().from(chatDevices).where(eq(chatDevices.id, deviceId)).limit(1);
+    const r = rows[0];
+    return r ? { id: r.id, userId: r.userId, secretHash: r.secretHash, approved: !!r.approvedAt, revoked: !!r.revokedAt } : null;
+  }
+
+  async listDevices(userId: string): Promise<DeviceDTO[]> {
+    const rows = await this.db
+      .select()
+      .from(chatDevices)
+      .where(and(eq(chatDevices.userId, userId), isNull(chatDevices.revokedAt)))
+      .orderBy(asc(chatDevices.createdAt));
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      approved: !!r.approvedAt,
+      createdAt: r.createdAt.getTime(),
+      lastSeenAt: r.lastSeenAt ? r.lastSeenAt.getTime() : null,
+      ...(r.legacy ? { legacy: true } : {}),
+    }));
+  }
+
+  async approveDeviceByCode(userId: string, codeHash: string, now: number): Promise<string | null> {
+    const rows = await this.db
+      .update(chatDevices)
+      .set({ approvedAt: new Date(now), linkCode: null, linkExpiresAt: null })
+      .where(
+        and(
+          eq(chatDevices.userId, userId),
+          eq(chatDevices.linkCode, codeHash),
+          isNull(chatDevices.approvedAt),
+          isNull(chatDevices.revokedAt),
+          gt(chatDevices.linkExpiresAt, new Date(now)),
+        ),
+      )
+      .returning({ id: chatDevices.id });
+    return rows[0]?.id ?? null;
+  }
+
+  async renameDevice(userId: string, deviceId: string, name: string): Promise<boolean> {
+    const rows = await this.db
+      .update(chatDevices)
+      .set({ name })
+      .where(and(eq(chatDevices.id, deviceId), eq(chatDevices.userId, userId), isNull(chatDevices.revokedAt)))
+      .returning({ id: chatDevices.id });
+    return rows.length > 0;
+  }
+
+  async revokeDevice(userId: string, deviceId: string): Promise<boolean> {
+    const rows = await this.db
+      .update(chatDevices)
+      .set({ revokedAt: new Date(), linkCode: null })
+      .where(and(eq(chatDevices.id, deviceId), eq(chatDevices.userId, userId), isNull(chatDevices.revokedAt)))
+      .returning({ id: chatDevices.id });
+    if (!rows.length) return false;
+    await this.db.delete(keyPackages).where(and(eq(keyPackages.userId, userId), eq(keyPackages.deviceId, deviceId)));
+    return true;
+  }
+
+  async touchDevice(deviceId: string, at: number): Promise<void> {
+    await this.db.update(chatDevices).set({ lastSeenAt: new Date(at) }).where(eq(chatDevices.id, deviceId));
+  }
+
+  async approvedDeviceIds(userId: string): Promise<string[]> {
+    const rows = await this.db
+      .select({ id: chatDevices.id })
+      .from(chatDevices)
+      .where(and(eq(chatDevices.userId, userId), isNotNull(chatDevices.approvedAt), isNull(chatDevices.revokedAt)))
+      .orderBy(asc(chatDevices.createdAt));
+    return rows.map((r) => r.id);
+  }
+
+  async claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>> {
+    const approved = await this.approvedDeviceIds(userId);
+    const targets = deviceIds ? approved.filter((d) => deviceIds.includes(d)) : approved;
+    const out: Array<{ deviceId: string; keyPackage: string }> = [];
+    for (const deviceId of targets) {
+      const kp = await this.db.transaction(async (tx) => {
+        const rows = await tx
+          .select({ id: keyPackages.id, kp: keyPackages.keyPackage })
+          .from(keyPackages)
+          .where(and(eq(keyPackages.userId, userId), eq(keyPackages.deviceId, deviceId)))
+          .orderBy(asc(keyPackages.createdAt))
+          .limit(1)
+          .for('update', { skipLocked: true });
+        const row = rows[0];
+        if (!row) return null;
+        await tx.delete(keyPackages).where(eq(keyPackages.id, row.id));
+        return row.kp;
+      });
+      if (kp) out.push({ deviceId, keyPackage: kp });
+    }
+    return out;
+  }
+
+  async lockDeviceAdd(conversationId: string, deviceId: string): Promise<boolean> {
+    const rows = await this.db.insert(chatDeviceAdds).values({ conversationId, deviceId }).onConflictDoNothing().returning({ d: chatDeviceAdds.deviceId });
+    return rows.length > 0;
+  }
+
+  async releaseDeviceAdd(conversationId: string, deviceId: string): Promise<void> {
+    await this.db.delete(chatDeviceAdds).where(and(eq(chatDeviceAdds.conversationId, conversationId), eq(chatDeviceAdds.deviceId, deviceId)));
+  }
+
   async getFolders(userId: string): Promise<ChatFolder[]> {
     const rows = await this.db.select({ f: user.chatFolders }).from(user).where(eq(user.id, userId)).limit(1);
     // Stored by setFolders after validation; re-validated on the way out so a hand-edited row cannot break clients.
@@ -661,7 +810,7 @@ export class DrizzleChatRepo implements ChatRepo {
     return r?.username ? { ...r, username: r.username } : null;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
+  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null; senderDevice?: string | null } = {}): Promise<ChatMessageDTO> {
     return this.db.transaction(async (tx) => {
       const agg = await tx
         .select({ max: sql<number>`coalesce(max(${chatMessages.seq}), 0)` })
@@ -669,9 +818,18 @@ export class DrizzleChatRepo implements ChatRepo {
         .where(eq(chatMessages.conversationId, conversationId));
       const seq = (agg[0]?.max ?? 0) + 1;
       const expiresAt = opts.ttl ? new Date(Date.now() + opts.ttl * 1000) : null;
-      const rows = await tx.insert(chatMessages).values({ conversationId, senderId, seq, ciphertext, expiresAt }).returning();
+      const rows = await tx.insert(chatMessages).values({ conversationId, senderId, senderDeviceId: opts.senderDevice ?? null, seq, ciphertext, expiresAt }).returning();
       const r = rows[0]!;
-      return { id: r.id, conversationId, senderId, seq, ciphertext, createdAt: r.createdAt.getTime(), ...(r.expiresAt ? { expiresAt: r.expiresAt.getTime() } : {}) };
+      return {
+        id: r.id,
+        conversationId,
+        senderId,
+        ...(r.senderDeviceId ? { senderDevice: r.senderDeviceId } : {}),
+        seq,
+        ciphertext,
+        createdAt: r.createdAt.getTime(),
+        ...(r.expiresAt ? { expiresAt: r.expiresAt.getTime() } : {}),
+      };
     });
   }
 
@@ -699,6 +857,7 @@ export class DrizzleChatRepo implements ChatRepo {
         id: r.id,
         conversationId: r.conversationId,
         senderId: r.senderId,
+        ...(r.senderDeviceId ? { senderDevice: r.senderDeviceId } : {}),
         seq: r.seq,
         ciphertext: r.ciphertext,
         createdAt: r.createdAt.getTime(),
@@ -761,29 +920,40 @@ export class DrizzleChatRepo implements ChatRepo {
     });
   }
 
-  async countKeyPackages(userId: string): Promise<number> {
-    const agg = await this.db.select({ n: sql<number>`count(*)::int` }).from(keyPackages).where(eq(keyPackages.userId, userId));
+  async countKeyPackages(userId: string, deviceId?: string): Promise<number> {
+    const agg = await this.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(keyPackages)
+      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined));
     return agg[0]?.n ?? 0;
   }
 
-  async withdrawKeyPackages(userId: string): Promise<number> {
-    const rows = await this.db.delete(keyPackages).where(eq(keyPackages.userId, userId)).returning({ id: keyPackages.id });
+  async withdrawKeyPackages(userId: string, deviceId?: string): Promise<number> {
+    const rows = await this.db
+      .delete(keyPackages)
+      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined))
+      .returning({ id: keyPackages.id });
     return rows.length;
   }
 
-  async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string): Promise<{ id: string }> {
+  async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId: string | null = null): Promise<{ id: string }> {
     const rows = await this.db
       .insert(mlsWelcomes)
-      .values({ conversationId, recipientId, senderId, welcome })
+      .values({ conversationId, recipientId, senderId, welcome, recipientDeviceId })
       .returning({ id: mlsWelcomes.id });
     return { id: rows[0]!.id };
   }
 
-  async listWelcomes(recipientId: string): Promise<WelcomeDTO[]> {
+  async listWelcomes(recipientId: string, deviceId: string | null = null): Promise<WelcomeDTO[]> {
     const rows = await this.db
       .select()
       .from(mlsWelcomes)
-      .where(eq(mlsWelcomes.recipientId, recipientId))
+      .where(
+        and(
+          eq(mlsWelcomes.recipientId, recipientId),
+          deviceId ? sql`(${mlsWelcomes.recipientDeviceId} is null or ${mlsWelcomes.recipientDeviceId} = ${deviceId})` : undefined,
+        ),
+      )
       .orderBy(asc(mlsWelcomes.createdAt));
     return rows.map((r) => ({
       id: r.id,

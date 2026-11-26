@@ -64,7 +64,7 @@ export type ClientFrame = z.infer<typeof ClientFrameSchema>;
 export type PresenceState = 'online' | 'away' | 'offline';
 
 export type ServerFrame =
-  | { t: 'message'; conversationId: string; id: string; senderId: string; seq: number; ciphertext: string; createdAt: number; expiresAt?: number }
+  | { t: 'message'; conversationId: string; id: string; senderId: string; senderDevice?: string; seq: number; ciphertext: string; createdAt: number; expiresAt?: number }
   | { t: 'delivered'; conversationId: string; clientId: string; seq: number; expiresAt?: number }
   | { t: 'typing'; conversationId: string; userId: string }
   | { t: 'presence'; userId: string; online: boolean; state?: PresenceState; lastSeenAt?: number }
@@ -84,6 +84,8 @@ export type ServerFrame =
   | { t: 'refused'; conversationId: string; clientId: string; reason: SendRefusal; retryAfter?: number }
   // My chat folders changed (in another tab or device): refetch them.
   | { t: 'folders' }
+  // My devices changed (one was linked, approved, renamed or removed): refetch them.
+  | { t: 'devices' }
   | { t: 'error'; message: string };
 
 /**
@@ -193,6 +195,29 @@ export const StorySettingsSchema = z.object({
   audience: z.enum(['contacts', 'except', 'only']),
   list: z.array(z.string().min(1).max(128)).max(MAX_STORY_VIEWERS),
 });
+
+/**
+ * Linked devices (ADR-0045). Every browser an account uses is a device with its own MLS keys; a new one waits until a
+ * device already in use approves it with the code it shows. Requests prove the device with `x-cf-device: <id>.<secret>`
+ * (WebSocket: the subprotocol `cf-device.<id>.<secret>`).
+ */
+export const DEVICE_HEADER = 'x-cf-device';
+export const DEVICE_PROTOCOL_PREFIX = 'cf-device.';
+export const MAX_DEVICES = 10;
+/** How long a new device's link code works. */
+export const LINK_CODE_TTL_MS = 10 * 60_000;
+
+export interface DeviceDTO {
+  id: string;
+  name: string;
+  approved: boolean;
+  createdAt: number;
+  lastSeenAt: number | null;
+  /** The device making the request. */
+  current?: boolean;
+  /** Its leaves in conversations from before linked devices carry the bare user id as MLS identity. */
+  legacy?: boolean;
+}
 
 /** Allowed slow-mode intervals, in seconds. */
 export const SLOW_MODE_OPTIONS = [10, 30, 60, 300, 900, 3600] as const;
@@ -307,6 +332,8 @@ export interface ChatMessageDTO {
   id: string;
   conversationId: string;
   senderId: string;
+  /** The device that sent it (absent for messages from before linked devices). */
+  senderDevice?: string;
   seq: number;
   /** Empty string when the message was deleted — the row survives so `seq` ordering is preserved. */
   ciphertext: string;

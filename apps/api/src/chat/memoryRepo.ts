@@ -11,6 +11,7 @@ import {
   type ContactDTO,
   type ConversationPeer,
   type ConversationSummary,
+  type DeviceDTO,
   type GroupRole,
   type PrivacySettings,
   type PublicProfile,
@@ -77,8 +78,25 @@ export class MemoryChatRepo implements ChatRepo {
   private msgs = new Map<string, ChatMessageDTO[]>(); // conv -> messages
   private seq = new Map<string, number>(); // conv -> last seq
   private seen = new Map<string, number>(); // user -> lastSeen ms
-  private kps = new Map<string, string[]>(); // userId -> FIFO queue of base64 KeyPackages
-  private welcomes: Array<WelcomeDTO & { recipientId: string }> = [];
+  private kps = new Map<string, Array<{ deviceId: string; kp: string }>>(); // userId -> FIFO queue
+  private welcomes: Array<WelcomeDTO & { recipientId: string; recipientDeviceId: string | null }> = [];
+  private devices = new Map<
+    string,
+    {
+      id: string;
+      userId: string;
+      name: string;
+      secretHash: string;
+      approvedAt: number | null;
+      revokedAt: number | null;
+      linkCode: string | null;
+      linkExpiresAt: number | null;
+      createdAt: number;
+      lastSeenAt: number | null;
+      legacy: boolean;
+    }
+  >();
+  private deviceAdds = new Set<string>(); // `${conv}:${device}`
   private counter = 0;
 
   private key(conversationId: string, userId: string): string {
@@ -215,11 +233,20 @@ export class MemoryChatRepo implements ChatRepo {
     return id ? { id, username, name: null, image: null, bio: null, statusEmoji: null, statusText: null } : null;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
+  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null; senderDevice?: string | null } = {}): Promise<ChatMessageDTO> {
     const seq = (this.seq.get(conversationId) ?? 0) + 1;
     this.seq.set(conversationId, seq);
     const now = Date.now();
-    const msg: ChatMessageDTO = { id: `msg_${++this.counter}`, conversationId, senderId, seq, ciphertext, createdAt: now, ...(opts.ttl ? { expiresAt: now + opts.ttl * 1000 } : {}) };
+    const msg: ChatMessageDTO = {
+      id: `msg_${++this.counter}`,
+      conversationId,
+      senderId,
+      ...(opts.senderDevice ? { senderDevice: opts.senderDevice } : {}),
+      seq,
+      ciphertext,
+      createdAt: now,
+      ...(opts.ttl ? { expiresAt: now + opts.ttl * 1000 } : {}),
+    };
     const arr = this.msgs.get(conversationId) ?? [];
     arr.push(msg);
     this.msgs.set(conversationId, arr);
@@ -260,36 +287,134 @@ export class MemoryChatRepo implements ChatRepo {
     return this.seen.get(userId) ?? null;
   }
 
-  async publishKeyPackages(userId: string, _deviceId: string, packages: string[]): Promise<void> {
+  async publishKeyPackages(userId: string, deviceId: string, packages: string[]): Promise<void> {
     const arr = this.kps.get(userId) ?? [];
-    arr.push(...packages);
+    arr.push(...packages.map((kp) => ({ deviceId, kp })));
     this.kps.set(userId, arr);
   }
 
   async claimKeyPackage(userId: string): Promise<string | null> {
-    return this.kps.get(userId)?.shift() ?? null;
+    return this.kps.get(userId)?.shift()?.kp ?? null;
   }
 
-  async countKeyPackages(userId: string): Promise<number> {
-    return this.kps.get(userId)?.length ?? 0;
+  async countKeyPackages(userId: string, deviceId?: string): Promise<number> {
+    return (this.kps.get(userId) ?? []).filter((k) => !deviceId || k.deviceId === deviceId).length;
   }
 
-  async withdrawKeyPackages(userId: string): Promise<number> {
-    const n = this.kps.get(userId)?.length ?? 0;
-    this.kps.delete(userId);
-    return n;
+  async withdrawKeyPackages(userId: string, deviceId?: string): Promise<number> {
+    const arr = this.kps.get(userId) ?? [];
+    const keep = arr.filter((k) => deviceId && k.deviceId !== deviceId);
+    this.kps.set(userId, keep);
+    return arr.length - keep.length;
   }
 
-  async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string): Promise<{ id: string }> {
+  async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId: string | null = null): Promise<{ id: string }> {
     const id = `wel_${++this.counter}`;
-    this.welcomes.push({ id, conversationId, recipientId, senderId, welcome, createdAt: Date.now() });
+    this.welcomes.push({ id, conversationId, recipientId, recipientDeviceId, senderId, welcome, createdAt: Date.now() });
     return { id };
   }
 
-  async listWelcomes(recipientId: string): Promise<WelcomeDTO[]> {
+  async listWelcomes(recipientId: string, deviceId: string | null = null): Promise<WelcomeDTO[]> {
     return this.welcomes
-      .filter((w) => w.recipientId === recipientId)
+      .filter((w) => w.recipientId === recipientId && (!deviceId || !w.recipientDeviceId || w.recipientDeviceId === deviceId))
       .map((w) => ({ id: w.id, conversationId: w.conversationId, senderId: w.senderId, welcome: w.welcome, createdAt: w.createdAt }));
+  }
+
+  async registerDevice(
+    userId: string,
+    input: { name: string; secretHash: string; approved: boolean; linkCodeHash: string | null; linkExpiresAt: number | null; legacy?: boolean },
+  ): Promise<{ id: string }> {
+    const id = crypto.randomUUID();
+    this.devices.set(id, {
+      id,
+      userId,
+      legacy: !!input.legacy,
+      name: input.name,
+      secretHash: input.secretHash,
+      approvedAt: input.approved ? Date.now() : null,
+      revokedAt: null,
+      linkCode: input.linkCodeHash,
+      linkExpiresAt: input.linkExpiresAt,
+      createdAt: Date.now() + this.devices.size, // strictly increasing for ordering
+      lastSeenAt: null,
+    });
+    return { id };
+  }
+
+  async deviceAuth(deviceId: string): Promise<{ id: string; userId: string; secretHash: string; approved: boolean; revoked: boolean } | null> {
+    const d = this.devices.get(deviceId);
+    return d ? { id: d.id, userId: d.userId, secretHash: d.secretHash, approved: d.approvedAt !== null, revoked: d.revokedAt !== null } : null;
+  }
+
+  async listDevices(userId: string): Promise<DeviceDTO[]> {
+    return [...this.devices.values()]
+      .filter((d) => d.userId === userId && d.revokedAt === null)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((d) => ({ id: d.id, name: d.name, approved: d.approvedAt !== null, createdAt: d.createdAt, lastSeenAt: d.lastSeenAt, ...(d.legacy ? { legacy: true } : {}) }));
+  }
+
+  async approveDeviceByCode(userId: string, codeHash: string, now: number): Promise<string | null> {
+    for (const d of this.devices.values()) {
+      if (d.userId === userId && d.linkCode === codeHash && d.approvedAt === null && d.revokedAt === null && (d.linkExpiresAt ?? 0) > now) {
+        d.approvedAt = now;
+        d.linkCode = null;
+        d.linkExpiresAt = null;
+        return d.id;
+      }
+    }
+    return null;
+  }
+
+  async renameDevice(userId: string, deviceId: string, name: string): Promise<boolean> {
+    const d = this.devices.get(deviceId);
+    if (!d || d.userId !== userId || d.revokedAt !== null) return false;
+    d.name = name;
+    return true;
+  }
+
+  async revokeDevice(userId: string, deviceId: string): Promise<boolean> {
+    const d = this.devices.get(deviceId);
+    if (!d || d.userId !== userId || d.revokedAt !== null) return false;
+    d.revokedAt = Date.now();
+    d.linkCode = null;
+    await this.withdrawKeyPackages(userId, deviceId);
+    return true;
+  }
+
+  async touchDevice(deviceId: string, at: number): Promise<void> {
+    const d = this.devices.get(deviceId);
+    if (d) d.lastSeenAt = at;
+  }
+
+  async approvedDeviceIds(userId: string): Promise<string[]> {
+    return [...this.devices.values()]
+      .filter((d) => d.userId === userId && d.approvedAt !== null && d.revokedAt === null)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((d) => d.id);
+  }
+
+  async claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>> {
+    const approved = await this.approvedDeviceIds(userId);
+    const targets = deviceIds ? approved.filter((d) => deviceIds.includes(d)) : approved;
+    const arr = this.kps.get(userId) ?? [];
+    const out: Array<{ deviceId: string; keyPackage: string }> = [];
+    for (const deviceId of targets) {
+      const i = arr.findIndex((k) => k.deviceId === deviceId);
+      if (i === -1) continue;
+      out.push({ deviceId, keyPackage: arr.splice(i, 1)[0]!.kp });
+    }
+    return out;
+  }
+
+  async lockDeviceAdd(conversationId: string, deviceId: string): Promise<boolean> {
+    const k = `${conversationId}:${deviceId}`;
+    if (this.deviceAdds.has(k)) return false;
+    this.deviceAdds.add(k);
+    return true;
+  }
+
+  async releaseDeviceAdd(conversationId: string, deviceId: string): Promise<void> {
+    this.deviceAdds.delete(`${conversationId}:${deviceId}`);
   }
 
   async deleteWelcome(id: string, recipientId: string): Promise<void> {

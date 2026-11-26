@@ -45,3 +45,16 @@ export function setOnlineLister(l: OnlineLister | null): void {
 export function onlineUserIds(): string[] {
   return lister?.() ?? [];
 }
+
+/** Close the sockets one device has open (it was removed). The gateway registers it; a no-op without a gateway. */
+type DeviceDisconnector = (userId: string, deviceId: string) => void;
+
+let disconnector: DeviceDisconnector | null = null;
+
+export function setDeviceDisconnector(d: DeviceDisconnector | null): void {
+  disconnector = d;
+}
+
+export function disconnectDevice(userId: string, deviceId: string): void {
+  disconnector?.(userId, deviceId);
+}
