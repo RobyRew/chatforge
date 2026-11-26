@@ -6,12 +6,13 @@
  * payload, so the server holds ciphertext it cannot name, type or open (see lib/attachments.ts).
  *
  * Two families:
- *  - content (`msg`, `file`): something someone wrote; it becomes a message in the timeline;
- *  - control (`reaction`, `edit`, `pin`): changes an earlier message or the conversation, referenced by `seq`.
+ *  - content (`msg`, `file`, `poll`, `location`, `contact`): something someone sent; it becomes a message;
+ *  - control (`reaction`, `edit`, `pin`, `vote`, `pollclose`, `locupd`, `viewed`): changes an earlier message or the
+ *    conversation, referenced by `seq`.
  * A `t` this build does not know parses as `unknown` and is ignored, so a newer client's control frames never
  * show up as raw JSON in an older one.
  */
-import { isAttachmentRef, type AttachmentRef } from './attachments';
+import { isAttachmentRef, sanitizeAttachment, type AttachmentRef } from './attachments';
 
 export interface ReplyRef {
   seq: number;
@@ -27,15 +28,54 @@ export interface ContentMeta {
   fwd?: true;
   /** User ids the text mentions (`@handle`), so a mention can notify even in a muted conversation. */
   mentions?: string[];
+  /** View once (a photo or video): the receiver can open it one time, then this device forgets its key. */
+  once?: true;
 }
 
-export type ContentPayload = ({ v: 1; t: 'msg'; text: string } & ContentMeta) | ({ v: 1; t: 'file'; file: AttachmentRef; text: string } & ContentMeta);
+export interface PollSpec {
+  q: string;
+  opts: string[];
+  /** More than one answer per person. */
+  multi: boolean;
+  /** Quiz mode: the index of the right answer, revealed to each person once they voted. */
+  quiz?: number;
+}
+
+export interface LocationSpec {
+  lat: number;
+  lon: number;
+  /** Accuracy radius in metres. */
+  acc?: number;
+  /** Live location: updates follow as `locupd` frames until this time (ms). */
+  live?: number;
+}
+
+export interface ContactSpec {
+  /** `@username` or email, the way a chat is started. */
+  handle: string;
+  name?: string;
+}
+
+export type ContentPayload =
+  | ({ v: 1; t: 'msg'; text: string } & ContentMeta)
+  | ({ v: 1; t: 'file'; file: AttachmentRef; text: string } & ContentMeta)
+  | ({ v: 1; t: 'poll'; poll: PollSpec; text: string } & ContentMeta)
+  | ({ v: 1; t: 'location'; loc: LocationSpec; text: string } & ContentMeta)
+  | ({ v: 1; t: 'contact'; contact: ContactSpec; text: string } & ContentMeta);
 
 export type ControlPayload =
   | { v: 1; t: 'reaction'; targetSeq: number; emoji: string; remove?: boolean; ts: number }
   /** The sender replaces the text of one of their own messages. Receivers ignore an edit from anyone else. */
   | { v: 1; t: 'edit'; targetSeq: number; text: string; mentions?: string[]; ts: number }
   | { v: 1; t: 'pin'; targetSeq: number; unpin?: boolean; ts: number }
+  /** A vote on a poll; replaces the voter's earlier choice. An empty list withdraws it. */
+  | { v: 1; t: 'vote'; targetSeq: number; choices: number[]; ts: number }
+  /** The poll's author stops voting. */
+  | { v: 1; t: 'pollclose'; targetSeq: number; ts: number }
+  /** A live location moved, or (`stop`) stopped being shared. Only its sender's updates are applied. */
+  | { v: 1; t: 'locupd'; targetSeq: number; lat: number; lon: number; acc?: number; stop?: boolean; ts: number }
+  /** The receiver opened a view-once photo or video. */
+  | { v: 1; t: 'viewed'; targetSeq: number; ts: number }
   | { v: 1; t: 'unknown'; ts: number };
 
 export type ChatPayload = ContentPayload | ControlPayload;
@@ -44,9 +84,13 @@ export type ChatPayload = ContentPayload | ControlPayload;
 export interface ContentInput {
   text: string;
   file?: AttachmentRef;
+  poll?: PollSpec;
+  loc?: LocationSpec;
+  contact?: ContactSpec;
   replyTo?: ReplyRef;
   fwd?: boolean;
   mentions?: string[];
+  once?: boolean;
 }
 
 const MAX_TEXT = 65_536;
@@ -58,9 +102,34 @@ export function encodeContent(input: ContentInput): string {
     ...(input.replyTo ? { replyTo: input.replyTo } : {}),
     ...(input.fwd ? { fwd: true as const } : {}),
     ...(input.mentions?.length ? { mentions: input.mentions.slice(0, MAX_MENTIONS) } : {}),
+    ...(input.once && input.file ? { once: true as const } : {}),
   };
-  const p: ContentPayload = input.file ? { v: 1, t: 'file', file: input.file, text: input.text, ...meta } : { v: 1, t: 'msg', text: input.text, ...meta };
+  const p: ContentPayload = input.file
+    ? { v: 1, t: 'file', file: input.file, text: input.text, ...meta }
+    : input.poll
+      ? { v: 1, t: 'poll', poll: input.poll, text: input.text, ...meta }
+      : input.loc
+        ? { v: 1, t: 'location', loc: input.loc, text: input.text, ...meta }
+        : input.contact
+          ? { v: 1, t: 'contact', contact: input.contact, text: input.text, ...meta }
+          : { v: 1, t: 'msg', text: input.text, ...meta };
   return JSON.stringify(p);
+}
+
+export function encodeVote(targetSeq: number, choices: number[]): string {
+  return JSON.stringify({ v: 1, t: 'vote', targetSeq, choices, ts: Date.now() } satisfies ChatPayload);
+}
+
+export function encodePollClose(targetSeq: number): string {
+  return JSON.stringify({ v: 1, t: 'pollclose', targetSeq, ts: Date.now() } satisfies ChatPayload);
+}
+
+export function encodeLocUpdate(targetSeq: number, loc: { lat: number; lon: number; acc?: number }, stop = false): string {
+  return JSON.stringify({ v: 1, t: 'locupd', targetSeq, lat: loc.lat, lon: loc.lon, ...(loc.acc !== undefined ? { acc: loc.acc } : {}), ...(stop ? { stop: true } : {}), ts: Date.now() } satisfies ChatPayload);
+}
+
+export function encodeViewed(targetSeq: number): string {
+  return JSON.stringify({ v: 1, t: 'viewed', targetSeq, ts: Date.now() } satisfies ChatPayload);
 }
 
 export function encodeReaction(targetSeq: number, emoji: string, remove: boolean): string {
@@ -76,7 +145,44 @@ export function encodePin(targetSeq: number, unpin: boolean): string {
 }
 
 export function isContent(p: ChatPayload): p is ContentPayload {
-  return p.t === 'msg' || p.t === 'file';
+  return p.t === 'msg' || p.t === 'file' || p.t === 'poll' || p.t === 'location' || p.t === 'contact';
+}
+
+const MAX_POLL_OPTIONS = 12;
+
+function pollOf(v: unknown): PollSpec | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (typeof o !== 'object' || o === null || typeof o['q'] !== 'string' || !Array.isArray(o['opts'])) return undefined;
+  const opts = o['opts'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.slice(0, 200)).slice(0, MAX_POLL_OPTIONS);
+  if (opts.length < 2) return undefined;
+  const quiz = typeof o['quiz'] === 'number' && Number.isInteger(o['quiz']) && o['quiz'] >= 0 && o['quiz'] < opts.length ? o['quiz'] : undefined;
+  return { q: o['q'].slice(0, 300), opts, multi: o['multi'] === true && quiz === undefined, ...(quiz !== undefined ? { quiz } : {}) };
+}
+
+function latLon(lat: unknown, lon: unknown): { lat: number; lon: number } | undefined {
+  return typeof lat === 'number' && typeof lon === 'number' && Math.abs(lat) <= 90 && Math.abs(lon) <= 180 ? { lat, lon } : undefined;
+}
+
+function accOf(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v < 1_000_000 ? Math.round(v) : undefined;
+}
+
+function locOf(v: unknown): LocationSpec | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (typeof o !== 'object' || o === null) return undefined;
+  const ll = latLon(o['lat'], o['lon']);
+  if (!ll) return undefined;
+  const acc = accOf(o['acc']);
+  const live = typeof o['live'] === 'number' && Number.isFinite(o['live']) ? o['live'] : undefined;
+  return { ...ll, ...(acc !== undefined ? { acc } : {}), ...(live !== undefined ? { live } : {}) };
+}
+
+function contactOf(v: unknown): ContactSpec | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (typeof o !== 'object' || o === null || typeof o['handle'] !== 'string') return undefined;
+  const handle = o['handle'].trim().slice(0, 254);
+  if (!/^@?[a-z_][a-z0-9_]{2,19}$/i.test(handle) && !/^[^\s@]+@[^\s@]+$/.test(handle)) return undefined;
+  return { handle, ...(typeof o['name'] === 'string' && o['name'].trim() ? { name: o['name'].trim().slice(0, 80) } : {}) };
 }
 
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
@@ -102,6 +208,7 @@ function meta(o: Record<string, unknown>): ContentMeta {
     ...(replyTo ? { replyTo } : {}),
     ...(o['fwd'] === true ? { fwd: true as const } : {}),
     ...(mentions ? { mentions } : {}),
+    ...(o['once'] === true ? { once: true as const } : {}),
   };
 }
 
@@ -137,9 +244,42 @@ export function parsePayload(plaintext: string): ChatPayload {
     case 'pin':
       if (target !== undefined) return { v: 1, t: 'pin', targetSeq: target, ...(o['unpin'] === true ? { unpin: true } : {}), ts };
       break;
-    case 'file':
-      if (isAttachmentRef(o['file'])) return { v: 1, t: 'file', file: o['file'], text: text(o['text']) ?? '', ...meta(o) };
+    case 'vote':
+      if (target !== undefined && Array.isArray(o['choices'])) {
+        const choices = [...new Set(o['choices'].filter((c): c is number => typeof c === 'number' && Number.isInteger(c) && c >= 0 && c < MAX_POLL_OPTIONS))];
+        return { v: 1, t: 'vote', targetSeq: target, choices, ts };
+      }
       break;
+    case 'pollclose':
+      if (target !== undefined) return { v: 1, t: 'pollclose', targetSeq: target, ts };
+      break;
+    case 'locupd': {
+      const ll = latLon(o['lat'], o['lon']);
+      const acc = accOf(o['acc']);
+      if (target !== undefined && ll) return { v: 1, t: 'locupd', targetSeq: target, ...ll, ...(acc !== undefined ? { acc } : {}), ...(o['stop'] === true ? { stop: true } : {}), ts };
+      break;
+    }
+    case 'viewed':
+      if (target !== undefined) return { v: 1, t: 'viewed', targetSeq: target, ts };
+      break;
+    case 'file':
+      if (isAttachmentRef(o['file'])) return { v: 1, t: 'file', file: sanitizeAttachment(o['file']), text: text(o['text']) ?? '', ...meta(o) };
+      break;
+    case 'poll': {
+      const poll = pollOf(o['poll']);
+      if (poll) return { v: 1, t: 'poll', poll, text: text(o['text']) ?? poll.q, ...meta(o) };
+      break;
+    }
+    case 'location': {
+      const loc = locOf(o['loc']);
+      if (loc) return { v: 1, t: 'location', loc, text: text(o['text']) ?? '', ...meta(o) };
+      break;
+    }
+    case 'contact': {
+      const contact = contactOf(o['contact']);
+      if (contact) return { v: 1, t: 'contact', contact, text: text(o['text']) ?? '', ...meta(o) };
+      break;
+    }
     case 'msg':
     case undefined:
       if (typeof o['text'] === 'string') return { v: 1, t: 'msg', text: text(o['text'])!, ...meta(o) };
@@ -148,6 +288,6 @@ export function parsePayload(plaintext: string): ChatPayload {
       if (typeof t === 'string') return { v: 1, t: 'unknown', ts };
   }
   // A malformed control frame changes nothing; malformed content shows what text it has.
-  if (t === 'reaction' || t === 'edit' || t === 'pin' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
+  if (t === 'reaction' || t === 'edit' || t === 'pin' || t === 'vote' || t === 'pollclose' || t === 'locupd' || t === 'viewed' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
   return { v: 1, t: 'msg', text: text(o['text'])!, ts };
 }

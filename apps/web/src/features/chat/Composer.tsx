@@ -1,9 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { chatClient } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
+import { formatDuration, startVoiceRecording, type VoiceRecording } from '../../lib/media';
 import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
+import { Menu, Sheet } from '../../ui/Sheet';
 import { Avatar } from './Avatar';
+import { ContactPicker, LocationSheet, PollSheet } from './ComposeSheets';
 import { EmojiPicker } from './EmojiPicker';
 
 const MAX_FILES_PER_DROP = 10;
@@ -46,6 +49,14 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   const [pick, setPick] = useState(0);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  const [attachOpen, setAttachOpen] = useState(false);
+  const [sheet, setSheet] = useState<'poll' | 'location' | 'contact' | null>(null);
+  const [recording, setRecording] = useState<VoiceRecording | null>(null);
+  const [recTick, setRecTick] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+  const attachBtn = useRef<HTMLButtonElement>(null);
+  /** Which picker the hidden file input serves: photos/videos (compressed), a camera capture, documents, view once. */
+  const pickMode = useRef<'media' | 'camera' | 'file' | 'once'>('media');
   const lastTyping = useRef(0);
   const fileInput = useRef<HTMLInputElement>(null);
   const field = useRef<HTMLTextAreaElement>(null);
@@ -147,12 +158,60 @@ export function Composer({
   };
 
   /** Send files; whatever is typed becomes the caption on the first one. */
-  const sendFiles = (files: FileList | File[]): void => {
-    const list = Array.from(files).slice(0, MAX_FILES_PER_DROP);
+  const sendFiles = (files: FileList | File[], mode: 'media' | 'camera' | 'file' | 'once' = 'media'): void => {
+    const list = Array.from(files).slice(0, mode === 'once' ? 1 : MAX_FILES_PER_DROP);
     if (!list.length) return;
-    const caption = editing ? '' : text.trim();
-    list.forEach((file, i) => void chatClient.sendAttachment(conversationId, file, i === 0 ? caption : '', replyTo ?? undefined));
-    if (!editing) update('');
+    const caption = editing || mode === 'once' ? '' : text.trim();
+    list.forEach(
+      (file, i) =>
+        void chatClient.sendAttachment(conversationId, file, {
+          caption: i === 0 ? caption : '',
+          ...(replyTo ? { replyTo } : {}),
+          ...(mode === 'file' ? { asFile: true } : {}),
+          ...(mode === 'once' ? { once: true } : {}),
+        }),
+    );
+    if (!editing && mode !== 'once') update('');
+    onClearReply();
+  };
+
+  const pickFiles = (mode: 'media' | 'camera' | 'file' | 'once'): void => {
+    pickMode.current = mode;
+    const input = fileInput.current;
+    if (!input) return;
+    input.accept = mode === 'file' ? '' : 'image/*,video/*';
+    if (mode === 'camera') input.setAttribute('capture', 'environment');
+    else input.removeAttribute('capture');
+    input.multiple = mode === 'media' || mode === 'file';
+    input.click();
+  };
+
+  // Voice notes: the meter and timer re-render a few times a second while recording.
+  useEffect(() => {
+    if (!recording) return;
+    const t = setInterval(() => setRecTick((n) => n + 1), 120);
+    return () => clearInterval(t);
+  }, [recording]);
+  useEffect(() => () => recording?.cancel(), [recording]);
+
+  const startRecording = async (): Promise<void> => {
+    setMicError(null);
+    try {
+      setRecording(await startVoiceRecording());
+    } catch (e) {
+      setMicError(e instanceof Error && e.name === 'NotAllowedError' ? 'Microphone access was refused. Allow it for this site to record.' : e instanceof Error ? e.message : String(e));
+    }
+  };
+  const finishRecording = async (send: boolean): Promise<void> => {
+    const rec = recording;
+    if (!rec) return;
+    setRecording(null);
+    if (!send) {
+      rec.cancel();
+      return;
+    }
+    const note = await rec.stop();
+    if (note) void chatClient.sendAttachment(conversationId, note.file, { voice: { dur: note.dur, wave: note.wave }, ...(replyTo ? { replyTo } : {}) });
     onClearReply();
   };
 
@@ -261,11 +320,31 @@ export function Composer({
           multiple
           hidden
           onChange={(e) => {
-            if (e.target.files) sendFiles(e.target.files);
+            if (e.target.files) sendFiles(e.target.files, pickMode.current);
             e.target.value = ''; // allow re-picking the same file
           }}
         />
-        {!editing && <IconButton icon="paperclip" label="Attach a file (encrypted before it leaves your browser)" onClick={() => fileInput.current?.click()} />}
+        {recording ? (
+          <div className="cf-rec" role="status" aria-live="off">
+            <button type="button" className="cf-iconbtn cf-rec__cancel" aria-label="Discard recording" onClick={() => void finishRecording(false)}>
+              <Icon name="trash" size={18} />
+            </button>
+            <span className="cf-rec__dot" aria-hidden="true" />
+            <span className="cf-rec__time" data-tick={recTick}>
+              {formatDuration(recording.elapsed())}
+            </span>
+            <span className="cf-rec__meter" aria-hidden="true">
+              <i style={{ transform: `scaleX(${0.05 + recording.level() * 0.95})` }} />
+            </span>
+            <span className="cf-rec__hint">Recording…</span>
+          </div>
+        ) : (
+          <>
+            {!editing && (
+              <button ref={attachBtn} type="button" className="cf-iconbtn" aria-label="Attach (encrypted before it leaves your browser)" title="Attach" onClick={() => setAttachOpen(true)}>
+                <Icon name="paperclip" size={18} />
+              </button>
+            )}
         <div className="cf-composer__fieldwrap">
           <textarea
             ref={field}
@@ -279,7 +358,7 @@ export function Composer({
             onPaste={(e) => {
               if (e.clipboardData.files.length && !editing) {
                 e.preventDefault();
-                sendFiles(e.clipboardData.files);
+                sendFiles(e.clipboardData.files, 'media');
               }
             }}
             onKeyDown={onKeyDown}
@@ -288,10 +367,48 @@ export function Composer({
             <Icon name="smile" size={19} />
           </button>
         </div>
-        <button type="button" className="cf-send" aria-label={editing ? 'Save edit' : 'Send'} title={editing ? 'Save (Enter)' : 'Send (Enter)'} disabled={!text.trim() && !editing} onClick={send}>
-          <Icon name={editing ? 'check' : 'send'} size={18} />
-        </button>
+          </>
+        )}
+        {recording ? (
+          <button type="button" className="cf-send" aria-label="Send voice message" title="Send voice message" onClick={() => void finishRecording(true)}>
+            <Icon name="send" size={18} />
+          </button>
+        ) : !text.trim() && !editing ? (
+          <button type="button" className="cf-send cf-send--mic" aria-label="Record a voice message" title="Record a voice message" onClick={() => void startRecording()}>
+            <Icon name="mic" size={19} />
+          </button>
+        ) : (
+          <button type="button" className="cf-send" aria-label={editing ? 'Save edit' : 'Send'} title={editing ? 'Save (Enter)' : 'Send (Enter)'} onClick={send}>
+            <Icon name={editing ? 'check' : 'send'} size={18} />
+          </button>
+        )}
       </div>
+      {micError && (
+        <p className="cf-composer__error" role="alert">
+          {micError}
+        </p>
+      )}
+      {attachOpen && (
+        <Sheet label="Attach" anchor={attachBtn.current} width={260} onClose={() => setAttachOpen(false)}>
+          <Menu
+            label="Attach"
+            onClose={() => setAttachOpen(false)}
+            entries={[
+              { label: 'Photo or video', icon: 'image', onSelect: () => pickFiles('media') },
+              { label: 'Camera', icon: 'video', onSelect: () => pickFiles('camera') },
+              { label: 'File', icon: 'file', hint: 'Sent as is, not compressed', onSelect: () => pickFiles('file') },
+              { label: 'View once', icon: 'eye', hint: 'A photo or video they can open one time', onSelect: () => pickFiles('once') },
+              'separator',
+              { label: 'Location', icon: 'pin', onSelect: () => setSheet('location') },
+              { label: 'Contact', icon: 'contact', onSelect: () => setSheet('contact') },
+              { label: 'Poll', icon: 'poll', onSelect: () => setSheet('poll') },
+            ]}
+          />
+        </Sheet>
+      )}
+      {sheet === 'poll' && <PollSheet conversationId={conversationId} onClose={() => setSheet(null)} />}
+      {sheet === 'location' && <LocationSheet conversationId={conversationId} onClose={() => setSheet(null)} />}
+      {sheet === 'contact' && <ContactPicker conversationId={conversationId} onClose={() => setSheet(null)} />}
       {emojiOpen && (
         <EmojiPicker
           anchor={emojiBtn.current}

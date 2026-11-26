@@ -791,6 +791,40 @@ Pins, stars and edit history do not follow an account to another browser, consis
 (ADR-0034). The timeline is ordered by `seq` instead of the sender's clock.
 **Status:** Accepted.
 
+## ADR-0038 — Media and cards: voice notes, photo/video previews, view once, polls, locations, contacts (2026-11-26) · Accepted
+
+**Context:** after ADR-0037, the media features shared by WhatsApp, Telegram and Signal were still missing: voice
+notes, inline video and audio, a photo viewer and shared-media gallery, compressed photos with previews, view-once
+media, polls, location (static and live) and contact cards.
+**Decision:**
+- **Everything describing an attachment stays inside the payload**: pixel size, length, a blurred JPEG preview of at
+  most 12 KB, a voice note's flag and 48-bar waveform. `sanitizeAttachment` keeps only what checks out (a preview
+  must be a `data:image/jpeg|png|webp;base64` URL; numbers are bounded; names lose path separators), since it comes
+  from a peer.
+- **Photos are scaled to 2560 px / JPEG 0.86 in the browser** unless sent as a file (WhatsApp's and Telegram's
+  default). GIFs and small photos are left alone.
+- **Voice notes** use `MediaRecorder` with the first supported of Opus/WebM, Opus/Ogg and AAC/MP4 at 32 kbit/s, stop
+  by themselves after 15 minutes, and play one at a time.
+- **View once** (`once` on a file): the receiver's viewer has no save or navigation; closing it removes the key from
+  the stored message and the decrypted copy from the page, and sends `viewed`. The sender's own copy is not shown to
+  the sender. It is an app promise against casual re-opening, not protection from screenshots, and the docs say so.
+- **Polls** (2–12 answers, multiple choice or a quiz with one right answer) and votes are encrypted; a vote replaces
+  the voter's earlier one, a quiz takes the first only, and only the author's `pollclose` closes a poll.
+- **Locations** are read by the browser and sent encrypted; no map tiles load (a tile request would tell the tile
+  provider where the person is), and tapping the card opens OpenStreetMap. Live locations update from the sharer's
+  page (watchPosition, at most every 15 s) until the chosen time or Stop; only the original sender's updates apply.
+- **Contact cards** carry a handle and a name; Message opens or starts a chat, Save adds a contact.
+- **Forwarding** skips polls, view-once media and live locations, as WhatsApp does.
+- **Production headers**: `Permissions-Policy` had `microphone=(), camera=(), geolocation=()`, which would have
+  blocked voice notes and location sharing outright; it now allows them (and screen capture, for calls) for the
+  app's own origin. The CSP had no `media-src`, so decrypted `blob:` audio and video would have been refused under
+  `default-src 'self'`; it now has `media-src 'self' blob:`.
+
+**Consequences:** no server or schema change. The pane used for local testing blocks microphone and geolocation, so
+recording and location sharing were exercised only up to their permission errors there; their pure parts
+(waveform downsampling, payload parsing) have unit tests.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -853,4 +887,5 @@ against (2026-06-01):
 - [x] **Delivery and local storage (ADR-0034)** — catch-up from the cursor (`afterSeq`, `limit` ≤ 200, validated); a persistent outbox with one frame on the wire, settled against the server's history before any resend, and Not sent / Retry / Delete; one IndexedDB database per account, moved out of the shared one on first start; an opt-in "remove my chats from this browser" at sign-out that also withdraws unclaimed KeyPackages; `/api/convert`, `convert:server` and the API's chat-converter dependency removed.
 - [x] **Converter bump requires chat-converter's tests (ADR-0035)** — `infra/ci/converter-tests-passed.sh` refuses a tag unless chat-converter's CI `test` job passed on its commit (waiting up to 10 minutes for a run still going); the lockfile must resolve that commit; a refused tag fails the bump run and moves nothing.
 - [x] **Messaging core (ADR-0037)** — local dev server on PGlite + SQL tests (found and fixed `createDm` returning a shared group); edits with history, formatting, forwarding, pins with timeline notices, stars, local search (per chat and global), @mentions with suggestions, per-member delivery and read positions (migration `0014`), unread badges + "New messages" divider + tab-title count, drafts, any-emoji reactions; web unit tests.
-- [ ] Roadmap next: media (voice notes, video/audio, gallery, polls, location), chat management and privacy (mute, archive, disappearing messages, block/report), group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **Media and cards (ADR-0038)** — voice notes with waveform and speed, inline video/audio, a photo/video viewer, shared media/files/voice/links per chat, photo downscaling with blurred previews, view once, polls and quizzes, static and live location without map tiles, contact cards; `Permissions-Policy` and CSP `media-src` fixed for them.
+- [ ] Roadmap next: chat management and privacy (mute, archive, disappearing messages, block/report), group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

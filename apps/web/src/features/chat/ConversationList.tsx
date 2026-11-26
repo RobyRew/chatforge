@@ -1,6 +1,6 @@
 import type { ConversationSummary } from '@chatforge/types';
 import { useMemo, type ReactNode } from 'react';
-import { typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { excerpt, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import { fold, searchMessages, type SearchHit } from '../../lib/chatSearch';
 import { contactLabel, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
@@ -28,15 +28,7 @@ function preview(m: UiMessage): ReactNode {
   if (m.deleted) return <em>Message deleted</em>;
   if (m.service) return <em>{m.service.unpin ? 'Unpinned a message' : 'Pinned a message'}</em>;
   const who = m.mine ? 'You: ' : '';
-  if (m.attachment && !m.text) {
-    return (
-      <>
-        {who}
-        <Icon name="paperclip" size={13} className="cf-row__glyph" />
-        {m.attachment.name}
-      </>
-    );
-  }
+  if (m.poll || m.location || m.contact || m.once || m.viewed || (m.attachment && !m.text)) return `${who}${excerpt(m, 120)}`;
   return `${who}${plainText(m.text).replace(/\s+/g, ' ')}`;
 }
 

@@ -19,6 +19,43 @@ export interface AttachmentRef {
   mime: string;
   /** Plaintext byte length (the stored ciphertext is 16 bytes longer — the GCM tag). */
   size: number;
+  /** Pixel size of an image or video, so the bubble keeps its shape while the file decrypts. */
+  w?: number;
+  h?: number;
+  /** Seconds, for audio, video and voice notes. */
+  dur?: number;
+  /** A tiny blurred preview (`data:image/jpeg;base64,…`, a few KB) shown before the file is decrypted. */
+  thumb?: string;
+  /** A voice note recorded in the app (shown as a player with a waveform, not as a file). */
+  voice?: true;
+  /** Voice-note loudness, 0–31 per bar. */
+  wave?: number[];
+}
+
+const MAX_THUMB = 12_000;
+const MAX_WAVE = 96;
+
+/**
+ * Keep only the optional fields that check out. An attachment ref arrives from a peer inside the payload, so a thumb
+ * must be a small JPEG/PNG/WebP data URL (never something a browser would run), sizes must be sane numbers, and so on.
+ */
+export function sanitizeAttachment(r: AttachmentRef): AttachmentRef {
+  const out: AttachmentRef = { blobId: r.blobId, key: r.key, iv: r.iv, name: r.name.replace(/[/\\]/g, '_').slice(0, 200) || 'file', mime: r.mime.slice(0, 100), size: r.size };
+  const dim = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= 20_000 ? Math.round(v) : undefined);
+  const w = dim(r.w);
+  const h = dim(r.h);
+  if (w && h) {
+    out.w = w;
+    out.h = h;
+  }
+  if (typeof r.dur === 'number' && Number.isFinite(r.dur) && r.dur >= 0 && r.dur <= 86_400) out.dur = r.dur;
+  if (typeof r.thumb === 'string' && r.thumb.length <= MAX_THUMB && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(r.thumb)) out.thumb = r.thumb;
+  if (r.voice === true) out.voice = true;
+  if (Array.isArray(r.wave)) {
+    const wave = r.wave.slice(0, MAX_WAVE).map((n) => (typeof n === 'number' && Number.isFinite(n) ? Math.max(0, Math.min(31, Math.round(n))) : 0));
+    if (wave.length) out.wave = wave;
+  }
+  return out;
 }
 
 /** Matches the server-side cap in apps/api/src/modules/blobs.ts (25 MB of ciphertext). */
@@ -41,8 +78,11 @@ export function isAttachmentRef(v: unknown): v is AttachmentRef {
   return !!r && typeof r.blobId === 'string' && typeof r.key === 'string' && typeof r.iv === 'string' && typeof r.name === 'string' && typeof r.mime === 'string' && typeof r.size === 'number';
 }
 
+/** Optional metadata an attachment can carry (a preview, its size or length, a voice note's waveform). */
+export type AttachmentExtras = Partial<Pick<AttachmentRef, 'w' | 'h' | 'dur' | 'thumb' | 'voice' | 'wave'>>;
+
 /** Encrypt a file locally, upload the ciphertext, and return the reference to put in the payload. */
-export async function encryptAndUpload(file: File, conversationId: string): Promise<AttachmentRef> {
+export async function encryptAndUpload(file: File, conversationId: string, extras: AttachmentExtras = {}): Promise<AttachmentRef> {
   if (file.size > MAX_ATTACHMENT_BYTES) throw new Error(`"${file.name}" is too large (max ${Math.floor(MAX_ATTACHMENT_BYTES / 1024 / 1024)} MB)`);
 
   const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
@@ -72,6 +112,7 @@ export async function encryptAndUpload(file: File, conversationId: string): Prom
     name: file.name.replace(/[/\\]/g, '_').slice(0, 200) || 'file',
     mime: file.type || 'application/octet-stream',
     size: file.size,
+    ...extras,
   };
 }
 
@@ -114,6 +155,13 @@ export function attachmentUrl(ref: AttachmentRef): Promise<string> {
   return pending;
 }
 
+/** Drop a decrypted copy from this page (a view-once photo after it was opened). */
+export function forgetAttachmentUrl(blobId: string): void {
+  const cached = objectUrls.get(blobId);
+  objectUrls.delete(blobId);
+  void cached?.then((u) => URL.revokeObjectURL(u)).catch(() => undefined);
+}
+
 async function download(ref: AttachmentRef): Promise<string> {
   const res = await fetch(`${API_BASE}/api/blobs/${encodeURIComponent(ref.blobId)}`, { credentials: 'include' });
   if (!res.ok) throw new Error(res.status === 404 ? 'attachment is no longer available' : `download failed (${res.status})`);
@@ -132,11 +180,20 @@ const INLINE_MIME = /^(image\/(png|jpeg|gif|webp|avif|bmp)|video\/(mp4|webm|ogg)
 
 /** The type we're willing to tag a blob: URL with. Anything else becomes a plain download. */
 export function safeMime(mime: string): string {
-  return INLINE_MIME.test(mime) ? mime : 'application/octet-stream';
+  const base = mime.split(';')[0]!.trim().toLowerCase();
+  return INLINE_MIME.test(base) ? base : 'application/octet-stream';
 }
 
 export function isRenderableImage(mime: string): boolean {
   return /^image\/(png|jpeg|gif|webp|avif|bmp)$/.test(mime);
+}
+
+export function isPlayableVideo(mime: string): boolean {
+  return /^video\/(mp4|webm|ogg)$/.test(mime);
+}
+
+export function isPlayableAudio(mime: string): boolean {
+  return /^audio\/(mpeg|ogg|wav|webm|mp4)$/.test(mime);
 }
 
 export function formatBytes(n: number): string {

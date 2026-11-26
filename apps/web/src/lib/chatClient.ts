@@ -1,6 +1,6 @@
 import type { ChatMessageDTO, ClientFrame, ConversationPeer, ConversationSummary, PresenceState, ServerFrame } from '@chatforge/types';
 import { ApiError, api } from './api';
-import { encryptAndUpload, reuploadAttachment, type AttachmentRef } from './attachments';
+import { encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
   allOutbox,
   deleteChatDb,
@@ -23,9 +23,25 @@ import {
   type StoredConvState,
   type StoredMessage,
 } from './chatDb';
-import { encodeContent, encodeEdit, encodePin, encodeReaction, isContent, parsePayload, type ContentInput, type ReplyRef } from './chatPayload';
+import {
+  encodeContent,
+  encodeEdit,
+  encodeLocUpdate,
+  encodePin,
+  encodePollClose,
+  encodeReaction,
+  encodeViewed,
+  encodeVote,
+  isContent,
+  parsePayload,
+  type ContactSpec,
+  type ContentInput,
+  type PollSpec,
+  type ReplyRef,
+} from './chatPayload';
 import { chatWorker } from './chatWorkerClient';
 import { mentionedHandles, plainText } from './markdown';
+import { compressPhoto, formatDuration, mediaExtras } from './media';
 import { notify } from './notifications';
 import { readReceiptsEnabled } from './prefs';
 
@@ -99,11 +115,34 @@ interface Latest {
   body: string;
 }
 
+/** What kind of thing a view-once attachment is, for the label that replaces it. */
+export function onceKind(mime: string): 'photo' | 'video' | 'file' {
+  return mime.startsWith('image/') ? 'photo' : mime.startsWith('video/') ? 'video' : 'file';
+}
+
 /** Short text for a reply quote, a pin notice or a notification. */
-export function excerpt(m: Pick<MessageBody, 'text' | 'attachment'>, max = 80): string {
+export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'location' | 'contact' | 'once' | 'viewed'>, max = 80): string {
   const t = plainText(m.text).replace(/\s+/g, ' ').trim();
-  const s = t || (m.attachment ? `📎 ${m.attachment.name}` : '');
+  let s: string;
+  if (m.poll) s = `📊 ${m.poll.q}`;
+  else if (m.location) s = m.location.live ? '📍 Live location' : '📍 Location';
+  else if (m.contact) s = `👤 ${m.contact.name ?? m.contact.handle}`;
+  else if (m.once || m.viewed) s = `${(m.viewed?.kind ?? onceKind(m.attachment?.mime ?? '')) === 'video' ? '🎥 Video' : '📷 Photo'} · view once`;
+  else if (m.attachment?.voice) s = `🎤 Voice message${m.attachment.dur ? ` (${formatDuration(m.attachment.dur)})` : ''}`;
+  else s = t || (m.attachment ? (m.attachment.mime.startsWith('image/') ? '📷 Photo' : m.attachment.mime.startsWith('video/') ? '🎥 Video' : `${m.attachment.mime.startsWith('audio/') ? '🎵' : '📎'} ${m.attachment.name}`) : '');
+  if (t && (m.attachment || m.location) && !m.poll && !m.once) s = t;
   return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** A file to send and how: compressed as a photo (the default for images) or untouched as a document. */
+export interface SendFileOptions {
+  caption?: string;
+  replyTo?: ReplyRef;
+  /** Send untouched, shown as a document even if it is an image. */
+  asFile?: boolean;
+  once?: boolean;
+  /** A voice note recorded here: its length and waveform. */
+  voice?: { dur: number; wave: number[] };
 }
 
 /** Unread messages from others in a conversation, from this device's cache. */
@@ -173,6 +212,11 @@ class ChatClient {
   private recvTimer: ReturnType<typeof setTimeout> | null = null;
   /** Drafts as typed, saved to IndexedDB a moment later without re-rendering anything. */
   private draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * Live locations this page is sharing, by the message's client id. Updates go out while the page stays open; the
+   * message's seq is known once the server stored it.
+   */
+  private liveShares = new Map<string, { conversationId: string; until: number; watchId: number; seq: number | null; last: number; timer: ReturnType<typeof setTimeout> }>();
 
   private state: ChatState = {
     ready: false,
@@ -201,6 +245,10 @@ class ChatClient {
   }
   get myUsername(): string | null {
     return this.me?.username ?? null;
+  }
+  /** Show an error in the chat pane's banner (for actions started outside this client). */
+  showError(message: string): void {
+    this.emit({ error: message });
   }
   private emit(patch: Partial<ChatState>): void {
     this.state = { ...this.state, ...patch };
@@ -355,20 +403,17 @@ class ChatClient {
     if (!me) return;
     for (const e of this.outbox) {
       if (e.kind !== 'message' || !e.ui) continue;
+      const { ts, ...body } = e.ui;
       this.addMessage(e.conversationId, {
+        ...pickBody(body),
         id: e.clientId,
         conversationId: e.conversationId,
         senderId: me.id,
-        text: e.ui.text,
-        ts: e.ui.ts,
+        ts,
         seq: null,
         pending: !e.failed,
         mine: true,
         ...(e.failed ? { failed: true } : {}),
-        ...(e.ui.replyTo ? { replyTo: e.ui.replyTo } : {}),
-        ...(e.ui.attachment ? { attachment: e.ui.attachment } : {}),
-        ...(e.ui.forwarded ? { forwarded: true } : {}),
-        ...(e.ui.mentions ? { mentions: e.ui.mentions } : {}),
       });
     }
   }
@@ -488,8 +533,12 @@ class ChatClient {
         text: payload.text,
         ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
         ...(payload.t === 'file' ? { attachment: payload.file } : {}),
+        ...(payload.t === 'poll' ? { poll: payload.poll } : {}),
+        ...(payload.t === 'location' ? { location: { ...payload.loc, updatedAt: payload.ts } } : {}),
+        ...(payload.t === 'contact' ? { contact: payload.contact } : {}),
         ...(payload.fwd ? { forwarded: true } : {}),
         ...(payload.mentions ? { mentions: payload.mentions } : {}),
+        ...(payload.once && payload.t === 'file' ? { once: true } : {}),
       });
       await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
       this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine: false });
@@ -512,10 +561,42 @@ class ChatClient {
         if (notice) await this.addNotice(conversationId, m.seq, m.senderId, payload.ts, notice);
         break;
       }
+      case 'vote':
+        this.applyVote(conversationId, payload.targetSeq, m.senderId, payload.choices);
+        break;
+      case 'pollclose':
+        this.updateMessage(conversationId, payload.targetSeq, (t) => (t.poll && t.senderId === m.senderId ? { ...t, poll: { ...t.poll, closed: true } } : t));
+        break;
+      case 'locupd':
+        this.updateMessage(conversationId, payload.targetSeq, (t) => {
+          // Only its own sender moves a live location, and only while it is live.
+          if (!t.location?.live || t.senderId !== m.senderId || t.location.stopped) return t;
+          return { ...t, location: { ...t.location, lat: payload.lat, lon: payload.lon, ...(payload.acc !== undefined ? { acc: payload.acc } : {}), updatedAt: payload.ts, ...(payload.stop ? { stopped: true } : {}) } };
+        });
+        break;
+      case 'viewed':
+        this.updateMessage(conversationId, payload.targetSeq, (t) =>
+          t.mine && t.once && !t.openedBy?.includes(m.senderId) ? { ...t, openedBy: [...(t.openedBy ?? []), m.senderId] } : t,
+        );
+        break;
       case 'unknown':
         break;
     }
     return null;
+  }
+
+  /** A vote replaces the voter's earlier one; a quiz takes only the first; a closed poll takes none. */
+  private applyVote(conversationId: string, targetSeq: number, voterId: string, choices: number[]): void {
+    this.updateMessage(conversationId, targetSeq, (t) => {
+      if (!t.poll || t.poll.closed) return t;
+      const valid = choices.filter((c) => c < t.poll!.opts.length);
+      const picked = t.poll.multi ? valid : valid.slice(0, 1);
+      const votes = { ...(t.votes ?? {}) };
+      if (t.poll.quiz !== undefined && votes[voterId]?.length) return t;
+      if (picked.length) votes[voterId] = picked;
+      else delete votes[voterId];
+      return { ...t, votes };
+    });
   }
 
   /** Start (or open) a DM by email or @username. */
@@ -675,17 +756,21 @@ class ChatClient {
    * Show a message as pending, encrypt it and queue it. `file` must already be uploaded (its ref carries the key the
    * server never sees). The bubble id is the outbox client id until the server confirms a seq.
    */
-  private async sendContent(conversationId: string, input: ContentInput, existingId?: string): Promise<void> {
+  private async sendContent(conversationId: string, input: ContentInput, existingId?: string, newId?: string): Promise<void> {
     if (!this.me) return;
-    const clientId = existingId ?? crypto.randomUUID();
+    const clientId = existingId ?? newId ?? crypto.randomUUID();
     const ts = Date.now();
     const ui = {
       text: input.text,
       ts,
       ...(input.replyTo ? { replyTo: input.replyTo } : {}),
       ...(input.file ? { attachment: input.file } : {}),
+      ...(input.poll ? { poll: input.poll } : {}),
+      ...(input.loc ? { location: { ...input.loc, updatedAt: ts } } : {}),
+      ...(input.contact ? { contact: input.contact } : {}),
       ...(input.fwd ? { forwarded: true } : {}),
       ...(input.mentions?.length ? { mentions: input.mentions } : {}),
+      ...(input.once && input.file ? { once: true } : {}),
     };
     if (!existingId) this.addMessage(conversationId, { ...ui, id: clientId, conversationId, senderId: this.me.id, seq: null, pending: true, mine: true });
     try {
@@ -700,16 +785,32 @@ class ChatClient {
 
   /**
    * Send a file. It is encrypted and uploaded first (the bubble shows as "uploading"), then the
-   * reference — including the key the server never sees — goes out inside the E2E payload.
+   * reference — including the key the server never sees — goes out inside the E2E payload. Photos are scaled down
+   * unless sent as a file; images and videos get a tiny preview so the bubble has its shape before decrypting.
    */
-  async sendAttachment(conversationId: string, file: File, caption = '', replyTo?: ReplyRef): Promise<void> {
+  async sendAttachment(conversationId: string, original: File, opts: SendFileOptions = {}): Promise<void> {
     if (!this.me) return;
+    const caption = opts.caption ?? '';
     const clientId = crypto.randomUUID();
     const ts = Date.now();
-    this.addMessage(conversationId, { id: clientId, conversationId, senderId: this.me.id, text: caption, ts, seq: null, pending: true, mine: true, uploading: true, ...(replyTo ? { replyTo } : {}) });
+    this.addMessage(conversationId, {
+      id: clientId,
+      conversationId,
+      senderId: this.me.id,
+      text: caption,
+      ts,
+      seq: null,
+      pending: true,
+      mine: true,
+      uploading: true,
+      ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+      ...(opts.once ? { once: true } : {}),
+    });
     let ref: AttachmentRef;
     try {
-      ref = await encryptAndUpload(file, conversationId);
+      const file = opts.asFile || opts.voice ? original : await compressPhoto(original);
+      const extras: AttachmentExtras = opts.voice ? { voice: true, dur: opts.voice.dur, wave: opts.voice.wave } : opts.asFile ? {} : await mediaExtras(file);
+      ref = await encryptAndUpload(file, conversationId, extras);
     } catch (e) {
       this.removeById(conversationId, clientId); // nothing was sent — drop the optimistic bubble
       this.emit({ error: e instanceof Error ? e.message : String(e) });
@@ -717,7 +818,97 @@ class ChatClient {
     }
     this.updateById(conversationId, clientId, (m) => ({ ...m, attachment: ref, uploading: false }));
     const mentions = this.mentionsIn(conversationId, caption);
-    await this.sendContent(conversationId, { text: caption, file: ref, ...(replyTo ? { replyTo } : {}), mentions }, clientId);
+    await this.sendContent(conversationId, { text: caption, file: ref, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}), mentions, ...(opts.once ? { once: true } : {}) }, clientId);
+  }
+
+  async sendPoll(conversationId: string, poll: PollSpec): Promise<void> {
+    await this.sendContent(conversationId, { text: poll.q, poll });
+  }
+
+  async sendContact(conversationId: string, contact: ContactSpec): Promise<void> {
+    await this.sendContent(conversationId, { text: '', contact });
+  }
+
+  /**
+   * Share where I am. With `liveMinutes`, the location keeps updating (as encrypted `locupd` frames, at most every
+   * 15 seconds) for that long while this page stays open, or until stopped.
+   */
+  async sendLocation(conversationId: string, liveMinutes?: number): Promise<void> {
+    const pos = await currentPosition();
+    const until = liveMinutes ? Date.now() + liveMinutes * 60_000 : undefined;
+    const clientId = crypto.randomUUID();
+    if (until) this.watchLive(clientId, conversationId, until);
+    await this.sendContent(conversationId, { text: '', loc: { ...pos, ...(until ? { live: until } : {}) } }, undefined, clientId);
+  }
+
+  /** Stop sharing a live location now. */
+  async stopLiveLocation(conversationId: string, seq: number): Promise<void> {
+    const msg = (this.state.messages[conversationId] ?? []).find((m) => m.seq === seq);
+    if (!msg?.mine || !msg.location?.live) return;
+    for (const [id, share] of this.liveShares) if (share.conversationId === conversationId && share.seq === seq) this.endLive(id);
+    this.updateMessage(conversationId, seq, (m) => (m.location ? { ...m, location: { ...m.location, stopped: true } } : m));
+    await this.sendControl(conversationId, encodeLocUpdate(seq, msg.location, true), 'control');
+  }
+
+  private watchLive(clientId: string, conversationId: string, until: number): void {
+    if (!navigator.geolocation) return;
+    const watchId = navigator.geolocation.watchPosition(
+      (p) => void this.onLivePosition(clientId, { lat: p.coords.latitude, lon: p.coords.longitude, acc: Math.round(p.coords.accuracy) }),
+      () => undefined,
+      { enableHighAccuracy: true, maximumAge: 10_000 },
+    );
+    const timer = setTimeout(() => this.endLive(clientId), until - Date.now());
+    this.liveShares.set(clientId, { conversationId, until, watchId, seq: null, last: Date.now(), timer });
+  }
+
+  private async onLivePosition(clientId: string, loc: { lat: number; lon: number; acc: number }): Promise<void> {
+    const share = this.liveShares.get(clientId);
+    if (!share || share.seq === null || Date.now() - share.last < 15_000) return;
+    if (Date.now() > share.until) return this.endLive(clientId);
+    share.last = Date.now();
+    const seq = share.seq;
+    this.updateMessage(share.conversationId, seq, (m) => (m.location ? { ...m, location: { ...m.location, ...loc, updatedAt: Date.now() } } : m));
+    await this.sendControl(share.conversationId, encodeLocUpdate(seq, loc), 'control');
+  }
+
+  private endLive(clientId: string): void {
+    const share = this.liveShares.get(clientId);
+    if (!share) return;
+    navigator.geolocation?.clearWatch(share.watchId);
+    clearTimeout(share.timer);
+    this.liveShares.delete(clientId);
+  }
+
+  /** Vote on a poll (replacing my earlier vote); an empty list withdraws it. */
+  async vote(conversationId: string, seq: number, choices: number[]): Promise<void> {
+    if (!this.me) return;
+    this.applyVote(conversationId, seq, this.me.id, choices);
+    await this.sendControl(conversationId, encodeVote(seq, choices), 'control');
+  }
+
+  /** Stop a poll I created from taking votes. */
+  async closePoll(conversationId: string, seq: number): Promise<void> {
+    const msg = (this.state.messages[conversationId] ?? []).find((m) => m.seq === seq);
+    if (!msg?.mine || !msg.poll || msg.poll.closed) return;
+    this.updateMessage(conversationId, seq, (m) => (m.poll ? { ...m, poll: { ...m.poll, closed: true } } : m));
+    await this.sendControl(conversationId, encodePollClose(seq), 'control');
+  }
+
+  /**
+   * A view-once photo or video was opened: forget its key on this device (the decrypted copy too) and tell the
+   * sender. This is a promise the app keeps, not a cryptographic one — the person could have photographed the screen.
+   */
+  async consumeViewOnce(conversationId: string, seq: number): Promise<void> {
+    const msg = (this.state.messages[conversationId] ?? []).find((m) => m.seq === seq);
+    if (!msg || msg.mine || !msg.once || !msg.attachment) return;
+    forgetAttachmentUrl(msg.attachment.blobId);
+    const kind = onceKind(msg.attachment.mime);
+    this.updateMessage(conversationId, seq, (m) => {
+      const next: UiMessage = { ...m, viewed: { kind } };
+      delete next.attachment;
+      return next;
+    });
+    await this.sendControl(conversationId, encodeViewed(seq), 'control');
   }
 
   /**
@@ -727,13 +918,23 @@ class ChatClient {
    */
   async forwardMessages(sourceId: string, messageIds: string[], targetIds: string[]): Promise<number> {
     const source = this.state.messages[sourceId] ?? [];
-    const picked = messageIds.map((id) => source.find((m) => m.id === id)).filter((m): m is UiMessage => !!m && !m.deleted && !m.service && (!!m.text || !!m.attachment));
+    // Polls, view-once media and live locations do not forward (as in WhatsApp); a static location and a contact card do.
+    const picked = messageIds
+      .map((id) => source.find((m) => m.id === id))
+      .filter((m): m is UiMessage => !!m && !m.deleted && !m.service && !m.poll && !m.once && !m.viewed && !m.location?.live && (!!m.text || !!m.attachment || !!m.location || !!m.contact));
     let sent = 0;
     for (const target of targetIds) {
       for (const m of picked) {
         try {
           const file = m.attachment ? await reuploadAttachment(m.attachment, target) : undefined;
-          await this.sendContent(target, { text: m.text, ...(file ? { file } : {}), fwd: true, mentions: this.mentionsIn(target, m.text) });
+          await this.sendContent(target, {
+            text: m.text,
+            ...(file ? { file } : {}),
+            ...(m.location ? { loc: { lat: m.location.lat, lon: m.location.lon, ...(m.location.acc !== undefined ? { acc: m.location.acc } : {}) } } : {}),
+            ...(m.contact ? { contact: m.contact } : {}),
+            fwd: true,
+            mentions: this.mentionsIn(target, m.text),
+          });
           sent += 1;
         } catch (e) {
           this.emit({ error: e instanceof Error ? e.message : String(e) });
@@ -753,9 +954,13 @@ class ChatClient {
     await this.sendContent(conversationId, {
       text: msg.text,
       ...(msg.attachment ? { file: msg.attachment } : {}),
+      ...(msg.poll ? { poll: { q: msg.poll.q, opts: msg.poll.opts, multi: msg.poll.multi, ...(msg.poll.quiz !== undefined ? { quiz: msg.poll.quiz } : {}) } } : {}),
+      ...(msg.location ? { loc: { lat: msg.location.lat, lon: msg.location.lon, ...(msg.location.acc !== undefined ? { acc: msg.location.acc } : {}) } } : {}),
+      ...(msg.contact ? { contact: msg.contact } : {}),
       ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
       ...(msg.forwarded ? { fwd: true } : {}),
       ...(msg.mentions ? { mentions: msg.mentions } : {}),
+      ...(msg.once ? { once: true } : {}),
     });
   }
 
@@ -1249,6 +1454,8 @@ class ChatClient {
     next[idx] = updated;
     this.setMessages(conversationId, next);
     void putMessage(this.toStored(updated));
+    const share = this.liveShares.get(clientId);
+    if (share) share.seq = seq;
   }
 
   private setTyping(conversationId: string, userId: string): void {
@@ -1316,3 +1523,15 @@ function bump(map: Record<string, Record<string, number>>, conversationId: strin
 }
 
 export const chatClient = new ChatClient();
+
+/** The device's position, asked for once (the browser shows its own permission prompt the first time). */
+function currentPosition(): Promise<{ lat: number; lon: number; acc: number }> {
+  return new Promise((resolve, reject) => {
+    if (!navigator.geolocation) return reject(new Error('This browser cannot share a location.'));
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lon: p.coords.longitude, acc: Math.round(p.coords.accuracy) }),
+      (e) => reject(new Error(e.code === e.PERMISSION_DENIED ? 'Location access was refused. Allow it for this site to share where you are.' : "Couldn't get your location.")),
+      { enableHighAccuracy: true, timeout: 15_000, maximumAge: 30_000 },
+    );
+  });
+}

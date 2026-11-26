@@ -2,6 +2,7 @@ import type { ConversationSummary } from '@chatforge/types';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
+import { isPlayableVideo, isRenderableImage } from '../../lib/attachments';
 import { searchMessages } from '../../lib/chatSearch';
 import { contactLabel, contactsStore, handleFor, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
@@ -10,12 +11,14 @@ import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
 import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
-import { Bubble, saveAttachment, ServiceRow, type Receipt } from './Bubble';
+import { Bubble, ServiceRow, type Receipt } from './Bubble';
 import { Composer, type MentionCandidate } from './Composer';
 import { ContextMenu } from './ContextMenu';
+import { ConversationInfo } from './ConversationInfo';
 import { EmojiPicker } from './EmojiPicker';
 import { ForwardSheet } from './ForwardSheet';
 import { GroupPanel } from './GroupPanel';
+import { Lightbox, saveAttachment } from './Media';
 import { MessageInfo } from './MessageInfo';
 import type { MentionInfo } from './MessageText';
 import { PinnedBar } from './PinnedBar';
@@ -80,11 +83,14 @@ export function Thread({
   myId,
   onBack,
   jump,
+  onOpenChat,
 }: {
   conversation: ConversationSummary;
   state: ChatState;
   myId: string;
   onBack: () => void;
+  /** Start or open a chat with someone (a contact card's Message button). */
+  onOpenChat: (handle: string) => void;
   /** Show this message once the thread is open (search results, starred messages). */
   jump?: { seq: number; n: number } | null;
 }): ReactNode {
@@ -123,6 +129,8 @@ export function Thread({
   const [query, setQuery] = useState('');
   const [hitIndex, setHitIndex] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
+  const [viewer, setViewer] = useState<{ index: number; once?: number } | null>(null);
+  const [infoOpen, setInfoOpen] = useState(false);
   // Where the "New messages" divider sits: fixed when the conversation opens, so it does not move while reading.
   const [unreadFrom, setUnreadFrom] = useState<number | null>(() => firstUnreadSeq(state, convId));
   const [unreadAtOpen, setUnreadAtOpen] = useState(() => unreadCount(state, convId));
@@ -158,6 +166,11 @@ export function Thread({
     [people, contacts],
   );
 
+  // Photos and videos the viewer pages through (view-once items open on their own).
+  const gallery = useMemo(
+    () => messages.filter((m) => !m.deleted && !m.once && !m.viewed && m.attachment && !m.attachment.voice && (isRenderableImage(m.attachment.mime) || isPlayableVideo(m.attachment.mime))),
+    [messages],
+  );
   const hits = useMemo(() => (searchOpen ? searchMessages(messages.map((m) => ({ ...m })), query) : []), [searchOpen, messages, query]);
   const visible = useMemo(() => messages.slice(Math.max(0, messages.length - limit)), [messages, limit]);
   const rows = useMemo(() => toRows(visible, unreadFrom, unreadAtOpen), [visible, unreadFrom, unreadAtOpen]);
@@ -411,7 +424,7 @@ export function Thread({
         dragDepth.current = 0;
         setDragging(false);
         for (const file of Array.from(e.dataTransfer.files).slice(0, 10)) {
-          void chatClient.sendAttachment(convId, file, '', replyTo ?? undefined);
+          void chatClient.sendAttachment(convId, file, replyTo ? { replyTo } : {});
         }
         setReplyTo(null);
       }}
@@ -431,13 +444,13 @@ export function Thread({
             </>
           )}
         </span>
-        <div className="cf-topbar__titles">
-          <p className="cf-topbar__title">{title}</p>
-          <p className="cf-topbar__sub">
+        <button type="button" className="cf-topbar__titles" onClick={() => setInfoOpen(true)} title="Chat info and shared media">
+          <span className="cf-topbar__title">{title}</span>
+          <span className="cf-topbar__sub">
             <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
             {status && !typingLine && <span>{status}</span>}
-          </p>
-        </div>
+          </span>
+        </button>
         <div className="cf-topbar__actions">
           <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
           {isGroup ? (
@@ -539,6 +552,13 @@ export function Thread({
                   onMenu={(seq, x, y) => setMenu({ seq, x, y })}
                   onJump={jumpTo}
                   onInfo={setInfoSeq}
+                  onOpenMedia={(seq) => {
+                    const i = gallery.findIndex((g) => g.seq === seq);
+                    if (i !== -1) setViewer({ index: i });
+                  }}
+                  onOpenOnce={(seq) => setViewer({ index: 0, once: seq })}
+                  onOpenChat={onOpenChat}
+                  nameOf={senderLabel}
                 />
               </div>
             ),
@@ -618,7 +638,43 @@ export function Thread({
         />
       )}
 
+      {infoOpen && (
+        <ConversationInfo
+          conversation={conversation}
+          state={state}
+          title={title}
+          subtitle={isGroup ? `${conversation.peers.length + 1} members` : undefined}
+          onClose={() => setInfoOpen(false)}
+          onJump={jumpTo}
+          onOpenMedia={(seq) => {
+            const i = gallery.findIndex((g) => g.seq === seq);
+            if (i !== -1) setViewer({ index: i });
+          }}
+        />
+      )}
+
       {infoMsg && <MessageInfo m={infoMsg} conversation={conversation} state={state} onClose={() => setInfoSeq(null)} />}
+
+      {viewer &&
+        (viewer.once !== undefined ? (
+          (() => {
+            const item = messages.find((m) => m.seq === viewer.once);
+            return item?.attachment ? (
+              <Lightbox
+                items={[item]}
+                index={0}
+                once
+                onIndex={() => undefined}
+                onClose={() => {
+                  setViewer(null);
+                  void chatClient.consumeViewOnce(convId, viewer.once!);
+                }}
+              />
+            ) : null;
+          })()
+        ) : (
+          <Lightbox items={gallery} index={Math.min(viewer.index, gallery.length - 1)} onIndex={(index) => setViewer({ index })} onClose={() => setViewer(null)} />
+        ))}
 
       {reactPicker && (
         <EmojiPicker

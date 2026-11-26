@@ -86,9 +86,12 @@ permission, because there is no mechanism that could implement one.
   leaves the account's existing chats unreadable on this browser, because group state exists nowhere
   else, and it withdraws the account's unclaimed KeyPackages.
 - **The payload inside the ciphertext is structured** (`apps/web/src/lib/chatPayload.ts`). *Content*
-  (`msg`, `file`) becomes a message and may carry a reply quote, a "forwarded" flag and the user ids it
-  @mentions. *Control* frames change something earlier: `reaction`, `edit` (only the original sender's edit is
-  applied; the earlier versions are kept on the device) and `pin`. Replies, reactions, edits and pins
+  (`msg`, `file`, `poll`, `location`, `contact`) becomes a message and may carry a reply quote, a "forwarded"
+  flag, the user ids it @mentions, and `once` (view once). *Control* frames change something earlier:
+  `reaction`, `edit` (only the original sender's edit is applied; the earlier versions are kept on the device),
+  `pin`, `vote` / `pollclose`, `locupd` (a live location moving; only its sender's updates count) and `viewed`
+  (a view-once item was opened). A file's payload also carries its pixel size or length, a few-KB blurred
+  preview, and for voice notes the waveform — all inside the ciphertext, all validated on receipt. Replies, reactions, edits and pins
   reference a message by its **`seq`** — the per-conversation sequence number, which is the only id both peers
   share (local ids differ between sender and receiver). A `t` the client does not know is ignored rather than
   shown. Attachment keys and filenames ride in here too. The text is stored as typed; formatting
@@ -130,6 +133,20 @@ permission, because there is no mechanism that could implement one.
   (`lib/chatSearch.ts`): case- and accent-insensitive, across every conversation, plus attachment names.
 - **Device-only state:** stars, drafts and the pinned list live in IndexedDB (`convState`); a pin is sent to
   everyone as an encrypted control frame, and each device builds the list from the pins it decrypted.
+
+## Media
+
+- **Photos are scaled down in the browser** (longest side 2560 px, JPEG) before they are encrypted, unless sent
+  as a file; a few-KB blurred preview and the pixel size ride in the payload, so the bubble has its final shape
+  before the photo is decrypted. Videos, audio and files decrypt only when asked.
+- **Voice notes** are recorded with `MediaRecorder` (Opus in WebM, or AAC in MP4 on Safari), encrypted like any
+  file, and played with a waveform, seeking and 1×/1.5×/2×.
+- **View once** is a promise the app keeps, not a cryptographic guarantee: after the receiver closes the viewer,
+  their device forgets the key and the decrypted copy, and the sender sees "Opened". Nothing stops a screenshot.
+- **Live location** sends `locupd` frames (at most one per 15 s) while the sharer's page is open, until the chosen
+  time runs out or they stop it; a closed tab stops updating, and the card shows when it last moved.
+- The web server's `Permissions-Policy` allows microphone, camera, geolocation and screen capture for the app's own
+  origin only, and the CSP allows `blob:` media (decrypted audio and video play from blob URLs).
 
 ## Groups
 
@@ -196,6 +213,8 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Vault (saved imported chats) | **Ciphertext only** | Device key or passphrase-derived key |
 | Who talks to whom, and when | **Yes** | Membership and `seq`/timestamps are needed to route and order |
 | Attachment byte size | **Yes** | Needed to enforce the per-user quota |
+| What an attachment is (photo, video, voice note), its preview, length or waveform | **No** | Inside the encrypted payload, with its key and name |
+| Polls, votes, shared locations, contact cards | **No** | Encrypted payloads; a location is read by the browser and never sent to a map provider (no map tiles load) |
 | Email, display name, username, bio, status | **Yes** | Profile data; needed to render a peer list |
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |
 | Presence / typing / read and delivery receipts | **Yes** | Routing signals; receipts are stored as per-member positions (how far each member has received and read) |

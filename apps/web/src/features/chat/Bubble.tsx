@@ -1,9 +1,10 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { attachmentUrl, formatBytes, isRenderableImage, type AttachmentRef } from '../../lib/attachments';
+import type { CSSProperties, ReactNode } from 'react';
 import { chatClient, type UiMessage } from '../../lib/chatClient';
 import { Icon } from '../../ui/Icon';
 import { hueOf } from './Avatar';
+import { ContactCard, LocationCard, PollCard } from './Cards';
 import { useLongPress } from './ContextMenu';
+import { MediaBlock } from './Media';
 import { MessageText, type MentionInfo } from './MessageText';
 
 export type Receipt = 'pending' | 'failed' | 'sent' | 'delivered' | 'read';
@@ -30,6 +31,10 @@ export function Bubble({
   onMenu,
   onJump,
   onInfo,
+  onOpenMedia,
+  onOpenOnce,
+  onOpenChat,
+  nameOf,
 }: {
   m: UiMessage;
   cont: boolean;
@@ -44,6 +49,10 @@ export function Bubble({
   onMenu: (seq: number, x: number, y: number) => void;
   onJump: (seq: number) => void;
   onInfo: (seq: number) => void;
+  onOpenMedia: (seq: number) => void;
+  onOpenOnce: (seq: number) => void;
+  onOpenChat: (handle: string) => void;
+  nameOf: (userId: string) => string;
 }): ReactNode {
   const press = useLongPress((x, y) => {
     if (m.seq !== null) onMenu(m.seq, x, y);
@@ -56,7 +65,7 @@ export function Bubble({
       className={`cf-msg ${m.mine ? 'cf-msg--out' : 'cf-msg--in'}${cont ? ' is-cont' : ''}${m.pending ? ' is-pending' : ''}${m.failed ? ' is-failed' : ''}${flash ? ' is-flash' : ''}${mentionsMe ? ' is-mention' : ''}`}
     >
       <div className="cf-msg__line">
-        <div {...press} className={`cf-bubble${m.deleted ? ' is-deleted' : ''}`}>
+        <div {...press} className={`cf-bubble${m.deleted ? ' is-deleted' : ''}${m.poll || m.location ? ' is-card' : ''}`}>
           {who && (
             <p className="cf-bubble__who" style={{ '--who-hue': hueOf(who) } as CSSProperties}>
               {who}
@@ -86,8 +95,11 @@ export function Bubble({
             </p>
           ) : (
             <>
-              {m.attachment && <Attachment att={m.attachment} />}
-              {m.text && <MessageText text={m.text} resolveMention={resolveMention} highlight={highlight} />}
+              {(m.attachment || m.once || m.viewed) && <MediaBlock m={m} onOpen={() => m.seq !== null && onOpenMedia(m.seq)} onOpenOnce={() => m.seq !== null && onOpenOnce(m.seq)} />}
+              {m.poll && <PollCard m={m} myId={myId} conversationId={conversationId} nameOf={nameOf} />}
+              {m.location && <LocationCard m={m} conversationId={conversationId} />}
+              {m.contact && <ContactCard m={m} onOpenChat={onOpenChat} />}
+              {m.text && !m.poll && <MessageText text={m.text} resolveMention={resolveMention} highlight={highlight} />}
             </>
           )}
           <span className="cf-bubble__time">
@@ -164,86 +176,4 @@ export function ServiceRow({ m, actor, onJump }: { m: UiMessage; actor: string; 
       </span>
     </div>
   );
-}
-
-/**
- * An attachment inside a bubble. Images decrypt and render inline; anything else stays a chip until
- * you ask for it, so a big file isn't downloaded just by scrolling past it.
- */
-export function Attachment({ att }: { att: AttachmentRef }): ReactNode {
-  const isImage = isRenderableImage(att.mime);
-  const [url, setUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!isImage) return;
-    let cancelled = false;
-    setLoading(true);
-    attachmentUrl(att)
-      .then((u) => !cancelled && setUrl(u))
-      .catch((e: unknown) => !cancelled && setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [att, isImage]);
-
-  if (error) {
-    return (
-      <p className="cf-bubble__note is-error">
-        <Icon name="alert" size={14} /> {error}
-      </p>
-    );
-  }
-
-  if (isImage) {
-    if (!url) {
-      return <div className="cf-bubble__imgwait">{loading && <span className="cf-spinner" aria-label="Decrypting" />}</div>;
-    }
-    return (
-      <a href={url} target="_blank" rel="noreferrer noopener" className="cf-bubble__imglink">
-        <img src={url} alt={att.name} className="cf-bubble__img" />
-      </a>
-    );
-  }
-
-  return (
-    <div className="cf-att">
-      <span className="cf-att__icon" aria-hidden="true">
-        <Icon name="file" size={17} />
-      </span>
-      <span className="cf-att__text">
-        <span className="cf-att__name">{att.name}</span>
-        <span className="cf-att__size">{formatBytes(att.size)}</span>
-      </span>
-      <button
-        type="button"
-        className="cf-iconbtn"
-        aria-label={`Save ${att.name}`}
-        title="Decrypt and save"
-        disabled={loading}
-        onClick={() => {
-          setLoading(true);
-          setError(null);
-          void saveAttachment(att)
-            .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-            .finally(() => setLoading(false));
-        }}
-      >
-        {loading ? <span className="cf-spinner" aria-hidden="true" /> : <Icon name="download" size={17} />}
-      </button>
-    </div>
-  );
-}
-
-/** Decrypt an attachment and hand it to the browser as a download. */
-export async function saveAttachment(att: AttachmentRef): Promise<void> {
-  const url = await attachmentUrl(att);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = att.name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
 }

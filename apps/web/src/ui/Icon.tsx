@@ -17,6 +17,20 @@ const CHATFORGE_PATHS = {
   refresh: '<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5V9H15"/>',
   eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/>',
   checks: '<path d="m2 12.5 4.5 4.5L16 7.5"/><path d="m11 16 1 1 9.5-9.5"/>',
+  play: '<path d="M8 5.5v13a.8.8 0 0 0 1.2.7l10.3-6.5a.8.8 0 0 0 0-1.4L9.2 4.8A.8.8 0 0 0 8 5.5z"/>',
+  pause: '<rect x="6.5" y="5" width="3.8" height="14" rx="1"/><rect x="13.7" y="5" width="3.8" height="14" rx="1"/>',
+  bellOff: '<path d="M8.6 5.6A5.5 5.5 0 0 1 17.5 11v5l1.5 2.2H8"/><path d="M6.5 11v5L5 18.2h3"/><path d="M10 20.5a2.3 2.3 0 0 0 4 0"/><path d="m3.5 3.5 17 17"/>',
+  archive: '<rect x="3.5" y="4.5" width="17" height="4.5" rx="1.2"/><path d="M5 9v9.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M10 13h4"/>',
+  timer: '<circle cx="12" cy="13.5" r="7"/><path d="M12 9.5v4l2.5 2"/><path d="M9.5 3h5"/>',
+  block: '<circle cx="12" cy="12" r="8.5"/><path d="m6 18 12-12"/>',
+  flag: '<path d="M5.5 20.5V4"/><path d="M5.5 4.5h11l-2.2 4 2.2 4h-11"/>',
+  link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+  micOff: '<path d="M9 9v2a3 3 0 0 0 5 2.2"/><path d="M15 9.5V6a3 3 0 0 0-5.6-1.5"/><path d="M5.5 11a6.5 6.5 0 0 0 10.6 5"/><path d="M18.5 11a6.4 6.4 0 0 1-.6 2.7"/><path d="M12 17.5V21"/><path d="m3.5 3.5 17 17"/>',
+  cameraOff: '<path d="M14.5 17.5H5a1.5 1.5 0 0 1-1.5-1.5V8A1.5 1.5 0 0 1 5 6.5h1.5"/><path d="M10 6.5h4.5A1.5 1.5 0 0 1 16 8v4.5l4.5-3v9"/><path d="m3.5 3.5 17 17"/>',
+  phoneOff: '<path d="M4.5 13.6a14 14 0 0 1 15 0l-.4 2.6a1.2 1.2 0 0 1-1.4 1l-2.6-.6a1.2 1.2 0 0 1-.9-1v-1.8a10 10 0 0 0-4.4 0v1.8a1.2 1.2 0 0 1-.9 1l-2.6.6a1.2 1.2 0 0 1-1.4-1z"/>',
+  screen: '<rect x="3" y="4.5" width="18" height="12" rx="1.8"/><path d="M8.5 20h7M12 16.5V20"/><path d="m9.5 10.5 2.5-2.5 2.5 2.5M12 8v5"/>',
+  at: '<circle cx="12" cy="12" r="3.5"/><path d="M15.5 12v1.5a2.5 2.5 0 0 0 5 0V12a8.5 8.5 0 1 0-3.3 6.7"/>',
+  qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 20h1M20 14v1"/>',
 } as const;
 
 const PATHS: Record<IconName, string> = { ...ICON_PATHS, ...CHATFORGE_PATHS };

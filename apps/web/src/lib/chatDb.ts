@@ -52,9 +52,38 @@ export interface MessageBody {
   /** Starred on this device. Never sent anywhere. */
   starred?: boolean;
   service?: ServiceNotice;
+  poll?: { q: string; opts: string[]; multi: boolean; quiz?: number; closed?: boolean };
+  /** Per voter, the options they chose. */
+  votes?: Record<string, number[]>;
+  /** A shared location; `live` (ms) while it is updated, `stopped` once its sender ended it early. */
+  location?: { lat: number; lon: number; acc?: number; live?: number; updatedAt?: number; stopped?: boolean };
+  contact?: { handle: string; name?: string };
+  /** View once. On the receiving side `viewed` replaces the attachment once opened: its key is gone from this device. */
+  once?: boolean;
+  viewed?: { kind: 'photo' | 'video' | 'file' };
+  /** On the sending side: who opened a view-once message. */
+  openedBy?: string[];
 }
 
-const BODY_KEYS = ['text', 'replyTo', 'reactions', 'attachment', 'editedAt', 'edits', 'forwarded', 'mentions', 'starred', 'service'] as const satisfies ReadonlyArray<keyof MessageBody>;
+const BODY_KEYS = [
+  'text',
+  'replyTo',
+  'reactions',
+  'attachment',
+  'editedAt',
+  'edits',
+  'forwarded',
+  'mentions',
+  'starred',
+  'service',
+  'poll',
+  'votes',
+  'location',
+  'contact',
+  'once',
+  'viewed',
+  'openedBy',
+] as const satisfies ReadonlyArray<keyof MessageBody>;
 
 /** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */
 export function pickBody(m: MessageBody): MessageBody {
@@ -100,7 +129,7 @@ export interface OutboxEntry {
   /** Set when a message gave up after its attempts; it stays until the user retries or deletes it. */
   failed?: boolean;
   /** For `message` entries: what the pending bubble shows after a reload. */
-  ui?: { text: string; ts: number; replyTo?: { seq: number; text: string; senderId: string }; attachment?: AttachmentRef; forwarded?: boolean; mentions?: string[] };
+  ui?: Pick<MessageBody, 'text' | 'replyTo' | 'attachment' | 'forwarded' | 'mentions' | 'poll' | 'location' | 'contact' | 'once'> & { ts: number };
   /** For a control frame that shows in the timeline (a pin): the notice to add at its `seq` once stored. */
   notice?: ServiceNotice;
 }

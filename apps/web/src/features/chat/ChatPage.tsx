@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, type Me, type VaultItem } from '../../lib/api';
 import { signIn } from '../../lib/authClient';
-import { unreadCount } from '../../lib/chatClient';
+import { chatClient, unreadCount } from '../../lib/chatClient';
 import { useContacts } from '../../lib/contacts';
 import { useMe } from '../../lib/useMe';
 import { Banner, IconButton, Loading, Notice, Segmented } from '../../ui/controls';
@@ -175,7 +175,19 @@ function ChatApp({ me }: { me: Me }): ReactNode {
           {activeVaultId ? (
             <VaultView id={activeVaultId} conversations={state.conversations} onChanged={() => undefined} onBack={back} />
           ) : active ? (
-            <Thread conversation={active} state={state} myId={me.id} onBack={back} jump={jump} />
+            <Thread
+              conversation={active}
+              state={state}
+              myId={me.id}
+              onBack={back}
+              jump={jump}
+              onOpenChat={(handle) =>
+                void chatClient
+                  .newChat(handle)
+                  .then((id) => id && openConversation(id))
+                  .catch((e: unknown) => chatClient.showError(e instanceof Error ? e.message : String(e)))
+              }
+            />
           ) : (
             <div className="cf-empty">
               <span className="cf-tile cf-tile--lg" aria-hidden="true">
