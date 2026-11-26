@@ -21,7 +21,8 @@ export function peerLabel(peer: Pick<ConversationPeer, 'email' | 'name' | 'usern
 }
 
 /** Label a conversation: a group by its title, a DM by the peer's chosen label. */
-export function conversationLabel(c: { kind?: 'dm' | 'group'; title?: string | null; peers: Array<Pick<ConversationPeer, 'email' | 'name' | 'username'>> }, as?: DisplayAs): string {
+export function conversationLabel(c: { kind?: 'dm' | 'group' | 'self'; title?: string | null; peers: Array<Pick<ConversationPeer, 'email' | 'name' | 'username'>> }, as?: DisplayAs): string {
+  if (c.kind === 'self') return 'Saved messages';
   if (c.kind === 'group') return c.title?.trim() || 'Untitled group';
   const peer = c.peers[0];
   return peer ? peerLabel(peer, as) : 'Unknown';

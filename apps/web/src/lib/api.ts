@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Same-origin by default; only set VITE_API_URL when the SPA is served from another host. */
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? '';
@@ -164,6 +164,10 @@ export const api = {
       get<{ conversations: ConversationSummary[] }>('/api/chat/conversations').then((r) => r.conversations),
     createDm: (target: { userId?: string; email?: string; username?: string }): Promise<{ conversationId: string; created: boolean }> =>
       post('/api/chat/conversations', target),
+    /** Someone's public profile by handle (what `/u/<handle>` shows). */
+    profile: (handle: string): Promise<PublicProfile> => get<{ profile: PublicProfile }>(`/api/chat/users/${encodeURIComponent(handle)}`).then((r) => r.profile),
+    /** My Saved messages conversation, created on first use. */
+    openSelf: (): Promise<{ conversationId: string; created: boolean }> => post('/api/chat/self'),
     /** Oldest first. With `afterSeq`: the oldest `limit` messages after it; without: the newest `limit`. */
     listMessages: (conversationId: string, opts: { afterSeq?: number; limit?: number } = {}): Promise<ChatMessageDTO[]> => {
       const q = new URLSearchParams({ limit: String(opts.limit ?? 100) });
@@ -231,6 +235,12 @@ export const api = {
 
     report: (input: { conversationId?: string; userId?: string; reason: ReportReason; details?: string; evidence?: ReportEvidence[]; block?: boolean }): Promise<{ id: string }> =>
       post('/api/chat/reports', input),
+  },
+
+  push: {
+    key: (): Promise<string | null> => get<{ key: string | null }>('/api/push/key').then((r) => r.key),
+    subscribe: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }): Promise<{ ok: boolean }> => post('/api/push/subscribe', sub),
+    unsubscribe: (endpoint: string): Promise<{ ok: boolean }> => request('/api/push/subscribe', { method: 'DELETE', body: JSON.stringify({ endpoint }), headers: { 'Content-Type': 'application/json' } }),
   },
 
   integrations: (): Promise<Integrations> => get<Integrations>('/api/integrations'),

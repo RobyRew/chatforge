@@ -8,6 +8,7 @@ import {
   type ConversationSummary,
   type GroupRole,
   type PrivacySettings,
+  type PublicProfile,
   type ReportDTO,
   type ReportEvidence,
   type ReportReason,
@@ -133,6 +134,8 @@ export interface ChatRepo {
   /** Directory lookup — resolving a handle to a user id. Behind the seam so routes stay testable. */
   findUserIdByEmail(email: string): Promise<string | undefined>;
   findUserIdByUsername(username: string): Promise<string | undefined>;
+  /** The profile a `/u/<handle>` link shows (no email). */
+  publicProfile(username: string): Promise<PublicProfile | null>;
   /** Store a message. With `ttl` (seconds) it expires that long after now (disappearing messages). */
   appendMessage(conversationId: string, senderId: string, ciphertext: string, opts?: { ttl?: number | null }): Promise<ChatMessageDTO>;
   listMessages(conversationId: string, opts?: ListMessagesOptions): Promise<ChatMessageDTO[]>;
@@ -179,9 +182,13 @@ export interface ChatRepo {
   hasContact(ownerId: string, contactId: string): Promise<boolean>;
   /** Whether two people are both members of some group. */
   sharesGroup(a: string, b: string): Promise<boolean>;
-  conversationKind(conversationId: string): Promise<'dm' | 'group' | null>;
+  conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null>;
+  /** The user's Saved messages conversation (only them in it), created on first use. */
+  selfConversation(userId: string): Promise<{ id: string; created: boolean }>;
   /** False while this member has not accepted the conversation (a message request). */
   memberAccepted(conversationId: string, userId: string): Promise<boolean>;
+  /** When this member's notifications for the conversation are off until (ms), or null. */
+  memberMutedUntil(conversationId: string, userId: string): Promise<number | null>;
   // ── Per-member settings, disappearing messages ──
   /** Change one member's own view of a conversation (mute, archive, pin, unread, accept). False if not a member. */
   updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean>;
@@ -321,7 +328,7 @@ export class DrizzleChatRepo implements ChatRepo {
         createdAt: row.createdAt.getTime(),
         reads: Object.fromEntries(peers.map((p) => [p.id, p.receipt])),
         delivered: Object.fromEntries(peers.map((p) => [p.id, p.delivered])),
-        kind: row.kind === 'group' ? 'group' : 'dm',
+        kind: row.kind === 'group' ? 'group' : row.kind === 'self' ? 'self' : 'dm',
         title: row.title,
         createdBy: row.createdBy,
         messageTtl: row.messageTtl,
@@ -570,6 +577,16 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows[0]?.id;
   }
 
+  async publicProfile(username: string): Promise<PublicProfile | null> {
+    const rows = await this.db
+      .select({ id: user.id, username: user.username, name: user.name, image: user.image, bio: user.bio, statusEmoji: user.statusEmoji, statusText: user.statusText })
+      .from(user)
+      .where(and(eq(user.username, username), eq(user.status, 'active')))
+      .limit(1);
+    const r = rows[0];
+    return r?.username ? { ...r, username: r.username } : null;
+  }
+
   async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
     return this.db.transaction(async (tx) => {
       const agg = await tx
@@ -776,6 +793,15 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows.rows.length > 0;
   }
 
+  async memberMutedUntil(conversationId: string, userId: string): Promise<number | null> {
+    const rows = await this.db
+      .select({ m: chatMembers.mutedUntil })
+      .from(chatMembers)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
+      .limit(1);
+    return rows[0]?.m ? rows[0].m.getTime() : null;
+  }
+
   async memberAccepted(conversationId: string, userId: string): Promise<boolean> {
     const rows = await this.db
       .select({ a: chatMembers.accepted })
@@ -785,10 +811,24 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows[0]?.a ?? false;
   }
 
-  async conversationKind(conversationId: string): Promise<'dm' | 'group' | null> {
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null> {
     const rows = await this.db.select({ kind: chatConversations.kind }).from(chatConversations).where(eq(chatConversations.id, conversationId)).limit(1);
     const k = rows[0]?.kind;
-    return k === 'group' ? 'group' : k === 'dm' ? 'dm' : null;
+    return k === 'group' || k === 'dm' || k === 'self' ? k : null;
+  }
+
+  async selfConversation(userId: string): Promise<{ id: string; created: boolean }> {
+    const existing = await this.db
+      .select({ c: chatMembers.conversationId })
+      .from(chatMembers)
+      .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
+      .where(and(eq(chatMembers.userId, userId), eq(chatConversations.kind, 'self')))
+      .limit(1);
+    if (existing[0]) return { id: existing[0].c, created: false };
+    const inserted = await this.db.insert(chatConversations).values({ kind: 'self', createdBy: userId }).returning({ id: chatConversations.id });
+    const id = inserted[0]!.id;
+    await this.db.insert(chatMembers).values({ conversationId: id, userId });
+    return { id, created: true };
   }
 
   async updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean> {

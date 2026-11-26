@@ -113,3 +113,15 @@ With nothing set, browsers get no ICE servers: calls connect only where a direct
 or NATs that allow it) and no third-party STUN server learns who is calling. Between most home and mobile
 networks a TURN server is needed. A coturn on the VPS needs UDP/TCP 3478 (and 5349 for TLS) plus its relay port
 range open; it relays media it cannot decrypt (DTLS-SRTP). Values without the expected scheme are ignored.
+
+## Notifications while closed (Web Push)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `VAPID_PUBLIC_KEY` | for push | Uncompressed P-256 public key, base64url. Browsers subscribe with it |
+| `VAPID_PRIVATE_KEY` | for push | The matching private scalar, base64url. Signs each push (RFC 8292) |
+| `VAPID_SUBJECT` | for push | `mailto:` or `https:` contact the push services can reach |
+
+Generate a pair with `npm run vapid -w @chatforge/api`. With any of the three missing, push is off: `/api/push/key`
+answers `null` and Settings does not offer it. Rotating the keys invalidates every existing subscription (browsers
+re-subscribe when the person turns the setting on again). The API makes outbound HTTPS requests to the push services.

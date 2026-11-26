@@ -24,6 +24,8 @@ export interface Env {
   turnUrls: string[];
   /** Calls: coturn's `static-auth-secret`, to mint time-limited TURN credentials. */
   turnSecret: string;
+  /** Web Push (VAPID). All three set, or push is off. */
+  vapid: { publicKey: string; privateKey: string; subject: string } | null;
 }
 
 export interface S3Env {
@@ -62,6 +64,10 @@ export function loadEnv(): Env {
     stunUrls: urlList(process.env.STUN_URLS, /^stuns?:/),
     turnUrls: urlList(process.env.TURN_URLS, /^turns?:/),
     turnSecret: process.env.TURN_SECRET ?? '',
+    vapid:
+      process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && /^(mailto:|https:\/\/)/.test(process.env.VAPID_SUBJECT ?? '')
+        ? { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY, subject: process.env.VAPID_SUBJECT! }
+        : null,
   };
   if (process.env.DATABASE_URL) env.databaseUrl = process.env.DATABASE_URL;
   if (process.env.ADMIN_EMAIL) env.adminEmail = process.env.ADMIN_EMAIL.trim().toLowerCase();

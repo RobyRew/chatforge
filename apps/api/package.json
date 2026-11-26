@@ -13,6 +13,7 @@
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "vapid": "tsx src/push/vapidKeys.ts",
     "clean": "rm -rf dist .turbo coverage",
     "build": "esbuild src/server.ts src/migrate.ts --bundle --platform=node --target=node26 --format=esm --outdir=dist --out-extension:.js=.mjs --sourcemap --log-level=warning --external:pg-native --external:bufferutil --external:utf-8-validate --banner:js=\"import { createRequire as __chatforgeCreateRequire } from 'node:module'; const require = __chatforgeCreateRequire(import.meta.url);\"",
     "start:prod": "node dist/server.mjs",

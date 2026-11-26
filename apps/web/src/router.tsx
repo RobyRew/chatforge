@@ -5,6 +5,7 @@ import { AccountPage } from './features/auth/AccountPage';
 import { ChatPage } from './features/chat/ChatPage';
 import { ChatRuntime } from './features/chat/ChatRuntime';
 import { JoinPage } from './features/chat/JoinPage';
+import { ProfilePage } from './features/chat/ProfilePage';
 import { Converter } from './features/converter/Converter';
 import { DashboardPage } from './features/dashboard/DashboardPage';
 import { SettingsPage } from './features/settings/SettingsPage';
@@ -50,8 +51,9 @@ const dashboardRoute = createRoute({ getParentRoute: () => rootRoute, path: '/da
 const adminRoute = createRoute({ getParentRoute: () => rootRoute, path: '/admin', component: AdminPage });
 const settingsRoute = createRoute({ getParentRoute: () => rootRoute, path: '/settings', component: SettingsPage });
 const joinRoute = createRoute({ getParentRoute: () => rootRoute, path: '/join/$code', component: JoinPage });
+const profileRoute = createRoute({ getParentRoute: () => rootRoute, path: '/u/$handle', component: ProfilePage });
 
-const routeTree = rootRoute.addChildren([indexRoute, chatRoute, accountRoute, dashboardRoute, adminRoute, settingsRoute, joinRoute]);
+const routeTree = rootRoute.addChildren([indexRoute, chatRoute, accountRoute, dashboardRoute, adminRoute, settingsRoute, joinRoute, profileRoute]);
 
 export const router = createRouter({ routeTree });
 

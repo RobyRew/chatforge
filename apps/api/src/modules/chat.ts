@@ -51,6 +51,22 @@ async function canAddToGroup(actorId: string, targetId: string): Promise<boolean
   return groupAddPolicy === 'everyone' || (await repo.hasContact(targetId, actorId));
 }
 
+/** A profile link's page: the person's public profile by handle (signed-in users only; never the email). */
+chatModule.get('/users/:handle', requirePermission('chat:use'), async (c) => {
+  const handle = c.req.param('handle').replace(/^@/, '').toLowerCase();
+  if (!/^[a-z_][a-z0-9_]{2,19}$/.test(handle)) return c.json({ error: 'no such person' }, 404);
+  const profile = await getChatRepo().publicProfile(handle);
+  if (!profile) return c.json({ error: 'no such person' }, 404);
+  return c.json({ profile });
+});
+
+/** My Saved messages: a conversation with only me in it, for notes, links and files to keep. */
+chatModule.post('/self', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const { id, created } = await getChatRepo().selfConversation(me.id);
+  return c.json({ conversationId: id, created }, created ? 201 : 200);
+});
+
 // ── Groups (P6) ──────────────────────────────────────────────────────────────
 // Membership is server-authoritative (who may read what), but the *cryptographic* membership is
 // MLS's: adding someone means the client relays a Welcome to them and a commit to everyone else.

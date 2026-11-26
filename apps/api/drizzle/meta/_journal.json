@@ -120,6 +120,13 @@
       "when": 1795713781455,
       "tag": "0016_groups_admins_invites",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795715431344,
+      "tag": "0017_push_subscriptions",
+      "breakpoints": true
     }
   ]
 }

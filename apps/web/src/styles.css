@@ -4291,6 +4291,17 @@ body {
   label.cf-optlist__row {
     justify-content: flex-start;
   }
+  .cf-optlist__text {
+    display: grid;
+    min-width: 0;
+  }
+  .cf-optlist__text small {
+    color: var(--ink-3);
+    font-size: 0.76rem;
+  }
+  .cf-form__note.is-ok {
+    color: var(--cf-ok);
+  }
   .cf-optlist__row:hover {
     background: var(--rw-fill);
   }
@@ -4337,6 +4348,11 @@ body {
   .cf-privacy__row small {
     color: var(--ink-3);
     font-size: 0.78rem;
+  }
+  .cf-backup {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+    gap: 1rem;
   }
   .cf-blocklist {
     display: grid;
@@ -4419,6 +4435,14 @@ body {
 
   /* ============================================================ groups, channels, invites */
 
+  .cf-avatar--saved {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
   .cf-avatar--group.is-channel {
     background: color-mix(in oklab, var(--cf-warn) 22%, var(--panel));
     color: var(--cf-warn);

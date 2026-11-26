@@ -50,3 +50,12 @@ export function presenceKind(p?: { online: boolean; state?: string }): PresenceK
 export function PresenceDot({ kind }: { kind: PresenceKind }): ReactNode {
   return <span className={`cf-presence is-${kind}`} aria-hidden="true" />;
 }
+
+/** The mark of Saved messages. */
+export function SavedMark({ size = 32 }: { size?: number }): ReactNode {
+  return (
+    <span className="cf-avatar cf-avatar--saved" style={{ width: size, height: size }} aria-hidden="true">
+      <Icon name="bookmark" size={Math.round(size * 0.5)} />
+    </span>
+  );
+}

@@ -43,7 +43,7 @@ export const conversions = pgTable('conversions', {
 
 export const chatConversations = pgTable('chat_conversations', {
   id: uuid('id').defaultRandom().primaryKey(),
-  kind: text('kind').notNull().default('dm'), // 'dm' | 'group'
+  kind: text('kind').notNull().default('dm'), // 'dm' | 'group' | 'self' (Saved messages: only its owner)
   /** Groups only — DMs are labelled from the peer's profile. */
   title: text('title'),
   /** Groups only: the one member allowed to add or remove others. */
@@ -153,6 +153,25 @@ export const chatJoinRequests = pgTable(
     createdAt: timestamp('created_at').notNull().defaultNow(),
   },
   (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),
+);
+
+/**
+ * A browser's Web Push subscription. The endpoint (at Google, Mozilla, Apple or Microsoft) and the keys the payload is
+ * encrypted to; what is sent is only "a message or a call in conversation X".
+ */
+export const pushSubscriptions = pgTable(
+  'push_subscriptions',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    endpoint: text('endpoint').notNull().unique(),
+    p256dh: text('p256dh').notNull(),
+    auth: text('auth').notNull(),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (t) => ({ byUser: index('push_subscriptions_user_idx').on(t.userId) }),
 );
 
 /** One person blocked another. One-directional; the blocked person is not told. */

@@ -11,13 +11,14 @@ import { loadVerification, type VerificationStatus } from '../../lib/keyVerifica
 import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
-import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
+import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
 import { Bubble, ServiceRow, type Receipt } from './Bubble';
 import { conversationEntries, ReportSheet, TimerSheet } from './ChatActions';
 import { Composer, type MentionCandidate } from './Composer';
 import { ContextMenu } from './ContextMenu';
 import { Menu, Sheet } from '../../ui/Sheet';
 import { ConversationInfo } from './ConversationInfo';
+import { ExportSheet } from './ExportSheet';
 import { EmojiPicker } from './EmojiPicker';
 import { ForwardSheet } from './ForwardSheet';
 import { GroupPanel } from './GroupPanel';
@@ -107,6 +108,7 @@ export function Thread({
   const delivered = state.delivered[convId] ?? {};
   const pins = state.local[convId]?.pins ?? [];
   const isGroup = conversation.kind === 'group';
+  const isSelf = conversation.kind === 'self';
   const { contacts } = useContacts();
   const saved = !!peer && contacts.some((c) => c.id === peer.id);
 
@@ -137,6 +139,7 @@ export function Thread({
   const [moreOpen, setMoreOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
   const [reporting, setReporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const moreBtn = useRef<HTMLButtonElement>(null);
   // Where the "New messages" divider sits: fixed when the conversation opens, so it does not move while reading.
   const [unreadFrom, setUnreadFrom] = useState<number | null>(() => firstUnreadSeq(state, convId));
@@ -373,7 +376,9 @@ export function Thread({
     : null;
   const subtitle =
     typingLine ??
-    (isGroup
+    (isSelf
+      ? 'Notes to yourself, kept on this device'
+      : isGroup
       ? `${conversation.group?.broadcast ? 'Channel · ' : ''}${conversation.peers.length + 1} ${conversation.group?.broadcast ? 'subscribers' : 'members'}`
       : kind === 'away'
         ? 'Away'
@@ -395,6 +400,7 @@ export function Thread({
       hint: conversation.messageTtl ? ttlLabel(conversation.messageTtl) : 'Off',
       onSelect: () => setTimerOpen(true),
     },
+    { label: 'Export chat…', icon: 'download', hint: 'WhatsApp, Telegram, HTML, Vault', onSelect: () => setExporting(true) },
     'separator',
     ...conversationEntries(conversation, { unread: unreadCount(state, convId) }),
     !isGroup && base && 'separator',
@@ -478,7 +484,9 @@ export function Thread({
           <span>Chats</span>
         </button>
         <span className="cf-topbar__avatar">
-          {isGroup ? (
+          {isSelf ? (
+            <SavedMark size={38} />
+          ) : isGroup ? (
             <GroupMark size={38} image={conversation.group?.image} channel={conversation.group?.broadcast} />
           ) : (
             <>
@@ -515,7 +523,7 @@ export function Thread({
           <button ref={moreBtn} type="button" className="cf-iconbtn" aria-label="More" title="More" onClick={() => setMoreOpen(true)}>
             <Icon name="more" size={18} />
           </button>
-          {isGroup ? (
+          {isSelf ? null : isGroup ? (
             <button type="button" className="cf-chipbtn" onClick={() => setShowGroup(true)}>
               <Icon name="users" size={16} />
               <span>{conversation.group?.broadcast ? 'Info' : 'Members'}</span>
@@ -703,6 +711,16 @@ export function Thread({
         </Sheet>
       )}
       {timerOpen && <TimerSheet conversation={conversation} onClose={() => setTimerOpen(false)} />}
+      {exporting && (
+        <ExportSheet
+          conversation={conversation}
+          title={title}
+          messages={messages}
+          me={{ id: myId, label: 'Me', username: chatClient.myUsername }}
+          people={people.map((p) => ({ id: p.id, label: contactLabel(p, contacts), username: p.username ?? null }))}
+          onClose={() => setExporting(false)}
+        />
+      )}
       {reporting && base && <ReportSheet conversation={conversation} userId={base.id} userLabel={title} state={state} onClose={() => setReporting(false)} />}
 
       {dragging && (

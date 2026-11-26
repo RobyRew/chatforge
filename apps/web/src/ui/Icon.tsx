@@ -30,6 +30,7 @@ const CHATFORGE_PATHS = {
   phoneOff: '<path d="M4.5 13.6a14 14 0 0 1 15 0l-.4 2.6a1.2 1.2 0 0 1-1.4 1l-2.6-.6a1.2 1.2 0 0 1-.9-1v-1.8a10 10 0 0 0-4.4 0v1.8a1.2 1.2 0 0 1-.9 1l-2.6.6a1.2 1.2 0 0 1-1.4-1z"/>',
   screen: '<rect x="3" y="4.5" width="18" height="12" rx="1.8"/><path d="M8.5 20h7M12 16.5V20"/><path d="m9.5 10.5 2.5-2.5 2.5 2.5M12 8v5"/>',
   at: '<circle cx="12" cy="12" r="3.5"/><path d="M15.5 12v1.5a2.5 2.5 0 0 0 5 0V12a8.5 8.5 0 1 0-3.3 6.7"/>',
+  bookmark: '<path d="M7 4.5h10a1 1 0 0 1 1 1v14l-6-3.8-6 3.8v-14a1 1 0 0 1 1-1z"/>',
   qr: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><path d="M14 14h2.5v2.5H14zM17.5 17.5H20V20h-2.5zM14 20h1M20 14v1"/>',
 } as const;
 

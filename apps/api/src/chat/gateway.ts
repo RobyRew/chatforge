@@ -69,6 +69,22 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
     return repo.hasContact(subject, viewer);
   };
 
+  const pushToOffline = async (conversationId: string, senderId: string, dm: boolean): Promise<void> => {
+    try {
+      const { notifyUser } = await import('../push/notify');
+      for (const m of await repo.memberIds(conversationId)) {
+        if (m === senderId || online(m)) continue;
+        if (!(await repo.memberAccepted(conversationId, m))) continue;
+        if (dm && (await repo.isBlocked(m, senderId))) continue;
+        const muted = await repo.memberMutedUntil(conversationId, m);
+        if (muted && muted > Date.now()) continue;
+        void notifyUser(m, { t: 'msg', c: conversationId }).catch(() => undefined);
+      }
+    } catch {
+      /* best-effort */
+    }
+  };
+
   /** Push a presence change of `subject` to every peer allowed to see it. */
   const sharePresence = async (subject: string, frame: ServerFrame): Promise<void> => {
     for (const peer of await repo.conversationPeers(subject)) if (await canSeePresence(subject, peer)) sendTo(peer, frame);
@@ -204,6 +220,10 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               if (!(await repo.isMember(frame.conversationId, to))) return;
               if (to !== uid && ((await repo.isBlocked(to, uid)) || !(await repo.memberAccepted(frame.conversationId, to)))) return;
               sendTo(to, { t: 'signal', conversationId: frame.conversationId, from: uid, data: frame.data }, ws);
+              if (frame.ring && to !== uid && !online(to)) {
+                const { notifyUser } = await import('../push/notify');
+                void notifyUser(to, { t: 'call', c: frame.conversationId }).catch(() => undefined);
+              }
               return;
             }
             if (frame.t === 'sub') {
@@ -257,6 +277,9 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                 );
               }
               send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq, ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}) });
+              // Members with no connection open get a content-free push (not for control frames, muted chats, blocks
+              // or a request they have not accepted).
+              if (!frame.control) void pushToOffline(frame.conversationId, uid, dm);
               // Record which blobs this message carries so deleting it can reclaim them. The repo
               // only links the sender's own, unattached, same-conversation blobs, so naming
               // someone else's id here achieves nothing.

@@ -48,7 +48,14 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
    * person's connections and never stored. `data` is sealed by the sender's MLS worker with a key exported from the
    * group's current epoch, so the server can neither read nor alter the SDP (which carries the DTLS fingerprints).
    */
-  z.object({ t: z.literal('signal'), conversationId: convId, to: z.string().min(1).max(128), data: z.string().min(1).max(MAX_SIGNAL) }),
+  z.object({
+    t: z.literal('signal'),
+    conversationId: convId,
+    to: z.string().min(1).max(128),
+    data: z.string().min(1).max(MAX_SIGNAL),
+    /** Set on a call offer: if the person has no connection open, the server sends an "Incoming call" push. */
+    ring: z.boolean().optional(),
+  }),
 ]);
 export type ClientFrame = z.infer<typeof ClientFrameSchema>;
 
@@ -113,7 +120,8 @@ export interface ConversationSummary {
   reads: Record<string, number>;
   /** Per other member: the highest `seq` their device has received. */
   delivered: Record<string, number>;
-  kind: 'dm' | 'group';
+  /** `self`: Saved messages, a conversation with only me in it. */
+  kind: 'dm' | 'group' | 'self';
   /** Groups only; DMs are labelled from the peer's profile. */
   title?: string | null;
   /** Groups only: the member allowed to add/remove others. */
@@ -149,6 +157,17 @@ export interface GroupInfo {
 }
 
 export const MAX_GROUP_MEMBERS = 200;
+
+/** What a profile link (`/u/<handle>`) shows: the profile fields peers see, never the email. */
+export interface PublicProfile {
+  id: string;
+  username: string;
+  name: string | null;
+  image: string | null;
+  bio: string | null;
+  statusEmoji: string | null;
+  statusText: string | null;
+}
 
 /** What an invite link shows before joining. */
 export interface InvitePreview {

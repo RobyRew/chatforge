@@ -135,6 +135,15 @@ export function ProfileCard({ me, onSaved }: { me: Me; onSaved: () => Promise<vo
                   {p.username ? 'Change it at RobyRew ID' : 'Choose it at RobyRew ID'}
                 </a>
                 .
+                {p.username && (
+                  <>
+                    {' '}
+                    Your profile link:{' '}
+                    <button type="button" className="cf-linkbtn" onClick={() => void navigator.clipboard?.writeText(`${location.origin}/u/${p.username}`)} title="Copy">
+                      {location.host}/u/{p.username}
+                    </button>
+                  </>
+                )}
               </span>
             </div>
           </div>

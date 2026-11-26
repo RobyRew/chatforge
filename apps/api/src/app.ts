@@ -10,6 +10,7 @@ import { chatModule } from './modules/chat';
 import { conversionsModule } from './modules/conversions';
 import { hooksModule } from './modules/hooks';
 import { integrationsModule } from './modules/integrations';
+import { pushModule } from './modules/push';
 import { vaultModule } from './modules/vault';
 
 const healthRoute = createRoute({
@@ -56,6 +57,7 @@ export function createApp(): OpenAPIHono<Vars> {
   app.route('/api/integrations', integrationsModule); // Spotify now-playing (tokens stay server-side)
   app.route('/api/admin', adminModule);
   app.route('/api/chat', chatModule);
+  app.route('/api/push', pushModule); // Web Push subscriptions (content-free notifications)
 
   app.doc('/api/openapi.json', {
     openapi: '3.0.0',

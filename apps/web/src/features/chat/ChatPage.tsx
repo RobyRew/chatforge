@@ -75,6 +75,9 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   useEffect(() => {
     const base = 'ChatForge';
     document.title = totalUnread ? `(${totalUnread > 99 ? '99+' : totalUnread}) ${base}` : base;
+    // The installed app's icon badge, where the browser supports it.
+    const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
+    void (totalUnread ? nav.setAppBadge?.(totalUnread) : nav.clearAppBadge?.())?.catch(() => undefined);
     return () => {
       document.title = base;
     };
@@ -121,6 +124,16 @@ function ChatApp({ me }: { me: Me }): ReactNode {
               </p>
             </div>
             <div className="cf-pane__headactions">
+              <IconButton
+                icon="bookmark"
+                label="Saved messages"
+                onClick={() =>
+                  void chatClient
+                    .openSaved()
+                    .then(openConversation)
+                    .catch((e: unknown) => chatClient.showError(e instanceof Error ? e.message : String(e)))
+                }
+              />
               <IconButton icon="star" label="Starred messages" onClick={() => setStarredOpen(true)} />
               <IconButton icon="pencil" label="New conversation" onClick={() => setCreating(true)} />
             </div>

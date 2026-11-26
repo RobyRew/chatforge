@@ -8,6 +8,7 @@ import {
   type ConversationSummary,
   type GroupRole,
   type PrivacySettings,
+  type PublicProfile,
   type ReportDTO,
   type WelcomeDTO,
 } from '@chatforge/types';
@@ -40,7 +41,7 @@ export class MemoryChatRepo implements ChatRepo {
     {
       id: string;
       members: string[];
-      kind: 'dm' | 'group';
+      kind: 'dm' | 'group' | 'self';
       title?: string;
       createdBy?: string;
       createdAt: number;
@@ -163,6 +164,10 @@ export class MemoryChatRepo implements ChatRepo {
     return [...peers];
   }
 
+  async memberMutedUntil(conversationId: string, userId: string): Promise<number | null> {
+    return (await this.isMember(conversationId, userId)) ? this.view(conversationId, userId).mutedUntil : null;
+  }
+
   async memberAccepted(conversationId: string, userId: string): Promise<boolean> {
     return (await this.isMember(conversationId, userId)) && this.view(conversationId, userId).accepted;
   }
@@ -181,6 +186,11 @@ export class MemoryChatRepo implements ChatRepo {
   async findUserIdByUsername(username: string): Promise<string | undefined> {
     for (const u of stores.users.values()) if (u.email.split('@')[0] === username) return u.id;
     return undefined;
+  }
+
+  async publicProfile(username: string): Promise<PublicProfile | null> {
+    const id = await this.findUserIdByUsername(username);
+    return id ? { id, username, name: null, image: null, bio: null, statusEmoji: null, statusText: null } : null;
   }
 
   async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
@@ -429,8 +439,17 @@ export class MemoryChatRepo implements ChatRepo {
     return false;
   }
 
-  async conversationKind(conversationId: string): Promise<'dm' | 'group' | null> {
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null> {
     return this.convs.get(conversationId)?.kind ?? null;
+  }
+
+  async selfConversation(userId: string): Promise<{ id: string; created: boolean }> {
+    for (const c of this.convs.values()) if (c.kind === 'self' && c.members.includes(userId)) return { id: c.id, created: false };
+    const id = crypto.randomUUID();
+    this.convs.set(id, { id, members: [userId], kind: 'self', createdBy: userId, createdAt: Date.now() });
+    this.msgs.set(id, []);
+    this.seq.set(id, 0);
+    return { id, created: true };
   }
 
   async updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean> {

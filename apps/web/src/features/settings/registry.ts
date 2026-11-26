@@ -1,10 +1,11 @@
 import type { ComponentType } from 'react';
 import type { Me } from '../../lib/api';
 import type { IconName } from '../../ui/Icon';
+import { BackupCard } from './sections/BackupCard';
 import { BlockedCard, ChatPrivacyCard } from './sections/ChatPrivacyCard';
 import { DisplayPrefCard } from './sections/DisplayPrefCard';
 import { IntegrationsCard } from './sections/IntegrationsCard';
-import { NotificationsCard } from './sections/NotificationsCard';
+import { NotificationsCard, PushCard } from './sections/NotificationsCard';
 import { PrivacyCard } from './sections/PrivacyCard';
 import { ProfileCard } from './sections/ProfileCard';
 import { SecurityCard } from './sections/SecurityCard';
@@ -30,7 +31,7 @@ export interface SettingsSection {
 
 export const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'profile', label: 'Profile', icon: 'contact', description: 'How you appear to other people.', Cards: [ProfileCard] },
-  { id: 'chat', label: 'Chat', icon: 'message', description: 'Appearance and alerts.', Cards: [DisplayPrefCard, NotificationsCard] },
+  { id: 'chat', label: 'Chat', icon: 'message', description: 'Appearance, alerts, and moving your chats.', Cards: [DisplayPrefCard, NotificationsCard, PushCard, BackupCard] },
   { id: 'privacy', label: 'Privacy', icon: 'shield', description: 'Who sees what, blocked people, encryption and account security.', Cards: [ChatPrivacyCard, BlockedCard, PrivacyCard, SecurityCard] },
   { id: 'vault', label: 'Vault', icon: 'lock', description: 'Saved conversations and their passphrase.', Cards: [VaultPassphraseCard] },
   { id: 'integrations', label: 'Integrations', icon: 'zap', description: 'Connect other services.', Cards: [IntegrationsCard] },

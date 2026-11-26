@@ -172,6 +172,7 @@ class CallManager {
   private pendingOffer: string | null = null;
   private queuedIce: RTCIceCandidateInit[] = [];
   private ringTimer: ReturnType<typeof setTimeout> | null = null;
+  private resendTimer: ReturnType<typeof setInterval> | null = null;
   private dropTimer: ReturnType<typeof setTimeout> | null = null;
   private ringer = new Ringer();
   private camera: MediaStreamTrack | null = null;
@@ -201,7 +202,8 @@ class CallManager {
     const conv = this.state.conversationId;
     const peer = to ?? this.state.peerId;
     if (!conv || !peer) return;
-    void chatClient.sendSignal(conv, peer, JSON.stringify(s)).catch(() => undefined);
+    // A first offer rings: the server pushes "Incoming call" to a callee with no connection open.
+    void chatClient.sendSignal(conv, peer, JSON.stringify(s), { ring: s.k === 'offer' && !s.re }).catch(() => undefined);
   }
 
   /** Call someone in a DM. */
@@ -219,9 +221,16 @@ class CallManager {
       if (!video) pc.addTransceiver('video', { direction: 'recvonly' });
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      this.send({ k: 'offer', id: callId, sdp: offer.sdp ?? '', video });
+      const offerSignal: Signal = { k: 'offer', id: callId, sdp: offer.sdp ?? '', video };
+      this.send(offerSignal);
       this.ringer.start('ringback');
       this.ringTimer = setTimeout(() => this.finish('missed', true), RING_MS);
+      // Signals are not stored: a callee who opens the app after a push hears the offer only if it comes again.
+      // Repeat it until their device answers "ringing" (receivers ignore a repeat of a call they already have).
+      this.resendTimer = setInterval(() => {
+        if (this.state.phase === 'outgoing' && !this.state.ringing && this.state.callId === callId) this.send(offerSignal);
+        else if (this.resendTimer) clearInterval(this.resendTimer);
+      }, 4000);
     } catch (e) {
       this.finish('failed', false, e instanceof Error ? e.message : String(e));
     }
@@ -481,8 +490,10 @@ class CallManager {
     if (phase === 'idle') return;
     if (this.ringTimer) clearTimeout(this.ringTimer);
     if (this.dropTimer) clearTimeout(this.dropTimer);
+    if (this.resendTimer) clearInterval(this.resendTimer);
     this.ringTimer = null;
     this.dropTimer = null;
+    this.resendTimer = null;
     this.ringer.stop();
     for (const t of this.state.local?.getTracks() ?? []) t.stop();
     this.screen?.stop();

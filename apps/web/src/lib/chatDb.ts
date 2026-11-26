@@ -278,6 +278,37 @@ export const deleteOutbox = (clientId: string): Promise<undefined> => tx('outbox
 export const allOutbox = (): Promise<OutboxEntry[]> =>
   tx('outbox', 'readonly', (s) => s.getAll() as IDBRequest<OutboxEntry[]>).then((l) => l.sort((a, b) => a.createdAt - b.createdAt));
 
+// ── backup and restore (lib/backup.ts) ──
+
+/** Stores a backup carries. The outbox is left out: unsent frames belong to the browser that encrypted them. */
+const BACKUP_STORES = ['bundles', 'groups', 'messages', 'cursors', 'verifications', 'convState', 'meta'] as const;
+export type BackupStoreName = (typeof BACKUP_STORES)[number];
+
+/** Every record of the account's database, as [key, value] pairs per store. */
+export async function dumpChatDb(): Promise<Record<BackupStoreName, Array<[IDBValidKey, unknown]>>> {
+  const db = await openDb();
+  const out = {} as Record<BackupStoreName, Array<[IDBValidKey, unknown]>>;
+  for (const name of BACKUP_STORES) out[name] = db.objectStoreNames.contains(name) ? await storeEntries<unknown>(db, name) : [];
+  return out;
+}
+
+/** Replace the account's records with a backup's, in one transaction (all or nothing). */
+export async function restoreChatDb(data: Partial<Record<BackupStoreName, Array<[IDBValidKey, unknown]>>>): Promise<void> {
+  const db = await openDb();
+  const names = BACKUP_STORES.filter((n) => db.objectStoreNames.contains(n));
+  const t = db.transaction([...names, 'outbox'], 'readwrite');
+  t.objectStore('outbox').clear();
+  for (const name of names) {
+    const store = t.objectStore(name);
+    store.clear();
+    for (const [k, v] of data[name] ?? []) {
+      if (store.keyPath) store.put(v);
+      else store.put(v, k);
+    }
+  }
+  await done(t);
+}
+
 // ── deleting an account's local chat data ──
 
 /**

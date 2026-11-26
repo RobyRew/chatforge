@@ -7,7 +7,7 @@ import { conversationLabel, peerLabel } from '../../lib/displayPref';
 import { plainText } from '../../lib/markdown';
 import { noticeText } from '../../lib/notices';
 import { Icon } from '../../ui/Icon';
-import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
+import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
 import { conversationEntries } from './ChatActions';
 import { ContextMenu, useLongPress } from './ContextMenu';
 
@@ -225,7 +225,7 @@ function Row({
   const blocked = !isGroup && !!peer && state.blocked.includes(peer.id);
   const typingText = typists.length ? (isGroup ? `${typists.length === 1 ? (c.peers.find((p) => p.id === typists[0])?.name ?? 'Someone') : `${typists.length} people`} typing…` : 'typing…') : null;
   // A group's subtitle is its size; a custom status only makes sense for one person.
-  const status = isGroup ? `${c.peers.length + 1} ${c.group?.broadcast ? 'subscribers' : 'members'}` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
+  const status = c.kind === 'self' ? 'Notes to yourself' : isGroup ? `${c.peers.length + 1} ${c.group?.broadcast ? 'subscribers' : 'members'}` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
   return (
     <li className="cf-rowwrap">
       <button
@@ -236,7 +236,9 @@ function Row({
         aria-current={active ? 'true' : undefined}
       >
         <span className="cf-row__avatar">
-          {isGroup ? (
+          {c.kind === 'self' ? (
+            <SavedMark size={40} />
+          ) : isGroup ? (
             <GroupMark size={40} image={c.group?.image} channel={c.group?.broadcast} />
           ) : (
             <>

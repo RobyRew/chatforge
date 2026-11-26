@@ -718,6 +718,18 @@ class ChatClient {
     });
   }
 
+  /**
+   * Open Saved messages (a conversation with only me), creating it — and its one-member MLS group — the first time.
+   * Messages I send are kept on this device as they are sent: MLS never lets a sender decrypt their own messages.
+   */
+  async openSaved(): Promise<string> {
+    const { conversationId } = await api.chat.openSelf();
+    if (!(await chatWorker.hasGroup(conversationId)).has) await chatWorker.createGroup(conversationId);
+    await this.refreshConversations();
+    await this.showCached(conversationId);
+    return conversationId;
+  }
+
   /** Start (or open) a DM by email or @username. */
   async newChat(handle: string): Promise<string | null> {
     const raw = handle.trim();
@@ -1312,10 +1324,10 @@ class ChatClient {
    * Send a call signal to one member, sealed in the worker with a key exported from the group's current epoch.
    * Signals are relayed live and never stored: false when the socket is not open.
    */
-  async sendSignal(conversationId: string, to: string, plaintext: string): Promise<boolean> {
+  async sendSignal(conversationId: string, to: string, plaintext: string, opts: { ring?: boolean } = {}): Promise<boolean> {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
     const { sealed } = await chatWorker.sealSignal(conversationId, plaintext);
-    this.wsSend({ t: 'signal', conversationId, to, data: sealed });
+    this.wsSend({ t: 'signal', conversationId, to, data: sealed, ...(opts.ring ? { ring: true } : {}) });
     return true;
   }
 

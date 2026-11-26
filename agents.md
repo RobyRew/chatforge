@@ -937,6 +937,36 @@ is an infrastructure task outside this repository. Group calls are not implement
 2 GB VPS; an SFU is a separate decision).
 **Status:** Accepted.
 
+## ADR-0042 — Platform: Saved messages, live-chat export, encrypted backups, Web Push, PWA, profile links (2026-11-26) · Accepted
+
+**Context:** what remained of the reference apps' everyday features: a chat with yourself, getting a chat out,
+keeping chats when changing browser (group state exists only on the device), notifications while the app is
+closed, installing it, and sharing a link to yourself.
+**Decision:**
+- **Saved messages**: conversation kind `self`, one member, one-member MLS group; notes are stored locally as they
+  are sent (a sender cannot decrypt its own MLS messages).
+- **Export**: the decrypted chat mapped to chat-converter's canonical model (`toCanonical`, validated against its
+  `ConversationSchema` in a test) and written by its exporters, or saved to the Vault; attachments listed, not
+  included; the engine imported dynamically.
+- **Backups**: a passphrase-sealed file (PBKDF2-SHA256 600k, AES-256-GCM, AAD `chatforge-backup:<userId>`) of every
+  store but the outbox; restore replaces the account's data in one IndexedDB transaction. Never uploaded. The UI says
+  that only one browser may keep using restored keys.
+- **Web Push without a library**: RFC 8291 `aes128gcm` and RFC 8292 VAPID on node:crypto (`push/webpush.ts`),
+  reproducing RFC 8291's Appendix A byte for byte. Content-free payloads (`msg`/`call` + conversation id); sent only to
+  members with no connection, never for control frames, muted chats, blocks or unanswered requests; message pushes
+  throttled per person and conversation (30 s); 404/410 subscriptions deleted. Endpoints restricted to known push
+  services (the API fetches them: no SSRF to arbitrary URLs). `push_subscriptions` table (migration `0017`). A call
+  offer carries `ring`; the caller repeats it every 4 s until the callee's device rings. `VAPID_*` env, off when unset.
+- **PWA**: manifest, PNG icons rendered from the favicon, apple-touch icon, app badge; a service worker for push
+  only (no caching, so a deploy is never masked by a stale shell). nginx serves `/sw.js` and the manifest with
+  `no-cache` (the `.js` rule would have cached the worker as immutable for a year).
+- **Profile links**: `/u/<handle>` and `GET /api/chat/users/:handle` (public profile fields, never the email, active
+  accounts only).
+
+**Consequences:** the push services learn when notifications are sent to a browser (not what); the "what the server
+can see" table lists it. Push needs VAPID keys configured in production to do anything.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1003,4 +1033,5 @@ against (2026-06-01):
 - [x] **Chat management and privacy (ADR-0039)** — mute/archive/pin/mark unread per member, chat filters, server-enforced disappearing messages with an expiry sweeper, silent one-way blocking, message requests, privacy settings (presence visibility, group-add policy, read receipts, typing), reports with attached evidence and an admin Reports tab (`reports:review`); migration `0015`.
 - [x] **Groups and channels (ADR-0040)** — owner/admin/member roles with transfer, group description and picture, only-admins-send and only-admins-edit, channels, invite links with optional approval and join requests added by an admin's client, membership events in the timeline, @all, 200 members; migration `0016`.
 - [x] **Calls (ADR-0041)** — 1:1 voice and video over WebRTC with screen sharing, signaling sealed with the MLS exporter and relayed without storage, ICE servers only from configuration (coturn REST credentials), call history messages, chat and calls running on every page.
-- [ ] Roadmap next: push notifications, backups, group calls (needs an SFU decision); device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **Platform (ADR-0042)** — Saved messages, live-chat export to WhatsApp/Telegram/HTML/Markdown/UniversalChat or the Vault, passphrase-sealed chat backups and restore, Web Push (RFC 8291/8292 on node:crypto, content-free) with a service worker, installable PWA with app badge, profile links; migration `0017`.
+- [ ] Roadmap next: group calls (needs an SFU decision), multi-device accounts (each device an MLS leaf), stories/status, a TURN server on the VPS, VAPID keys in production; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

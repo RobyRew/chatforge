@@ -194,6 +194,28 @@ video).
   duration, ended/missed/declined/busy/failed), shown on both sides.
 - Chat — and with it incoming calls — runs on every page while signed in (`ChatRuntime` in the app shell).
 
+## Saved messages, export, backup, notifications
+
+- **Saved messages** is a conversation of kind `self` with one member (`POST /api/chat/self`) and a one-member MLS
+  group. MLS never lets a sender decrypt their own messages, so notes are kept as they are sent, on this device.
+- **Export a live chat** (`lib/chatExport.ts`): the decrypted messages become chat-converter's canonical
+  conversation and go out through its exporters (WhatsApp .txt, Telegram JSON, HTML, Markdown, UniversalChat) or into
+  the Vault. Attachments are listed, not included. The engine is loaded on demand.
+- **Backup and transfer** (`lib/backup.ts`, Settings → Chat): every store of the account's database except the
+  outbox, sealed into a file with PBKDF2-SHA256 (600 000 rounds, fresh salt) and AES-256-GCM, the account id bound
+  in as associated data. It never goes to the server. Restoring replaces this browser's chat data; afterwards only
+  one browser may keep using the keys, or the MLS ratchets fall out of step.
+- **Web Push** (`push/*`, `/sw.js`): when a member has no connection open, the gateway pushes
+  `{t: 'msg' | 'call', c: <conversation id>}` to their subscribed browsers — not for control frames, muted chats,
+  blocks or unanswered requests, at most once per conversation in 30 s for messages. The payload is encrypted to the
+  browser (RFC 8291, implemented on node:crypto and checked against the RFC's example) and signed with VAPID (RFC
+  8292); the service worker shows only "New message" / "Incoming call". Subscription endpoints must belong to a
+  known push service (Google, Mozilla, Apple, Microsoft), since the API makes requests to them. A call offer carries
+  `ring` so an offline callee is woken, and the caller repeats the offer until the callee's device rings (signals
+  are not stored). Off until `VAPID_*` are set.
+- **Installable** (`manifest.webmanifest`, icons): standalone app with the unread count on its badge where supported.
+- **Profile links** `/u/<handle>` show a person's public profile (no email) with Message and Save.
+
 ## Groups
 
 A group has **two memberships, and both matter**:
@@ -285,6 +307,8 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | That a call is being set up between two members, and when | **Yes** | The relay sees signal frames pass between them |
 | Call audio and video | **No** | Peer to peer under DTLS-SRTP; a TURN relay, if configured, forwards ciphertext |
 | Call history entries | **No** | An encrypted message like any other |
+| Push subscriptions; that a message or call notification was sent, and when | **Yes** | The push service (Google, Mozilla, Apple, Microsoft) sees that too; the payload is encrypted to the browser and carries no content |
+| Chat backups | **No** | A file sealed with the person's passphrase; it never reaches the server |
 | Polls, votes, shared locations, contact cards | **No** | Encrypted payloads; a location is read by the browser and never sent to a map provider (no map tiles load) |
 | Email, display name, username, bio, status | **Yes** | Profile data; needed to render a peer list |
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |
