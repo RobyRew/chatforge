@@ -3,6 +3,7 @@ import { AppHeader } from './app/AppHeader';
 import { AdminPage } from './features/admin/AdminPage';
 import { AccountPage } from './features/auth/AccountPage';
 import { ChatPage } from './features/chat/ChatPage';
+import { ChatRuntime } from './features/chat/ChatRuntime';
 import { JoinPage } from './features/chat/JoinPage';
 import { Converter } from './features/converter/Converter';
 import { DashboardPage } from './features/dashboard/DashboardPage';
@@ -21,6 +22,7 @@ function Shell() {
       <main id="main" className="cf-main">
         <Outlet />
       </main>
+      <ChatRuntime />
       <footer className="cf-foot">
         <div className="cf-foot__inner">
           <p className="cf-foot__privacy">

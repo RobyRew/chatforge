@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { chatClient, type UiMessage } from '../../lib/chatClient';
 import { contactsStore } from '../../lib/contacts';
+import { formatDuration } from '../../lib/media';
 import { Icon } from '../../ui/Icon';
 
 /**
@@ -141,6 +142,36 @@ export function ContactCard({ m, onOpenChat }: { m: UiMessage; onOpenChat: (hand
             Save
           </button>
         )}
+      </span>
+    </div>
+  );
+}
+
+/** A call in the history: voice or video, how long it lasted, or that it was missed or declined (from my side). */
+export function CallCard({ m }: { m: UiMessage }): ReactNode {
+  const c = m.call!;
+  const missed = c.status === 'missed' || c.status === 'cancelled';
+  const label = missed
+    ? m.mine
+      ? 'No answer'
+      : `Missed ${c.video ? 'video' : 'voice'} call`
+    : c.status === 'declined'
+      ? m.mine
+        ? 'Call declined'
+        : 'You declined'
+      : c.status === 'busy'
+        ? 'Busy'
+        : c.status === 'failed'
+          ? 'Call failed'
+          : `${c.video ? 'Video' : 'Voice'} call`;
+  return (
+    <div className={`cf-callcard${missed && !m.mine ? ' is-missed' : ''}`}>
+      <span className="cf-callcard__icon" aria-hidden="true">
+        <Icon name={c.video ? 'video' : 'phone'} size={17} />
+      </span>
+      <span className="cf-callcard__text">
+        <strong>{label}</strong>
+        <small>{c.dur ? formatDuration(c.dur) : m.mine ? 'Outgoing' : 'Incoming'}</small>
       </span>
     </div>
   );

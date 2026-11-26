@@ -26,6 +26,18 @@ function fromB64(b: string): Uint8Array {
   return u;
 }
 
+/** The exporter label for call signaling keys; bump the version to change the scheme. */
+const SIGNAL_LABEL = 'chatforge-signal-v1';
+
+/** AES-256-GCM key for signaling in this conversation's current epoch, plus that epoch (it is bound into the AAD). */
+async function signalKey(m: MlsProvider, conversationId: string): Promise<{ key: CryptoKey; epoch: number }> {
+  const state = await getGroup(conversationId);
+  if (!state) throw new Error('no group state for conversation');
+  const { secret, epoch } = await m.exportSecret(state, SIGNAL_LABEL, 32);
+  const key = await crypto.subtle.importKey('raw', new Uint8Array(secret), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  return { key, epoch };
+}
+
 async function mls(): Promise<MlsProvider> {
   if (!provider) provider = await createMlsProvider();
   return provider;
@@ -120,6 +132,23 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       const peer = members.find((x) => dec.decode(x.identity) === req.peerId);
       if (!self || !peer) return { number: null };
       return { number: await safetyNumber(self, peer) };
+    }
+    case 'sealSignal': {
+      const { key, epoch } = await signalKey(m, req.conversationId);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const aad = enc.encode(`${req.conversationId}:${epoch}`);
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, enc.encode(req.plaintext)));
+      return { sealed: JSON.stringify({ v: 1, e: epoch, iv: toB64(iv), c: toB64(ct) }) };
+    }
+    case 'openSignal': {
+      const env = JSON.parse(req.sealed) as { v?: unknown; e?: unknown; iv?: unknown; c?: unknown };
+      if (env.v !== 1 || typeof env.e !== 'number' || typeof env.iv !== 'string' || typeof env.c !== 'string') throw new Error('malformed signal');
+      const { key, epoch } = await signalKey(m, req.conversationId);
+      // Both sides must be in the same epoch; a member who has not applied a commit yet cannot open it (and vice versa).
+      if (env.e !== epoch) throw new Error('signal from another epoch');
+      const aad = enc.encode(`${req.conversationId}:${epoch}`);
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromB64(env.iv), additionalData: aad }, key, fromB64(env.c));
+      return { plaintext: dec.decode(pt) };
     }
     case 'decrypt': {
       const state = await getGroup(req.conversationId);

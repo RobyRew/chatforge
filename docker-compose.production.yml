@@ -73,6 +73,10 @@ services:
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?required}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?required}
       BLOB_QUOTA_BYTES: ${BLOB_QUOTA_BYTES:-536870912}
+      # Calls (WebRTC): ICE servers. Empty = none, calls connect only over a direct path. See docs/configuration.md.
+      STUN_URLS: ${STUN_URLS:-}
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_SECRET: ${TURN_SECRET:-}
       SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
       SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
     tmpfs: ['/tmp:rw,noexec,nosuid,size=32m,uid=1000,gid=1000,mode=0700']

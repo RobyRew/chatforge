@@ -56,8 +56,20 @@ export interface ContactSpec {
   name?: string;
 }
 
+export type CallStatusName = 'ended' | 'missed' | 'declined' | 'busy' | 'failed' | 'cancelled';
+const CALL_STATUSES: CallStatusName[] = ['ended', 'missed', 'declined', 'busy', 'failed', 'cancelled'];
+
+/** A call's history entry, sent by the caller when the call is over. */
+export interface CallSpec {
+  video: boolean;
+  /** Seconds connected (0 when it never connected). */
+  dur: number;
+  status: CallStatusName;
+}
+
 export type ContentPayload =
   | ({ v: 1; t: 'msg'; text: string } & ContentMeta)
+  | ({ v: 1; t: 'call'; call: CallSpec; text: string } & ContentMeta)
   | ({ v: 1; t: 'file'; file: AttachmentRef; text: string } & ContentMeta)
   | ({ v: 1; t: 'poll'; poll: PollSpec; text: string } & ContentMeta)
   | ({ v: 1; t: 'location'; loc: LocationSpec; text: string } & ContentMeta)
@@ -91,6 +103,7 @@ export interface ContentInput {
   poll?: PollSpec;
   loc?: LocationSpec;
   contact?: ContactSpec;
+  call?: CallSpec;
   replyTo?: ReplyRef;
   fwd?: boolean;
   mentions?: string[];
@@ -116,7 +129,9 @@ export function encodeContent(input: ContentInput): string {
         ? { v: 1, t: 'location', loc: input.loc, text: input.text, ...meta }
         : input.contact
           ? { v: 1, t: 'contact', contact: input.contact, text: input.text, ...meta }
-          : { v: 1, t: 'msg', text: input.text, ...meta };
+          : input.call
+            ? { v: 1, t: 'call', call: input.call, text: input.text, ...meta }
+            : { v: 1, t: 'msg', text: input.text, ...meta };
   return JSON.stringify(p);
 }
 
@@ -160,7 +175,7 @@ export function encodePin(targetSeq: number, unpin: boolean): string {
 }
 
 export function isContent(p: ChatPayload): p is ContentPayload {
-  return p.t === 'msg' || p.t === 'file' || p.t === 'poll' || p.t === 'location' || p.t === 'contact';
+  return p.t === 'msg' || p.t === 'file' || p.t === 'poll' || p.t === 'location' || p.t === 'contact' || p.t === 'call';
 }
 
 const MAX_POLL_OPTIONS = 12;
@@ -302,6 +317,13 @@ export function parsePayload(plaintext: string): ChatPayload {
     case 'location': {
       const loc = locOf(o['loc']);
       if (loc) return { v: 1, t: 'location', loc, text: text(o['text']) ?? '', ...meta(o) };
+      break;
+    }
+    case 'call': {
+      const c = o['call'] as Record<string, unknown> | null;
+      if (c && typeof c === 'object' && typeof c['video'] === 'boolean' && typeof c['dur'] === 'number' && c['dur'] >= 0 && c['dur'] <= 86_400 && CALL_STATUSES.includes(c['status'] as CallStatusName)) {
+        return { v: 1, t: 'call', call: { video: c['video'], dur: Math.round(c['dur']), status: c['status'] as CallStatusName }, text: '', ...meta(o) };
+      }
       break;
     }
     case 'contact': {

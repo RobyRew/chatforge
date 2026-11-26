@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { canManageGroup, canSend, chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
 import { isPlayableVideo, isRenderableImage } from '../../lib/attachments';
+import { callManager } from '../../lib/calls';
 import { searchMessages } from '../../lib/chatSearch';
 import { contactLabel, contactsStore, handleFor, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
@@ -504,6 +505,12 @@ export function Thread({
           </span>
         </button>
         <div className="cf-topbar__actions">
+          {!isGroup && base && !blocked && !isRequest && (
+            <>
+              <IconButton icon="phone" label="Voice call" onClick={() => void callManager.start(convId, base.id, false).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)))} />
+              <IconButton icon="video" label="Video call" onClick={() => void callManager.start(convId, base.id, true).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)))} />
+            </>
+          )}
           <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
           <button ref={moreBtn} type="button" className="cf-iconbtn" aria-label="More" title="More" onClick={() => setMoreOpen(true)}>
             <Icon name="more" size={18} />

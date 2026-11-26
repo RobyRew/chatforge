@@ -18,6 +18,12 @@ export interface Env {
   s3: S3Env;
   /** Per-user storage quota in bytes (attachments + avatars). */
   blobQuotaBytes: number;
+  /** Calls: STUN server URLs (none by default). */
+  stunUrls: string[];
+  /** Calls: TURN server URLs, e.g. a self-hosted coturn (none by default). */
+  turnUrls: string[];
+  /** Calls: coturn's `static-auth-secret`, to mint time-limited TURN credentials. */
+  turnSecret: string;
 }
 
 export interface S3Env {
@@ -53,6 +59,9 @@ export function loadEnv(): Env {
       configured: !!(accessKey && secretKey),
     },
     blobQuotaBytes: positiveInt(process.env.BLOB_QUOTA_BYTES, 512 * 1024 * 1024),
+    stunUrls: urlList(process.env.STUN_URLS, /^stuns?:/),
+    turnUrls: urlList(process.env.TURN_URLS, /^turns?:/),
+    turnSecret: process.env.TURN_SECRET ?? '',
   };
   if (process.env.DATABASE_URL) env.databaseUrl = process.env.DATABASE_URL;
   if (process.env.ADMIN_EMAIL) env.adminEmail = process.env.ADMIN_EMAIL.trim().toLowerCase();
@@ -62,4 +71,12 @@ export function loadEnv(): Env {
 function positiveInt(raw: string | undefined, fallback: number): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : fallback;
+}
+
+/** A comma-separated list of ICE URLs, keeping only those with the expected scheme. */
+function urlList(raw: string | undefined, scheme: RegExp): string[] {
+  return (raw ?? '')
+    .split(',')
+    .map((u) => u.trim())
+    .filter((u) => scheme.test(u));
 }

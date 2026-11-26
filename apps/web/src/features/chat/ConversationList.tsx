@@ -31,7 +31,7 @@ function preview(m: UiMessage): ReactNode {
   if (m.deleted) return <em>Message deleted</em>;
   if (m.service) return <em>{noticeText(m.service, m.mine ? 'You' : 'Someone', () => 'someone')}</em>;
   const who = m.mine ? 'You: ' : '';
-  if (m.poll || m.location || m.contact || m.once || m.viewed || (m.attachment && !m.text)) return `${who}${excerpt(m, 120)}`;
+  if (m.poll || m.location || m.contact || m.once || m.viewed || m.call || (m.attachment && !m.text)) return `${who}${excerpt(m, 120)}`;
   return `${who}${plainText(m.text).replace(/\s+/g, ' ')}`;
 }
 

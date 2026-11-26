@@ -906,6 +906,37 @@ posts, no channels, no invite links. Telegram, WhatsApp, Signal and Discord all 
 (roles, info, permissions, codes, requests) is server-visible; the "what the server can see" table lists it.
 **Status:** Accepted.
 
+## ADR-0041 — Calls: WebRTC with MLS-exporter-sealed signaling, configured ICE only (2026-11-26) · Accepted
+
+**Context:** voice and video calls are the largest feature gap against all four reference apps.
+**Decision:**
+- **1:1 calls over WebRTC** (`lib/calls.ts`): DTLS-SRTP media peer to peer; an audio call still offers to receive
+  video, so either side can turn a camera on (renegotiated, the caller's offer wins a glare); screen sharing
+  replaces the video track; mute, camera off, a 45 s ring timeout, a 12 s grace for a dropped connection, busy when
+  already in a call, "answered on another tab" stops the other tabs ringing.
+- **Signaling sealed with the MLS exporter** (`MlsProvider.exportSecret`, RFC 9420 §8.5): the worker derives an
+  AES-256-GCM key per epoch (label `chatforge-signal-v1`, AAD = conversation id and epoch) and seals/opens there, so
+  no key reaches the main thread and the message ratchet is untouched (MLS application messages would have to be
+  stored and ordered). The sealed SDP carries the DTLS fingerprints, which is what stops the server from sitting in
+  the middle of the media. Both sides must be in the same epoch (a pending commit fails the call setup).
+- **Relay, not storage**: a new `signal` client/server frame, relayed to the target member's connections (and the
+  sender's other tabs when addressed to themselves), capped at 64 KB, never written to the database; dropped for a
+  non-member target, a block, or an unanswered message request.
+- **ICE servers only from configuration** (`GET /api/chat/ice`; `STUN_URLS`, `TURN_URLS`, `TURN_SECRET`): none by
+  default rather than a public STUN server, which would learn every caller's address. coturn REST credentials,
+  12 h. Forwarded in both compose files.
+- **History**: the caller sends an encrypted `call` content message when a call ends; ringing cancelled before an
+  answer is recorded as missed.
+- **Chat runs on every page** while signed in (`ChatRuntime` in the shell), so calls ring and messages arrive outside
+  the Chat page; the call overlay lives there too and can be minimised to a bar.
+- **Testing without devices**: `localStorage['chatforge:fakeMedia'] = '1'` swaps in a canvas camera and a tone, so two
+  tabs can exercise a real call (this is how calls were exercised for this change).
+
+**Consequences:** without a TURN server, calls between most separate networks will not connect; deploying coturn
+is an infrastructure task outside this repository. Group calls are not implemented (a mesh would not scale on the
+2 GB VPS; an SFU is a separate decision).
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -971,4 +1002,5 @@ against (2026-06-01):
 - [x] **Media and cards (ADR-0038)** — voice notes with waveform and speed, inline video/audio, a photo/video viewer, shared media/files/voice/links per chat, photo downscaling with blurred previews, view once, polls and quizzes, static and live location without map tiles, contact cards; `Permissions-Policy` and CSP `media-src` fixed for them.
 - [x] **Chat management and privacy (ADR-0039)** — mute/archive/pin/mark unread per member, chat filters, server-enforced disappearing messages with an expiry sweeper, silent one-way blocking, message requests, privacy settings (presence visibility, group-add policy, read receipts, typing), reports with attached evidence and an admin Reports tab (`reports:review`); migration `0015`.
 - [x] **Groups and channels (ADR-0040)** — owner/admin/member roles with transfer, group description and picture, only-admins-send and only-admins-edit, channels, invite links with optional approval and join requests added by an admin's client, membership events in the timeline, @all, 200 members; migration `0016`.
-- [ ] Roadmap next: calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **Calls (ADR-0041)** — 1:1 voice and video over WebRTC with screen sharing, signaling sealed with the MLS exporter and relayed without storage, ICE servers only from configuration (coturn REST credentials), call history messages, chat and calls running on every page.
+- [ ] Roadmap next: push notifications, backups, group calls (needs an SFU decision); device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

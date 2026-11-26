@@ -172,6 +172,28 @@ permission, because there is no mechanism that could implement one.
   few messages from that person). Reviewers holding `reports:review` (moderators, admins) see them in the admin
   console and resolve or dismiss them; that is audited.
 
+## Calls
+
+One-to-one voice and video calls run over WebRTC (`apps/web/src/lib/calls.ts`): media goes peer to peer,
+encrypted with DTLS-SRTP, and screen sharing replaces the camera track (renegotiated when a voice call adds
+video).
+
+- **What makes it end-to-end** is the signaling. The offer and answer carry each side's DTLS fingerprint; they
+  travel in `signal` frames sealed by the MLS worker with AES-256-GCM under a key from the conversation's
+  **MLS exporter secret** (label `chatforge-signal-v1`, bound to the conversation id and epoch). The server relays
+  them to the other member's connections and never stores them, so it cannot substitute a fingerprint. Exporting
+  does not touch the message ratchet.
+- The gateway drops a signal to a non-member, to someone who blocked the caller, or into an unanswered message
+  request (a stranger's call does not ring).
+- **ICE servers come only from configuration** (`GET /api/chat/ice`): none by default, so no third-party STUN
+  server learns callers' addresses, and calls connect where a direct path exists. A self-hosted coturn with
+  `STUN_URLS` / `TURN_URLS` / `TURN_SECRET` makes calls work across NATs; TURN credentials are minted per request
+  (coturn REST: `<expiry>:<userId>`, HMAC-SHA1) and valid for 12 hours. A TURN server relays encrypted media; it
+  cannot decrypt it.
+- When a call ends, the caller writes it into the conversation as an encrypted `call` message (voice/video,
+  duration, ended/missed/declined/busy/failed), shown on both sides.
+- Chat — and with it incoming calls — runs on every page while signed in (`ChatRuntime` in the app shell).
+
 ## Groups
 
 A group has **two memberships, and both matter**:
@@ -259,6 +281,10 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Group roles, title, description, picture, permissions, invite codes, join requests | **Yes** | The server enforces roles and permissions and resolves invite links; group pictures are plaintext like profile pictures |
 | Attachment byte size | **Yes** | Needed to enforce the per-user quota |
 | What an attachment is (photo, video, voice note), its preview, length or waveform | **No** | Inside the encrypted payload, with its key and name |
+| Call signaling (offers, answers, ICE candidates) | **No** | Sealed with an MLS-exported key; relayed live, never stored |
+| That a call is being set up between two members, and when | **Yes** | The relay sees signal frames pass between them |
+| Call audio and video | **No** | Peer to peer under DTLS-SRTP; a TURN relay, if configured, forwards ciphertext |
+| Call history entries | **No** | An encrypted message like any other |
 | Polls, votes, shared locations, contact cards | **No** | Encrypted payloads; a location is read by the browser and never sent to a map provider (no map tiles load) |
 | Email, display name, username, bio, status | **Yes** | Profile data; needed to render a peer list |
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |

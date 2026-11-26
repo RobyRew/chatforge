@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, InvitePreview, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Same-origin by default; only set VITE_API_URL when the SPA is served from another host. */
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? '';
@@ -225,6 +225,9 @@ export const api = {
 
     getPrivacy: (): Promise<PrivacySettings> => get<{ privacy: PrivacySettings }>('/api/chat/privacy').then((r) => r.privacy),
     setPrivacy: (p: Partial<PrivacySettings>): Promise<PrivacySettings> => patch<{ privacy: PrivacySettings }>('/api/chat/privacy', p).then((r) => r.privacy),
+
+    /** ICE servers for calls (what the server is configured with; may be none). */
+    ice: (): Promise<IceConfig> => get<IceConfig>('/api/chat/ice'),
 
     report: (input: { conversationId?: string; userId?: string; reason: ReportReason; details?: string; evidence?: ReportEvidence[]; block?: boolean }): Promise<{ id: string }> =>
       post('/api/chat/reports', input),

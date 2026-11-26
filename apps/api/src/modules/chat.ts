@@ -1,4 +1,4 @@
-import { MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
+import { MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
 import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
@@ -430,6 +430,33 @@ chatModule.delete('/conversations/:id/join-requests/:userId', requirePermission(
   if (!(await repo.removeJoinRequest(id, target))) return c.json({ error: 'not found' }, 404);
   await notifyConversationChanged(id);
   return c.json({ ok: true });
+});
+
+// ── Calls ────────────────────────────────────────────────────────────────────
+
+/** How long minted TURN credentials stay valid. */
+const TURN_TTL_S = 12 * 3600;
+
+/**
+ * ICE servers for WebRTC calls. Only what the operator configured: by default none, so no third-party STUN server
+ * learns the addresses of people calling (calls then connect only where a direct path exists). With a coturn
+ * `static-auth-secret`, TURN credentials follow coturn's REST convention: username `<expiry>:<userId>`, password
+ * base64(HMAC-SHA1(secret, username)).
+ */
+chatModule.get('/ice', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const { loadEnv } = await import('../env');
+  const env = loadEnv();
+  const iceServers: IceConfig['iceServers'] = [];
+  if (env.stunUrls.length) iceServers.push({ urls: env.stunUrls });
+  if (env.turnUrls.length && env.turnSecret) {
+    const { createHmac } = await import('node:crypto');
+    const username = `${Math.floor(Date.now() / 1000) + TURN_TTL_S}:${me.id}`;
+    const credential = createHmac('sha1', env.turnSecret).update(username).digest('base64');
+    iceServers.push({ urls: env.turnUrls, username, credential });
+  }
+  c.header('Cache-Control', 'no-store');
+  return c.json({ iceServers } satisfies IceConfig);
 });
 
 // ── Blocking ─────────────────────────────────────────────────────────────────

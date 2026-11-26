@@ -15,7 +15,9 @@ export type ChatWorkerRequest =
   | { id: string; type: 'safetyNumber'; conversationId: string; peerId: string }
   | { id: string; type: 'createGroup'; conversationId: string }
   | { id: string; type: 'addMember'; conversationId: string; peerKeyPackage: string }
-  | { id: string; type: 'removeMember'; conversationId: string; peerId: string };
+  | { id: string; type: 'removeMember'; conversationId: string; peerId: string }
+  | { id: string; type: 'sealSignal'; conversationId: string; plaintext: string }
+  | { id: string; type: 'openSignal'; conversationId: string; sealed: string };
 
 // The worker treats the payload as an opaque string; the structured `ChatPayload` (replies,
 // reactions, attachments) is built/parsed on the main thread (see lib/chatPayload.ts).

@@ -4563,6 +4563,218 @@ body {
     margin: 0;
     color: var(--ink-2);
   }
+
+  /* ============================================================ calls */
+
+  .cf-call {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 50% 30%, #2a2f3a, #0d0f13 70%);
+    color: #fff;
+  }
+  .cf-call__remote {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+  .cf-call__who {
+    display: grid;
+    justify-items: center;
+    gap: 0.5rem;
+    margin-bottom: 6rem;
+    text-align: center;
+  }
+  .cf-call__name {
+    margin: 0.6rem 0 0;
+    font-size: 1.5rem;
+    font-weight: 800;
+  }
+  .cf-call__status {
+    margin: 0;
+    color: rgb(255 255 255 / 0.75);
+    font-size: 0.95rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .cf-call__top {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    display: grid;
+    justify-items: center;
+    gap: 0.1rem;
+    padding: 1rem;
+    background: linear-gradient(rgb(0 0 0 / 0.55), transparent);
+  }
+  .cf-call__top .cf-call__name {
+    margin: 0;
+    font-size: 1.05rem;
+  }
+  .cf-call__self {
+    position: absolute;
+    right: 1rem;
+    bottom: 7rem;
+    width: min(28vw, 220px);
+    aspect-ratio: 4 / 3;
+    border-radius: 14px;
+    object-fit: cover;
+    background: #111;
+    box-shadow: 0 10px 30px -10px rgb(0 0 0 / 0.7);
+    transform: scaleX(-1);
+  }
+  .cf-call__self.is-sharing {
+    transform: none;
+  }
+  .cf-call__mini {
+    position: absolute;
+    top: 0.9rem;
+    left: 0.9rem;
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border: 0;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 0.14);
+    color: #fff;
+    cursor: pointer;
+  }
+  .cf-call__controls {
+    position: absolute;
+    bottom: 2rem;
+    display: flex;
+    gap: 0.9rem;
+  }
+  .cf-call__e2e {
+    position: absolute;
+    bottom: 0.6rem;
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    margin: 0;
+    color: rgb(255 255 255 / 0.55);
+    font-size: 0.72rem;
+  }
+  .cf-callbtn {
+    display: grid;
+    place-items: center;
+    width: 58px;
+    height: 58px;
+    border: 0;
+    border-radius: 999px;
+    background: rgb(255 255 255 / 0.16);
+    color: #fff;
+    cursor: pointer;
+    transition:
+      background 0.15s var(--rw-ease),
+      transform 0.1s var(--rw-ease);
+  }
+  .cf-callbtn:hover {
+    background: rgb(255 255 255 / 0.26);
+  }
+  .cf-callbtn:active {
+    transform: scale(0.94);
+  }
+  .cf-callbtn.is-on {
+    background: #fff;
+    color: #111;
+  }
+  .cf-callbtn.is-danger {
+    background: #e5484d;
+  }
+  .cf-callbtn.is-danger:hover {
+    background: #d93d42;
+  }
+  .cf-callbtn.is-accept {
+    background: #30a46c;
+  }
+  .cf-callbtn.is-accept:hover {
+    background: #2b9a62;
+  }
+  .cf-callbar {
+    position: fixed;
+    left: 50%;
+    top: calc(var(--site-head, 4rem) + 0.5rem);
+    z-index: 55;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.35rem 0.4rem 0.35rem 0.6rem;
+    border-radius: 999px;
+    background: #1d2027;
+    color: #fff;
+    box-shadow: 0 12px 30px -12px rgb(0 0 0 / 0.6);
+    transform: translateX(-50%);
+  }
+  .cf-callbar .cf-callbtn {
+    width: 38px;
+    height: 38px;
+  }
+  .cf-callbar__main {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0 0.4rem;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    font-size: 0.86rem;
+    cursor: pointer;
+  }
+  .cf-callbar__main small {
+    color: rgb(255 255 255 / 0.7);
+    font-variant-numeric: tabular-nums;
+  }
+  .cf-calltoast {
+    position: fixed;
+    left: 50%;
+    bottom: 1.5rem;
+    z-index: 55;
+    padding: 0.55rem 1rem;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--ink) 90%, transparent);
+    color: var(--panel);
+    font-size: 0.86rem;
+    font-weight: 600;
+    transform: translateX(-50%);
+  }
+  .cf-callcard {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-width: 11rem;
+    padding: 0.2rem 0;
+  }
+  .cf-callcard__icon {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--cf-ok) 18%, transparent);
+    color: var(--cf-ok);
+  }
+  .cf-callcard.is-missed .cf-callcard__icon {
+    background: color-mix(in oklab, var(--cf-error) 16%, transparent);
+    color: var(--cf-error);
+  }
+  .cf-callcard__text {
+    display: grid;
+  }
+  .cf-callcard__text strong {
+    font-size: 0.88rem;
+  }
+  .cf-callcard__text small {
+    color: var(--ink-3);
+    font-size: 0.74rem;
+  }
 }
 
 /* ============================================================ <chat-converter-app> host overrides

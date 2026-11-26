@@ -53,4 +53,7 @@ export const chatWorker = {
     call({ id: rid(), type: 'addMember', conversationId, peerKeyPackage }),
   removeMember: (conversationId: string, peerId: string): Promise<{ commit: string | null }> =>
     call({ id: rid(), type: 'removeMember', conversationId, peerId }),
+  /** Seal call signaling with a key exported from the group's current epoch (the message ratchet is untouched). */
+  sealSignal: (conversationId: string, plaintext: string): Promise<{ sealed: string }> => call({ id: rid(), type: 'sealSignal', conversationId, plaintext }),
+  openSignal: (conversationId: string, sealed: string): Promise<{ plaintext: string }> => call({ id: rid(), type: 'openSignal', conversationId, sealed }),
 };

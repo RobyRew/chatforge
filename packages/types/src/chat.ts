@@ -9,6 +9,8 @@ import { z } from 'zod';
  * MLS application message base64-encodes to well under 256 KB.
  */
 export const MAX_CIPHERTEXT = 262_144; // 256 KB of base64
+/** A sealed signaling message (an SDP is a few KB). */
+export const MAX_SIGNAL = 65_536;
 const convId = z.string().min(1).max(64);
 
 export const ClientFrameSchema = z.discriminatedUnion('t', [
@@ -41,6 +43,12 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
   /** This device has received (decrypted) everything up to `seq`: the delivery receipt, the second grey tick. */
   z.object({ t: z.literal('recv'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('active'), away: z.boolean() }), // client-reported idle/away state
+  /**
+   * Call signaling (offer, answer, ICE candidates, hang-up) for one member of the conversation. Relayed to that
+   * person's connections and never stored. `data` is sealed by the sender's MLS worker with a key exported from the
+   * group's current epoch, so the server can neither read nor alter the SDP (which carries the DTLS fingerprints).
+   */
+  z.object({ t: z.literal('signal'), conversationId: convId, to: z.string().min(1).max(128), data: z.string().min(1).max(MAX_SIGNAL) }),
 ]);
 export type ClientFrame = z.infer<typeof ClientFrameSchema>;
 
@@ -61,7 +69,14 @@ export type ServerFrame =
   // Membership or title changed — the client refetches this conversation's metadata. Deliberately
   // carries no detail: the roster is server-known, but there is no reason to duplicate it on the wire.
   | { t: 'conversation'; conversationId: string }
+  // Call signaling from another member (see the `signal` client frame); never stored.
+  | { t: 'signal'; conversationId: string; from: string; data: string }
   | { t: 'error'; message: string };
+
+/** ICE servers for calls, from the server's configuration (none by default: no third party sees call addresses). */
+export interface IceConfig {
+  iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+}
 
 export interface ConversationPeer {
   id: string;

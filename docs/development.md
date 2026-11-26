@@ -22,6 +22,13 @@ another on `http://127.0.0.1:4321`: they are two devices with separate MLS state
 of a DM or a group needs. A third person needs another host name that resolves to this machine, or another browser
 profile.
 
+### Calls without a camera
+
+A browser with no camera or microphone (or one that blocks them, like an embedded preview) cannot place a call.
+For testing, `localStorage.setItem('chatforge:fakeMedia', '1')` in both tabs makes calls use a synthetic camera (an
+animated canvas) and microphone (a quiet tone); remove the key to go back to real devices. On one machine no ICE
+servers are needed.
+
 ### What it is not
 
 `src/dev/devServer.ts` refuses to start with `NODE_ENV=production`, imports PGlite (a dev dependency), and is not

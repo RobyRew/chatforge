@@ -71,7 +71,11 @@ export interface MessageBody {
   openedBy?: string[];
   /** Disappearing messages: when this device removes it (the server blanks it then too). */
   expiresAt?: number;
+  /** A call's entry in the history: voice or video, how long, how it ended. */
+  call?: { video: boolean; dur: number; status: CallStatus };
 }
+
+export type CallStatus = 'ended' | 'missed' | 'declined' | 'busy' | 'failed' | 'cancelled';
 
 const BODY_KEYS = [
   'text',
@@ -92,6 +96,7 @@ const BODY_KEYS = [
   'viewed',
   'openedBy',
   'expiresAt',
+  'call',
 ] as const satisfies ReadonlyArray<keyof MessageBody>;
 
 /** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */

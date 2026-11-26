@@ -1,0 +1,507 @@
+/**
+ * One-to-one voice and video calls over WebRTC.
+ *
+ * Media flows peer to peer, encrypted by DTLS-SRTP. What makes that end-to-end is that the offer and answer — which
+ * carry each side's DTLS fingerprint — travel sealed with a key only the two members can derive (an MLS exporter
+ * secret, in the worker; see chatClient.sendSignal). The server relays the sealed signals and never stores them, so
+ * it cannot swap a fingerprint to sit in the middle.
+ *
+ * ICE servers come from the server's configuration only (`/api/chat/ice`). With none configured, calls connect where a
+ * direct path exists (the same network, or open NATs); a TURN server is needed for the rest.
+ */
+import type { IceConfig } from '@chatforge/types';
+import { api } from './api';
+import { chatClient } from './chatClient';
+import type { CallStatus } from './chatDb';
+import { notify } from './notifications';
+
+export type CallPhase = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'active';
+
+export interface CallState {
+  phase: CallPhase;
+  callId?: string;
+  conversationId?: string;
+  peerId?: string;
+  /** I am the one who called. */
+  caller?: boolean;
+  /** Started as a video call. */
+  video: boolean;
+  /** The callee has been reached (their device is ringing). */
+  ringing?: boolean;
+  muted: boolean;
+  cameraOff: boolean;
+  sharing: boolean;
+  /** The other side currently sends video. */
+  remoteVideo: boolean;
+  startedAt?: number;
+  local?: MediaStream;
+  remote?: MediaStream;
+  error?: string;
+  /** How the last call ended, for a short notice after the overlay closes. */
+  last?: { status: CallStatus; dur: number; at: number };
+}
+
+type Signal =
+  | { k: 'offer'; id: string; sdp: string; video: boolean; re?: boolean }
+  | { k: 'answer'; id: string; sdp: string; re?: boolean }
+  | { k: 'ice'; id: string; c: RTCIceCandidateInit }
+  | { k: 'ringing'; id: string }
+  | { k: 'decline'; id: string }
+  | { k: 'busy'; id: string }
+  | { k: 'hangup'; id: string }
+  /** To my own other tabs: this call was answered or declined here, stop ringing. */
+  | { k: 'handled'; id: string };
+
+/** An unanswered call gives up after this long. */
+const RING_MS = 45_000;
+/** A connection that drops is given this long to come back before the call ends. */
+const RECONNECT_MS = 12_000;
+const FAKE_MEDIA_KEY = 'chatforge:fakeMedia';
+
+let iceCache: { at: number; config: IceConfig } | null = null;
+
+async function iceServers(): Promise<RTCIceServer[]> {
+  if (!iceCache || Date.now() - iceCache.at > 10 * 60_000) iceCache = { at: Date.now(), config: await api.chat.ice().catch(() => ({ iceServers: [] })) };
+  return iceCache.config.iceServers;
+}
+
+function fakeMediaWanted(): boolean {
+  try {
+    return localStorage.getItem(FAKE_MEDIA_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A synthetic camera and microphone: an animated canvas and a quiet tone. Used only when a person turned it on with
+ * `localStorage['chatforge:fakeMedia'] = '1'`, for testing calls in a browser that has no camera or microphone.
+ */
+function fakeMedia(video: boolean): MediaStream {
+  const ctx = new AudioContext();
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  gain.gain.value = 0.02;
+  osc.frequency.value = 330;
+  const dest = ctx.createMediaStreamDestination();
+  osc.connect(gain).connect(dest);
+  osc.start();
+  const tracks = [...dest.stream.getAudioTracks()];
+  if (video) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 240;
+    const g = canvas.getContext('2d')!;
+    const track = canvas.captureStream(15).getVideoTracks()[0];
+    let t = 0;
+    const draw = (): void => {
+      t += 1;
+      g.fillStyle = `hsl(${t % 360} 60% 45%)`;
+      g.fillRect(0, 0, 320, 240);
+      g.fillStyle = '#fff';
+      g.font = 'bold 28px sans-serif';
+      g.fillText('test camera', 70, 110);
+      g.fillText(new Date().toLocaleTimeString(), 70, 150);
+      if (track?.readyState === 'live') requestAnimationFrame(draw);
+    };
+    draw();
+    if (track) tracks.push(track);
+  }
+  const stream = new MediaStream(tracks);
+  // The tone stops with the call.
+  for (const tr of stream.getAudioTracks()) tr.addEventListener('ended', () => void ctx.close().catch(() => undefined));
+  return stream;
+}
+
+async function getMedia(video: boolean): Promise<MediaStream> {
+  if (fakeMediaWanted()) return fakeMedia(video);
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser cannot make calls.');
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: video ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false });
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'NotAllowedError') throw new Error(`${video ? 'Camera and microphone' : 'Microphone'} access was refused. Allow it for this site to call.`);
+    if (e instanceof DOMException && e.name === 'NotFoundError') throw new Error(`No ${video ? 'camera or microphone' : 'microphone'} found.`);
+    throw e;
+  }
+}
+
+/** A ringing sound made with WebAudio (no audio file to load): the incoming ring, or the caller's ringback. */
+class Ringer {
+  private ctx: AudioContext | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  start(kind: 'incoming' | 'ringback'): void {
+    this.stop();
+    try {
+      this.ctx = new AudioContext();
+    } catch {
+      return;
+    }
+    const ring = (): void => {
+      const ctx = this.ctx;
+      if (!ctx) return;
+      const now = ctx.currentTime;
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(kind === 'incoming' ? 0.12 : 0.05, now);
+      gain.gain.setValueAtTime(0, now + (kind === 'incoming' ? 1.2 : 1));
+      gain.connect(ctx.destination);
+      for (const f of kind === 'incoming' ? [440, 480] : [425]) {
+        const osc = ctx.createOscillator();
+        osc.frequency.value = f;
+        osc.connect(gain);
+        osc.start(now);
+        osc.stop(now + 1.3);
+      }
+    };
+    ring();
+    this.timer = setInterval(ring, kind === 'incoming' ? 3000 : 4000);
+  }
+
+  stop(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    void this.ctx?.close().catch(() => undefined);
+    this.ctx = null;
+  }
+}
+
+class CallManager {
+  private state: CallState = { phase: 'idle', video: false, muted: false, cameraOff: false, sharing: false, remoteVideo: false };
+  private listeners = new Set<() => void>();
+  private pc: RTCPeerConnection | null = null;
+  private pendingOffer: string | null = null;
+  private queuedIce: RTCIceCandidateInit[] = [];
+  private ringTimer: ReturnType<typeof setTimeout> | null = null;
+  private dropTimer: ReturnType<typeof setTimeout> | null = null;
+  private ringer = new Ringer();
+  private camera: MediaStreamTrack | null = null;
+  private screen: MediaStreamTrack | null = null;
+  /** True while this side renegotiates (adding a camera or a screen to a call). */
+  private renegotiating = false;
+
+  constructor() {
+    chatClient.onSignal((conversationId, from, plaintext) => void this.onSignal(conversationId, from, plaintext));
+  }
+
+  subscribe(cb: () => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+  getState(): CallState {
+    return this.state;
+  }
+  private set(patch: Partial<CallState>): void {
+    this.state = { ...this.state, ...patch };
+    for (const cb of this.listeners) cb();
+  }
+
+  private send(s: Signal, to?: string): void {
+    const conv = this.state.conversationId;
+    const peer = to ?? this.state.peerId;
+    if (!conv || !peer) return;
+    void chatClient.sendSignal(conv, peer, JSON.stringify(s)).catch(() => undefined);
+  }
+
+  /** Call someone in a DM. */
+  async start(conversationId: string, peerId: string, video: boolean): Promise<void> {
+    if (this.state.phase !== 'idle') throw new Error('You are already in a call.');
+    const callId = crypto.randomUUID();
+    this.set({ phase: 'outgoing', callId, conversationId, peerId, caller: true, video, ringing: false, muted: false, cameraOff: !video, sharing: false, remoteVideo: false, error: undefined, startedAt: undefined });
+    try {
+      const local = await getMedia(video);
+      this.camera = local.getVideoTracks()[0] ?? null;
+      this.set({ local });
+      const pc = await this.makePc();
+      for (const t of local.getTracks()) pc.addTrack(t, local);
+      // An audio call still offers to receive video, so either side can turn a camera on later.
+      if (!video) pc.addTransceiver('video', { direction: 'recvonly' });
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.send({ k: 'offer', id: callId, sdp: offer.sdp ?? '', video });
+      this.ringer.start('ringback');
+      this.ringTimer = setTimeout(() => this.finish('missed', true), RING_MS);
+    } catch (e) {
+      this.finish('failed', false, e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  /** Answer the ringing call, with or without my camera. */
+  async accept(video: boolean): Promise<void> {
+    const { callId, phase } = this.state;
+    if (phase !== 'incoming' || !callId || !this.pendingOffer) return;
+    this.ringer.stop();
+    if (this.ringTimer) clearTimeout(this.ringTimer);
+    this.set({ phase: 'connecting', cameraOff: !video });
+    this.send({ k: 'handled', id: callId }, chatClient.myId ?? undefined);
+    try {
+      const local = await getMedia(video);
+      this.camera = local.getVideoTracks()[0] ?? null;
+      this.set({ local });
+      const pc = await this.makePc();
+      await pc.setRemoteDescription({ type: 'offer', sdp: this.pendingOffer });
+      this.pendingOffer = null;
+      for (const t of local.getTracks()) pc.addTrack(t, local);
+      await this.flushIce();
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      this.send({ k: 'answer', id: callId, sdp: answer.sdp ?? '' });
+    } catch (e) {
+      this.send({ k: 'hangup', id: callId });
+      this.finish('failed', false, e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  decline(): void {
+    const { callId, phase } = this.state;
+    if (phase !== 'incoming' || !callId) return;
+    this.send({ k: 'decline', id: callId });
+    this.send({ k: 'handled', id: callId }, chatClient.myId ?? undefined);
+    this.finish('declined', false);
+  }
+
+  /** Hang up, or cancel a call still ringing. */
+  hangup(): void {
+    const { callId, phase } = this.state;
+    if (phase === 'idle' || !callId) return;
+    if (phase === 'incoming') return this.decline();
+    this.send({ k: 'hangup', id: callId });
+    this.finish(this.state.startedAt ? 'ended' : 'cancelled', true);
+  }
+
+  toggleMute(): void {
+    const muted = !this.state.muted;
+    for (const t of this.state.local?.getAudioTracks() ?? []) t.enabled = !muted;
+    this.set({ muted });
+  }
+
+  /** Turn my camera off or on; in a call that started as voice, turning it on adds a video track (renegotiated). */
+  async toggleCamera(): Promise<void> {
+    const pc = this.pc;
+    if (!pc) return;
+    if (this.camera) {
+      const off = !this.state.cameraOff;
+      this.camera.enabled = !off;
+      this.set({ cameraOff: off });
+      return;
+    }
+    try {
+      const cam = await getMedia(true);
+      const track = cam.getVideoTracks()[0];
+      cam.getAudioTracks().forEach((t) => t.stop());
+      if (!track) return;
+      this.camera = track;
+      this.state.local?.addTrack(track);
+      await this.sendVideoTrack(track);
+      this.set({ cameraOff: false, local: this.state.local });
+    } catch (e) {
+      this.set({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  /** Share my screen instead of my camera, or stop sharing. */
+  async toggleScreen(): Promise<void> {
+    const pc = this.pc;
+    if (!pc) return;
+    if (this.screen) return this.stopScreen();
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      this.set({ error: 'This browser cannot share the screen.' });
+      return;
+    }
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const track = display.getVideoTracks()[0];
+      if (!track) return;
+      this.screen = track;
+      track.onended = () => void this.stopScreen();
+      await this.sendVideoTrack(track);
+      this.set({ sharing: true });
+    } catch (e) {
+      if (!(e instanceof DOMException && e.name === 'NotAllowedError')) this.set({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  private async stopScreen(): Promise<void> {
+    const track = this.screen;
+    this.screen = null;
+    track?.stop();
+    const sender = this.pc?.getSenders().find((s) => s.track === track);
+    if (sender) await sender.replaceTrack(this.camera && !this.state.cameraOff ? this.camera : null).catch(() => undefined);
+    this.set({ sharing: false });
+  }
+
+  /** Put a video track on the wire: into an existing video sender when there is one, else as a new track (renegotiated). */
+  private async sendVideoTrack(track: MediaStreamTrack): Promise<void> {
+    const pc = this.pc!;
+    const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (sender) {
+      await sender.replaceTrack(track);
+      return;
+    }
+    const transceiver = pc.getTransceivers().find((t) => t.receiver.track.kind === 'video' && !t.sender.track);
+    if (transceiver) {
+      transceiver.direction = 'sendrecv';
+      await transceiver.sender.replaceTrack(track);
+    } else {
+      pc.addTrack(track, this.state.local ?? new MediaStream([track]));
+    }
+    await this.renegotiate();
+  }
+
+  private async renegotiate(): Promise<void> {
+    const pc = this.pc;
+    const { callId } = this.state;
+    if (!pc || !callId) return;
+    this.renegotiating = true;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    this.send({ k: 'offer', id: callId, sdp: offer.sdp ?? '', video: true, re: true });
+  }
+
+  private async makePc(): Promise<RTCPeerConnection> {
+    const pc = new RTCPeerConnection({ iceServers: await iceServers() });
+    this.pc = pc;
+    const remote = new MediaStream();
+    this.set({ remote });
+    pc.onicecandidate = (e) => {
+      if (e.candidate && this.state.callId) this.send({ k: 'ice', id: this.state.callId, c: e.candidate.toJSON() });
+    };
+    pc.ontrack = (e) => {
+      const stream = this.state.remote ?? new MediaStream();
+      if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
+      const updateVideo = (): void => this.set({ remoteVideo: stream.getVideoTracks().some((t) => !t.muted && t.readyState === 'live'), remote: stream });
+      e.track.onunmute = updateVideo;
+      e.track.onmute = updateVideo;
+      e.track.onended = updateVideo;
+      updateVideo();
+    };
+    pc.onconnectionstatechange = () => {
+      const s = pc.connectionState;
+      if (s === 'connected') {
+        if (this.dropTimer) clearTimeout(this.dropTimer);
+        this.dropTimer = null;
+        if (this.state.phase !== 'active') this.set({ phase: 'active', startedAt: this.state.startedAt ?? Date.now() });
+      } else if (s === 'disconnected') {
+        this.dropTimer ??= setTimeout(() => this.finish('ended', true), RECONNECT_MS);
+      } else if (s === 'failed') {
+        this.finish(this.state.startedAt ? 'ended' : 'failed', true, this.state.startedAt ? undefined : 'The call could not connect. A TURN server may be needed between these networks.');
+      }
+    };
+    return pc;
+  }
+
+  private async flushIce(): Promise<void> {
+    const pc = this.pc;
+    if (!pc?.remoteDescription) return;
+    for (const c of this.queuedIce.splice(0)) await pc.addIceCandidate(c).catch(() => undefined);
+  }
+
+  private async onSignal(conversationId: string, from: string, plaintext: string): Promise<void> {
+    let s: Signal;
+    try {
+      s = JSON.parse(plaintext) as Signal;
+    } catch {
+      return;
+    }
+    if (typeof s?.id !== 'string') return;
+    const st = this.state;
+    const same = st.callId === s.id && st.conversationId === conversationId;
+    const fromMe = from === chatClient.myId;
+
+    switch (s.k) {
+      case 'offer': {
+        if (fromMe) return;
+        if (same && s.re && this.pc) {
+          // Both sides renegotiating at once (glare): the caller's offer wins, the callee's waits for it.
+          if (this.renegotiating && st.caller) return;
+          this.renegotiating = false;
+          // The other side added a camera or a screen.
+          await this.pc.setRemoteDescription({ type: 'offer', sdp: s.sdp });
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          this.send({ k: 'answer', id: s.id, sdp: answer.sdp ?? '', re: true });
+          return;
+        }
+        if (st.phase !== 'idle') {
+          if (!same) void chatClient.sendSignal(conversationId, from, JSON.stringify({ k: 'busy', id: s.id } satisfies Signal));
+          return;
+        }
+        this.pendingOffer = s.sdp;
+        this.queuedIce = [];
+        this.set({ phase: 'incoming', callId: s.id, conversationId, peerId: from, caller: false, video: s.video, muted: false, cameraOff: !s.video, sharing: false, remoteVideo: false, error: undefined, startedAt: undefined });
+        this.send({ k: 'ringing', id: s.id });
+        this.ringer.start('incoming');
+        notify(s.video ? 'Incoming video call' : 'Incoming call', 'Open ChatForge to answer');
+        this.ringTimer = setTimeout(() => this.finish('missed', false), RING_MS);
+        return;
+      }
+      case 'answer':
+        if (!same || !this.pc) return;
+        await this.pc.setRemoteDescription({ type: 'answer', sdp: s.sdp });
+        if (s.re) {
+          this.renegotiating = false;
+          return;
+        }
+        this.ringer.stop();
+        if (this.ringTimer) clearTimeout(this.ringTimer);
+        this.set({ phase: 'connecting' });
+        await this.flushIce();
+        return;
+      case 'ice':
+        if (!same) return;
+        if (this.pc?.remoteDescription) await this.pc.addIceCandidate(s.c).catch(() => undefined);
+        else this.queuedIce.push(s.c);
+        return;
+      case 'ringing':
+        if (same && st.phase === 'outgoing') this.set({ ringing: true });
+        return;
+      case 'decline':
+        if (same && st.caller) this.finish('declined', true);
+        return;
+      case 'busy':
+        if (same && st.caller) this.finish('busy', true);
+        return;
+      case 'hangup':
+        if (same) this.finish(st.phase === 'incoming' ? 'missed' : st.startedAt ? 'ended' : 'cancelled', st.caller === true);
+        return;
+      case 'handled':
+        // Answered or declined in another tab of mine.
+        if (fromMe && same && st.phase === 'incoming') this.finish('ended', false, undefined, true);
+        return;
+    }
+  }
+
+  /**
+   * End the call and clean up. The caller writes the call into the conversation history (`log`); `quiet` skips the
+   * notice (another tab of mine took it).
+   */
+  private finish(status: CallStatus, log: boolean, error?: string, quiet = false): void {
+    const { conversationId, video, startedAt, phase } = this.state;
+    if (phase === 'idle') return;
+    if (this.ringTimer) clearTimeout(this.ringTimer);
+    if (this.dropTimer) clearTimeout(this.dropTimer);
+    this.ringTimer = null;
+    this.dropTimer = null;
+    this.ringer.stop();
+    for (const t of this.state.local?.getTracks() ?? []) t.stop();
+    this.screen?.stop();
+    this.screen = null;
+    this.camera = null;
+    this.pc?.close();
+    this.pc = null;
+    this.pendingOffer = null;
+    this.queuedIce = [];
+    this.renegotiating = false;
+    const dur = startedAt ? Math.round((Date.now() - startedAt) / 1000) : 0;
+    if (log && conversationId) void chatClient.sendCallLog(conversationId, { video, dur, status: status === 'cancelled' && !startedAt ? 'missed' : status }).catch(() => undefined);
+    this.state = { phase: 'idle', video: false, muted: false, cameraOff: false, sharing: false, remoteVideo: false, ...(quiet ? {} : { last: { status, dur, at: Date.now() } }), ...(error ? { error } : {}) };
+    for (const cb of this.listeners) cb();
+  }
+
+  clearError(): void {
+    if (this.state.error) this.set({ error: undefined });
+  }
+}
+
+export const callManager = new CallManager();

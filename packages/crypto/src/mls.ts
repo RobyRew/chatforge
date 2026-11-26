@@ -27,6 +27,7 @@ import {
   getCiphersuiteFromName,
   getCiphersuiteImpl,
   joinGroup as mlsJoinGroup,
+  mlsExporter,
   processMessage,
   zeroOutUint8Array,
   type CiphersuiteImpl,
@@ -112,6 +113,12 @@ export interface MlsProvider {
    * comes next. Dropping them from the server's member list alone would not.
    */
   removeMember(groupState: Uint8Array, leafIndex: number): Promise<RemoveResult>;
+  /**
+   * A secret every current member derives identically (RFC 9420 §8.5, MLS-Exporter) for `label`, and the epoch it
+   * belongs to. It changes with each commit and reveals nothing about message keys. Used to seal call signaling,
+   * which must not advance the message ratchet.
+   */
+  exportSecret(groupState: Uint8Array, label: string, length: number): Promise<{ secret: Uint8Array; epoch: number }>;
 }
 
 /** One member of a group, as recorded in the ratchet tree's leaf node. */
@@ -310,6 +317,12 @@ class TsMlsProvider implements MlsProvider {
     const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: [proposal], ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     return { groupState: serializeState(res.newState), commit: encodeMlsMessage(res.commit) };
+  }
+
+  async exportSecret(groupState: Uint8Array, label: string, length: number): Promise<{ secret: Uint8Array; epoch: number }> {
+    const state = deserializeState(groupState);
+    const secret = await mlsExporter(state.keySchedule.exporterSecret, label, new Uint8Array(0), length, this.impl);
+    return { secret, epoch: Number(state.groupContext.epoch) };
   }
 
   groupMembers(groupState: Uint8Array): Promise<MlsMember[]> {

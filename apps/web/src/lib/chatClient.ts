@@ -36,6 +36,7 @@ import {
   encodeVote,
   isContent,
   parsePayload,
+  type CallSpec,
   type ContactSpec,
   type ContentInput,
   type GroupEventName,
@@ -162,10 +163,11 @@ export function onceKind(mime: string): 'photo' | 'video' | 'file' {
 }
 
 /** Short text for a reply quote, a pin notice or a notification. */
-export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'location' | 'contact' | 'once' | 'viewed'>, max = 80): string {
+export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'location' | 'contact' | 'once' | 'viewed' | 'call'>, max = 80): string {
   const t = plainText(m.text).replace(/\s+/g, ' ').trim();
   let s: string;
-  if (m.poll) s = `📊 ${m.poll.q}`;
+  if (m.call) s = `${m.call.video ? '🎥' : '📞'} ${m.call.status === 'missed' || m.call.status === 'cancelled' ? 'Missed' : m.call.status === 'declined' ? 'Declined' : m.call.status === 'failed' ? 'Failed' : ''} ${m.call.video ? 'video' : 'voice'} call${m.call.dur ? ` · ${formatDuration(m.call.dur)}` : ''}`.replace(/\s+/g, ' ');
+  else if (m.poll) s = `📊 ${m.poll.q}`;
   else if (m.location) s = m.location.live ? '📍 Live location' : '📍 Location';
   else if (m.contact) s = `👤 ${m.contact.name ?? m.contact.handle}`;
   else if (m.once || m.viewed) s = `${(m.viewed?.kind ?? onceKind(m.attachment?.mime ?? '')) === 'video' ? '🎥 Video' : '📷 Photo'} · view once`;
@@ -248,6 +250,8 @@ class ChatClient {
   private waiters = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   /** The last outbox `createdAt` handed out (see stamp). */
   private lastStamp = 0;
+  /** Where opened call signals go (lib/calls.ts registers itself). */
+  private signalHandler: ((conversationId: string, from: string, plaintext: string) => void) | null = null;
   /** Join requests this client is adding right now (`conversation:user`), so a refresh does not add them twice. */
   private joining = new Set<string>();
   /** Delivery receipts waiting to go out, per conversation (the highest seq), sent together shortly after. */
@@ -635,6 +639,7 @@ class ChatClient {
         ...(payload.t === 'poll' ? { poll: payload.poll } : {}),
         ...(payload.t === 'location' ? { location: { ...payload.loc, updatedAt: payload.ts } } : {}),
         ...(payload.t === 'contact' ? { contact: payload.contact } : {}),
+        ...(payload.t === 'call' ? { call: payload.call } : {}),
         ...(payload.fwd ? { forwarded: true } : {}),
         ...(payload.mentions ? { mentions: payload.mentions } : {}),
         ...(payload.once && payload.t === 'file' ? { once: true } : {}),
@@ -948,6 +953,7 @@ class ChatClient {
       ...(input.poll ? { poll: input.poll } : {}),
       ...(input.loc ? { location: { ...input.loc, updatedAt: ts } } : {}),
       ...(input.contact ? { contact: input.contact } : {}),
+      ...(input.call ? { call: input.call } : {}),
       ...(input.fwd ? { forwarded: true } : {}),
       ...(input.mentions?.length ? { mentions: input.mentions } : {}),
       ...(input.once && input.file ? { once: true } : {}),
@@ -1293,6 +1299,29 @@ class ChatClient {
     await dbDeleteMessage(conversationId, seq).catch(() => undefined);
     const list = this.state.messages[conversationId];
     if (list) this.setMessages(conversationId, list.filter((m) => m.seq !== seq));
+  }
+
+  // ── calls ──
+
+  /** Receive opened call signals (the call manager registers here). */
+  onSignal(handler: ((conversationId: string, from: string, plaintext: string) => void) | null): void {
+    this.signalHandler = handler;
+  }
+
+  /**
+   * Send a call signal to one member, sealed in the worker with a key exported from the group's current epoch.
+   * Signals are relayed live and never stored: false when the socket is not open.
+   */
+  async sendSignal(conversationId: string, to: string, plaintext: string): Promise<boolean> {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    const { sealed } = await chatWorker.sealSignal(conversationId, plaintext);
+    this.wsSend({ t: 'signal', conversationId, to, data: sealed });
+    return true;
+  }
+
+  /** The caller records the call in the conversation (an encrypted message) once it is over. */
+  async sendCallLog(conversationId: string, call: CallSpec): Promise<void> {
+    await this.sendContent(conversationId, { text: '', call });
   }
 
   /** Ask to join a group by its invite link. The group appears once an admin's client has added me. */
@@ -1709,6 +1738,12 @@ class ChatClient {
         break;
       case 'recv':
         this.emit({ delivered: bump(this.state.delivered, f.conversationId, f.userId, f.seq) });
+        break;
+      case 'signal':
+        void chatWorker
+          .openSignal(f.conversationId, f.data)
+          .then(({ plaintext }) => this.signalHandler?.(f.conversationId, f.from, plaintext))
+          .catch(() => undefined); // another epoch, or not for this group: nothing to act on
         break;
       case 'error':
         // Errors carry no clientId. A refused send shows up as a missing `delivered` (onSendTimeout).

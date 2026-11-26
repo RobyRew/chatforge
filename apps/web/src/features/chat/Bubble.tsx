@@ -3,7 +3,7 @@ import { chatClient, type UiMessage } from '../../lib/chatClient';
 import { noticeText } from '../../lib/notices';
 import { Icon } from '../../ui/Icon';
 import { hueOf } from './Avatar';
-import { ContactCard, LocationCard, PollCard } from './Cards';
+import { CallCard, ContactCard, LocationCard, PollCard } from './Cards';
 import { useLongPress } from './ContextMenu';
 import { MediaBlock } from './Media';
 import { MessageText, type MentionInfo } from './MessageText';
@@ -100,6 +100,7 @@ export function Bubble({
               {m.poll && <PollCard m={m} myId={myId} conversationId={conversationId} nameOf={nameOf} />}
               {m.location && <LocationCard m={m} conversationId={conversationId} />}
               {m.contact && <ContactCard m={m} onOpenChat={onOpenChat} />}
+              {m.call && <CallCard m={m} />}
               {m.text && !m.poll && <MessageText text={m.text} resolveMention={resolveMention} highlight={highlight} />}
             </>
           )}

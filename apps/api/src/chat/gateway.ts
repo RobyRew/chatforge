@@ -196,6 +196,16 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               send(ws, { t: 'error', message: 'not a member' });
               return;
             }
+            if (frame.t === 'signal') {
+              // To a member of the same conversation, never stored. Dropped silently when the target blocked the
+              // sender or has not accepted the conversation (a stranger's call does not ring). The sender's own other
+              // tabs get it too (a callee's "answered here" tells its other tabs to stop ringing), except this one.
+              const to = frame.to;
+              if (!(await repo.isMember(frame.conversationId, to))) return;
+              if (to !== uid && ((await repo.isBlocked(to, uid)) || !(await repo.memberAccepted(frame.conversationId, to)))) return;
+              sendTo(to, { t: 'signal', conversationId: frame.conversationId, from: uid, data: frame.data }, ws);
+              return;
+            }
             if (frame.t === 'sub') {
               // Presence is otherwise pushed only when it changes, so a client that connected after
               // its peers showed them as offline until they next connected, went away or came back.

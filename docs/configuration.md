@@ -100,3 +100,16 @@ sudo docker exec <api-container> node -e 'for (const k of ["DATABASE_URL", "LOGT
 Find the container name with `sudo docker ps --format '{{.Names}}'`. If a variable you set in Dokploy
 is reported missing, check its explicit environment mapping. Never print all environment variables,
 rendered Compose configuration, or control-plane responses into diagnostics.
+
+## Calls (WebRTC)
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `STUN_URLS` | no | Comma-separated `stun:` / `stuns:` URLs given to browsers for calls. Empty (the default): none |
+| `TURN_URLS` | no | Comma-separated `turn:` / `turns:` URLs of a TURN server, e.g. a self-hosted coturn |
+| `TURN_SECRET` | with `TURN_URLS` | coturn's `static-auth-secret` (`use-auth-secret` mode). The API mints a username `<expiry>:<userId>` and password base64(HMAC-SHA1(secret, username)) per request, valid 12 hours |
+
+With nothing set, browsers get no ICE servers: calls connect only where a direct path exists (the same network,
+or NATs that allow it) and no third-party STUN server learns who is calling. Between most home and mobile
+networks a TURN server is needed. A coturn on the VPS needs UDP/TCP 3478 (and 5349 for TLS) plus its relay port
+range open; it relays media it cannot decrypt (DTLS-SRTP). Values without the expected scheme are ignored.

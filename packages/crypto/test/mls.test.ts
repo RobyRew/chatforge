@@ -140,3 +140,40 @@ describe('groups (P6): add + remove with real commits', () => {
     await expect(mls.decrypt(cState, after.ciphertext)).rejects.toThrow();
   });
 });
+
+describe('exporter secret (call signaling)', () => {
+  it('is the same for both members of a DM, differs by label, and does not move the message ratchet', async () => {
+    const mls = await createMlsProvider();
+    const alice = await mls.generateKeyPackage(enc('alice'));
+    const bob = await mls.generateKeyPackage(enc('bob'));
+    const invite = await mls.startDm(enc('conversation-x'), alice, bob.publicPackage);
+    const aliceState = invite.groupState;
+    const bobState = await mls.joinGroup(invite.welcome, bob);
+
+    const a = await mls.exportSecret(aliceState, 'chatforge-signal', 32);
+    const b = await mls.exportSecret(bobState, 'chatforge-signal', 32);
+    expect(a.secret).toHaveLength(32);
+    expect(Buffer.from(a.secret).equals(Buffer.from(b.secret))).toBe(true);
+    expect(a.epoch).toBe(b.epoch);
+    const other = await mls.exportSecret(aliceState, 'another-label', 32);
+    expect(Buffer.from(other.secret).equals(Buffer.from(a.secret))).toBe(false);
+
+    // Exporting reads the state; messages still decrypt in order afterwards.
+    const out = await mls.encrypt(aliceState, enc('still fine'));
+    const got = await mls.decrypt(bobState, out.ciphertext);
+    expect(got.type === 'application' && dec(got.plaintext)).toBe('still fine');
+  });
+
+  it('changes when the epoch changes (a commit)', async () => {
+    const mls = await createMlsProvider();
+    const alice = await mls.generateKeyPackage(enc('alice'));
+    const bob = await mls.generateKeyPackage(enc('bob'));
+    const carol = await mls.generateKeyPackage(enc('carol'));
+    const invite = await mls.startDm(enc('conversation-y'), alice, bob.publicPackage);
+    const before = await mls.exportSecret(invite.groupState, 'chatforge-signal', 32);
+    const added = await mls.addMember(invite.groupState, carol.publicPackage);
+    const after = await mls.exportSecret(added.groupState, 'chatforge-signal', 32);
+    expect(after.epoch).toBe(before.epoch + 1);
+    expect(Buffer.from(after.secret).equals(Buffer.from(before.secret))).toBe(false);
+  });
+});
