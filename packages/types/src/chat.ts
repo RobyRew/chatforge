@@ -32,6 +32,8 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
      * send these. The server cannot check it, so receiving clients drop content from non-admins there anyway.
      */
     control: z.boolean().optional(),
+    /** Send without sound: the server sends recipients' push as silent, and their clients show it without a sound. */
+    silent: z.boolean().optional(),
   }),
   z.object({ t: z.literal('delete'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('typing'), conversationId: convId }),
@@ -78,7 +80,17 @@ export type ServerFrame =
   | { t: 'conversation'; conversationId: string }
   // Call signaling from another member (see the `signal` client frame); never stored.
   | { t: 'signal'; conversationId: string; from: string; data: string }
+  // A send the server would not store, answered to the sender's own socket only.
+  | { t: 'refused'; conversationId: string; clientId: string; reason: SendRefusal; retryAfter?: number }
+  // My chat folders changed (in another tab or device): refetch them.
+  | { t: 'folders' }
   | { t: 'error'; message: string };
+
+/**
+ * Why a send was refused. `slow_mode`: a plain member sent again before the group's interval passed (`retryAfter` ms);
+ * the client holds the message and sends it then. `admins_only`: announcement mode or a channel.
+ */
+export type SendRefusal = 'slow_mode' | 'admins_only';
 
 /** ICE servers for calls, from the server's configuration (none by default: no third party sees call addresses). */
 export interface IceConfig {
@@ -147,6 +159,8 @@ export interface GroupInfo {
   broadcast: boolean;
   /** Joining by link waits for an admin's approval. */
   joinApproval: boolean;
+  /** Slow mode: seconds a plain member waits between messages; null = off. Admins are exempt. */
+  slowModeSec: number | null;
   myRole: GroupRole;
   /** Roles of the other members that are not plain members (owner, admins). */
   roles: Record<string, GroupRole>;
@@ -157,6 +171,34 @@ export interface GroupInfo {
 }
 
 export const MAX_GROUP_MEMBERS = 200;
+
+/** Allowed slow-mode intervals, in seconds. */
+export const SLOW_MODE_OPTIONS = [10, 30, 60, 300, 900, 3600] as const;
+
+/**
+ * A chat folder: a tab over the chat list holding the chats that match its rules (Telegram's folders, WhatsApp's
+ * lists). Conversation ids and names only — nothing the server does not already know.
+ */
+export const ChatFolderSchema = z.object({
+  id: z.string().min(1).max(40),
+  name: z.string().trim().min(1).max(24),
+  emoji: z.string().max(16).nullable().optional(),
+  /** Chats always in the folder. */
+  include: z.array(z.string().min(1).max(64)).max(200),
+  /** Chats never in the folder, whatever the rules say. */
+  exclude: z.array(z.string().min(1).max(64)).max(200),
+  /** Chat types the folder takes in: people I saved, everyone else, groups, channels. */
+  contacts: z.boolean().optional(),
+  nonContacts: z.boolean().optional(),
+  groups: z.boolean().optional(),
+  channels: z.boolean().optional(),
+  excludeMuted: z.boolean().optional(),
+  excludeRead: z.boolean().optional(),
+  excludeArchived: z.boolean().optional(),
+});
+export type ChatFolder = z.infer<typeof ChatFolderSchema>;
+export const MAX_FOLDERS = 10;
+export const ChatFoldersSchema = z.array(ChatFolderSchema).max(MAX_FOLDERS);
 
 /** What a profile link (`/u/<handle>`) shows: the profile fields peers see, never the email. */
 export interface PublicProfile {

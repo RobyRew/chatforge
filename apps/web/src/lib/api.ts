@@ -3,7 +3,15 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+
+/** Group permissions an admin changes. `slowModeSec`: one of SLOW_MODE_OPTIONS, or null for off. */
+export interface GroupPermissions {
+  onlyAdminsSend?: boolean;
+  onlyAdminsEdit?: boolean;
+  joinApproval?: boolean;
+  slowModeSec?: number | null;
+}
 
 /** Same-origin by default; only set VITE_API_URL when the SPA is served from another host. */
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? '';
@@ -191,7 +199,7 @@ export const api = {
     addRequested: (conversationId: string, userId: string): Promise<{ userId: string }> => post(`/api/chat/conversations/${conversationId}/members`, { userId }),
     updateGroup: (conversationId: string, info: { title?: string; description?: string | null; image?: string | null }): Promise<{ ok: boolean }> =>
       patch(`/api/chat/conversations/${conversationId}`, info),
-    setGroupPermissions: (conversationId: string, p: { onlyAdminsSend?: boolean; onlyAdminsEdit?: boolean; joinApproval?: boolean }): Promise<{ ok: boolean }> =>
+    setGroupPermissions: (conversationId: string, p: GroupPermissions): Promise<{ ok: boolean }> =>
       patch(`/api/chat/conversations/${conversationId}/permissions`, p),
     setRole: (conversationId: string, userId: string, role: 'admin' | 'member'): Promise<{ ok: boolean }> =>
       post(`/api/chat/conversations/${conversationId}/members/${encodeURIComponent(userId)}/role`, { role }),
@@ -226,6 +234,9 @@ export const api = {
     listBlocked: (): Promise<BlockedUserDTO[]> => get<{ blocked: BlockedUserDTO[] }>('/api/chat/blocks').then((r) => r.blocked),
     block: (userId: string): Promise<{ ok: boolean }> => post('/api/chat/blocks', { userId }),
     unblock: (userId: string): Promise<{ ok: boolean }> => del(`/api/chat/blocks/${encodeURIComponent(userId)}`),
+
+    getFolders: (): Promise<ChatFolder[]> => get<{ folders: ChatFolder[] }>('/api/chat/folders').then((r) => r.folders),
+    setFolders: (folders: ChatFolder[]): Promise<ChatFolder[]> => put<{ folders: ChatFolder[] }>('/api/chat/folders', { folders }).then((r) => r.folders),
 
     getPrivacy: (): Promise<PrivacySettings> => get<{ privacy: PrivacySettings }>('/api/chat/privacy').then((r) => r.privacy),
     setPrivacy: (p: Partial<PrivacySettings>): Promise<PrivacySettings> => patch<{ privacy: PrivacySettings }>('/api/chat/privacy', p).then((r) => r.privacy),

@@ -1,6 +1,6 @@
-import type { ConversationSummary } from '@chatforge/types';
+import type { ChatFolder, ConversationSummary } from '@chatforge/types';
 import { useMemo, useState, type ReactNode } from 'react';
-import { excerpt, isMuted, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { excerpt, inFolder, isMuted, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import { fold, searchMessages, type SearchHit } from '../../lib/chatSearch';
 import { contactLabel, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
@@ -10,6 +10,7 @@ import { Icon } from '../../ui/Icon';
 import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
 import { conversationEntries } from './ChatActions';
 import { ContextMenu, useLongPress } from './ContextMenu';
+import { FolderPickSheet } from './Folders';
 
 /** "14:05" today, the weekday within a week, otherwise the date. */
 export function shortTime(ts: number): string {
@@ -41,7 +42,13 @@ export function sortConversations(state: ChatState): ConversationSummary[] {
   return [...state.conversations].sort((a, b) => Number(!!b.settings?.pinned) - Number(!!a.settings?.pinned) || at(b) - at(a));
 }
 
-export type ListFilter = 'all' | 'unread' | 'personal' | 'groups';
+/** A built-in filter, or one of my folders as `f:<id>`. */
+export type ListFilter = 'all' | 'unread' | 'personal' | 'groups' | `f:${string}`;
+
+/** The chats a folder shows (message requests never; archived ones unless the folder leaves them out). */
+export function folderRows(state: ChatState, folder: ChatFolder, contactIds: ReadonlySet<string>): ConversationSummary[] {
+  return sortConversations(state).filter((c) => inFolder(state, folder, c, contactIds));
+}
 /** Which part of the list is shown: the main list, the archive, or message requests. */
 export type ListView = 'main' | 'archived' | 'requests';
 
@@ -76,8 +83,11 @@ export function ConversationList({
   onNew: () => void;
 }): ReactNode {
   const { contacts } = useContacts();
+  const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
   const sorted = useMemo(() => sortConversations(state), [state]);
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [foldersFor, setFoldersFor] = useState<string | null>(null);
+  const folder = filter.startsWith('f:') ? state.folders.find((f) => f.id === filter.slice(2)) : undefined;
 
   const labelOf = (c: ConversationSummary): { label: string; peer: ConversationSummary['peers'][number] | undefined } => {
     const base = c.peers[0];
@@ -89,10 +99,18 @@ export function ConversationList({
   const q = fold(query.trim());
   const archived = sorted.filter(isArchived);
   const requests = sorted.filter(isRequest);
-  const pool = q ? sorted : view === 'archived' ? archived : view === 'requests' ? requests : sorted.filter((c) => !isArchived(c) && !isRequest(c));
+  const pool = q
+    ? sorted
+    : view === 'archived'
+      ? archived
+      : view === 'requests'
+        ? requests
+        : folder
+          ? sorted.filter((c) => inFolder(state, folder, c, contactIds))
+          : sorted.filter((c) => !isArchived(c) && !isRequest(c));
   const rows = pool.filter((c) => {
     if (q) return fold(labelOf(c).label).includes(q);
-    if (view !== 'main') return true;
+    if (view !== 'main' || folder) return true;
     if (filter === 'unread') return badgeCount(state, c) > 0;
     if (filter === 'groups') return c.kind === 'group';
     if (filter === 'personal') return c.kind !== 'group';
@@ -156,7 +174,7 @@ export function ConversationList({
             onMenu={(x, y) => setMenu({ id: c.id, x, y })}
           />
         ))}
-        {!rows.length && <li className="cf-list-none">{q ? 'No chats match.' : filter === 'unread' ? 'Nothing unread.' : 'Nothing here.'}</li>}
+        {!rows.length && <li className="cf-list-none">{q ? 'No chats match.' : filter === 'unread' ? 'Nothing unread.' : folder ? 'No chats in this folder.' : 'Nothing here.'}</li>}
       </ul>
       {q && (
         <>
@@ -191,7 +209,16 @@ export function ConversationList({
         </>
       )}
       {menu && menuConv && (
-        <ContextMenu x={menu.x} y={menu.y} label="Chat actions" onClose={() => setMenu(null)} entries={conversationEntries(menuConv, { unread: badgeCount(state, menuConv) })} />
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          label="Chat actions"
+          onClose={() => setMenu(null)}
+          entries={conversationEntries(menuConv, { unread: badgeCount(state, menuConv), onFolders: () => setFoldersFor(menuConv.id) })}
+        />
+      )}
+      {foldersFor && state.conversations.some((c) => c.id === foldersFor) && (
+        <FolderPickSheet state={state} conversation={state.conversations.find((c) => c.id === foldersFor)!} onClose={() => setFoldersFor(null)} />
       )}
     </>
   );

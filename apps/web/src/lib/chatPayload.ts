@@ -30,6 +30,10 @@ export interface ContentMeta {
   mentions?: string[];
   /** View once (a photo or video): the receiver can open it one time, then this device forgets its key. */
   once?: true;
+  /** Sent without sound: the receiver's notification makes none. */
+  silent?: true;
+  /** A sticker: an image shown large, without a bubble, that the receiver can add to their own stickers. */
+  sticker?: true;
 }
 
 export interface PollSpec {
@@ -108,6 +112,8 @@ export interface ContentInput {
   fwd?: boolean;
   mentions?: string[];
   once?: boolean;
+  silent?: boolean;
+  sticker?: boolean;
 }
 
 const MAX_TEXT = 65_536;
@@ -120,6 +126,8 @@ export function encodeContent(input: ContentInput): string {
     ...(input.fwd ? { fwd: true as const } : {}),
     ...(input.mentions?.length ? { mentions: input.mentions.slice(0, MAX_MENTIONS) } : {}),
     ...(input.once && input.file ? { once: true as const } : {}),
+    ...(input.silent ? { silent: true as const } : {}),
+    ...(input.sticker && input.file ? { sticker: true as const } : {}),
   };
   const p: ContentPayload = input.file
     ? { v: 1, t: 'file', file: input.file, text: input.text, ...meta }
@@ -147,8 +155,8 @@ export function encodeLocUpdate(targetSeq: number, loc: { lat: number; lon: numb
   return JSON.stringify({ v: 1, t: 'locupd', targetSeq, lat: loc.lat, lon: loc.lon, ...(loc.acc !== undefined ? { acc: loc.acc } : {}), ...(stop ? { stop: true } : {}), ts: Date.now() } satisfies ChatPayload);
 }
 
-export type GroupEventName = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm';
-const GROUP_EVENTS: GroupEventName[] = ['add', 'join', 'remove', 'leave', 'promote', 'demote', 'owner', 'title', 'info', 'perm'];
+export type GroupEventName = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm' | 'slow';
+const GROUP_EVENTS: GroupEventName[] = ['add', 'join', 'remove', 'leave', 'promote', 'demote', 'owner', 'title', 'info', 'perm', 'slow'];
 
 export function encodeEvent(event: GroupEventName, target?: string, value?: string): string {
   return JSON.stringify({ v: 1, t: 'event', event, ...(target ? { target } : {}), ...(value ? { value } : {}), ts: Date.now() } satisfies ChatPayload);
@@ -239,6 +247,8 @@ function meta(o: Record<string, unknown>): ContentMeta {
     ...(o['fwd'] === true ? { fwd: true as const } : {}),
     ...(mentions ? { mentions } : {}),
     ...(o['once'] === true ? { once: true as const } : {}),
+    ...(o['silent'] === true ? { silent: true as const } : {}),
+    ...(o['sticker'] === true ? { sticker: true as const } : {}),
   };
 }
 

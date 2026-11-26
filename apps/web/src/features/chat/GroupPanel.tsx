@@ -1,9 +1,10 @@
-import type { ConversationSummary, GroupRole } from '@chatforge/types';
+import { SLOW_MODE_OPTIONS, type ConversationSummary, type GroupRole } from '@chatforge/types';
 import { useRef, useState, type ReactNode } from 'react';
 import { api } from '../../lib/api';
 import { canManageGroup, chatClient, type ChatState } from '../../lib/chatClient';
 import { contactLabel, useContacts } from '../../lib/contacts';
 import { peerLabel } from '../../lib/displayPref';
+import { slowLabel } from '../../lib/notices';
 import { Switch } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import { ErrorText } from '../../ui/kit';
@@ -278,6 +279,30 @@ export function GroupPanel({ conversation, state, myId, onClose }: { conversatio
               <span>Only admins edit the name, description and picture</span>
               <Switch label="Only admins edit the info" checked={g?.onlyAdminsEdit !== false} disabled={busy} onChange={(v) => void act(() => chatClient.setGroupPermissions(conversation.id, { onlyAdminsEdit: v }))} />
             </div>
+            {!g?.broadcast && (
+              <label className="cf-form__switch">
+                <span>
+                  Slow mode
+                  <small>How long members wait between messages. Admins are not held to it.</small>
+                </span>
+                <select
+                  className="rw-field cf-select"
+                  value={g?.slowModeSec ?? ''}
+                  disabled={busy}
+                  onChange={(e) => {
+                    const v = e.target.value ? Number(e.target.value) : null;
+                    void act(() => chatClient.setGroupPermissions(conversation.id, { slowModeSec: v }));
+                  }}
+                >
+                  <option value="">Off</option>
+                  {SLOW_MODE_OPTIONS.map((sec) => (
+                    <option key={sec} value={sec}>
+                      {slowLabel(sec)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           </section>
         )}
 

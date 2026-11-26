@@ -69,7 +69,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
     return repo.hasContact(subject, viewer);
   };
 
-  const pushToOffline = async (conversationId: string, senderId: string, dm: boolean): Promise<void> => {
+  const pushToOffline = async (conversationId: string, senderId: string, dm: boolean, silent: boolean): Promise<void> => {
     try {
       const { notifyUser } = await import('../push/notify');
       for (const m of await repo.memberIds(conversationId)) {
@@ -78,7 +78,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
         if (dm && (await repo.isBlocked(m, senderId))) continue;
         const muted = await repo.memberMutedUntil(conversationId, m);
         if (muted && muted > Date.now()) continue;
-        void notifyUser(m, { t: 'msg', c: conversationId }).catch(() => undefined);
+        void notifyUser(m, { t: 'msg', c: conversationId, ...(silent ? { s: 1 as const } : {}) }).catch(() => undefined);
       }
     } catch {
       /* best-effort */
@@ -242,11 +242,23 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               const dm = (await repo.conversationKind(frame.conversationId)) === 'dm';
               // Announcement mode: plain members may send control frames (reactions, votes), not messages. The flag
               // is the client's word; receiving clients drop content from non-admins in such a group as well.
+              // Slow mode: a plain member's next message waits out the group's interval from their previous one.
+              let slowMode = false;
               if (!dm && !frame.control) {
                 const meta = await repo.groupMeta(frame.conversationId);
-                if (meta?.onlyAdminsSend && !canManage(await repo.memberRole(frame.conversationId, uid))) {
-                  send(ws, { t: 'error', message: 'only admins can send messages in this group' });
+                const admin = meta ? canManage(await repo.memberRole(frame.conversationId, uid)) : false;
+                if (meta?.onlyAdminsSend && !admin) {
+                  send(ws, { t: 'refused', conversationId: frame.conversationId, clientId: frame.clientId, reason: 'admins_only' });
                   return;
+                }
+                if (meta?.slowModeSec && !admin) {
+                  const last = await repo.lastSentAt(frame.conversationId, uid);
+                  const wait = last === null ? 0 : last + meta.slowModeSec * 1000 - Date.now();
+                  if (wait > 0) {
+                    send(ws, { t: 'refused', conversationId: frame.conversationId, clientId: frame.clientId, reason: 'slow_mode', retryAfter: Math.ceil(wait) });
+                    return;
+                  }
+                  slowMode = true;
                 }
               }
               // Replying to a message request accepts it.
@@ -257,6 +269,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               // Disappearing messages: the conversation's timer at the time it is stored.
               const ttl = await repo.getMessageTtl(frame.conversationId);
               const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl });
+              if (slowMode) await repo.touchLastSent(frame.conversationId, uid, msg.createdAt);
               for (const m of await repo.memberIds(frame.conversationId)) {
                 // In a DM, someone who blocked the sender does not get it (and listMessages leaves it out for them);
                 // the sender still sees it stored, as in WhatsApp, so the block is not announced.
@@ -279,7 +292,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq, ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}) });
               // Members with no connection open get a content-free push (not for control frames, muted chats, blocks
               // or a request they have not accepted).
-              if (!frame.control) void pushToOffline(frame.conversationId, uid, dm);
+              if (!frame.control) void pushToOffline(frame.conversationId, uid, dm, !!frame.silent);
               // Record which blobs this message carries so deleting it can reclaim them. The repo
               // only links the sender's own, unattached, same-conversation blobs, so naming
               // someone else's id here achieves nothing.

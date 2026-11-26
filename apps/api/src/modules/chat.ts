@@ -1,4 +1,4 @@
-import { MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
+import { ChatFoldersSchema, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
 import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
@@ -344,6 +344,11 @@ chatModule.patch('/conversations/:id/permissions', requirePermission('chat:use')
       patch[k] = body[k] as boolean;
     }
   }
+  if ('slowModeSec' in body) {
+    const v = body['slowModeSec'];
+    if (v !== null && !(SLOW_MODE_OPTIONS as readonly unknown[]).includes(v)) return c.json({ error: `slowModeSec must be null or one of ${SLOW_MODE_OPTIONS.join(', ')}` }, 400);
+    patch.slowModeSec = v as number | null;
+  }
   if (meta.broadcast && patch.onlyAdminsSend === false) return c.json({ error: 'a channel is always only-admins-send' }, 400);
   await repo.updateGroupPermissions(id, patch);
   await notifyConversationChanged(id);
@@ -515,6 +520,26 @@ chatModule.delete('/blocks/:userId', requirePermission('chat:use'), async (c) =>
   const shared = (await repo.listConversations(me.id)).filter((conv) => conv.peers.some((p) => p.id === target));
   for (const conv of shared) broadcastTo(target, { t: 'conversation', conversationId: conv.id });
   return c.json({ ok: true });
+});
+
+// ── Chat folders ─────────────────────────────────────────────────────────────
+
+chatModule.get('/folders', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  return c.json({ folders: await getChatRepo().getFolders(me.id) });
+});
+
+/** Replace the whole list (order included). Ids within it must be unique; other tabs and devices refetch. */
+chatModule.put('/folders', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => null)) as { folders?: unknown } | null;
+  const parsed = ChatFoldersSchema.safeParse(body?.folders);
+  if (!parsed.success) return c.json({ error: 'invalid folders' }, 400);
+  if (new Set(parsed.data.map((f) => f.id)).size !== parsed.data.length) return c.json({ error: 'folder ids must be unique' }, 400);
+  await getChatRepo().setFolders(me.id, parsed.data);
+  const { broadcastTo } = await import('../chat/broadcast');
+  broadcastTo(me.id, { t: 'folders' });
+  return c.json({ folders: parsed.data });
 });
 
 // ── Privacy ──────────────────────────────────────────────────────────────────

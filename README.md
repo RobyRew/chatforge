@@ -24,8 +24,9 @@ See [`agents.md`](./agents.md) for the architecture decision log — the source 
   - Photos (scaled, with blurred previews), video, audio, files, voice notes, view-once media, polls and quizzes,
     static and live location (no map tiles), contact cards, a media viewer and shared-media gallery.
   - Sent / delivered / read receipts per member, typing names, presence, unread badges.
-  - Mute, archive, pin chats, filters, disappearing messages enforced by the server, silent blocking, message
-    requests, privacy settings, reports to moderators.
+  - Mute, archive, pin chats, filters and chat folders, disappearing messages enforced by the server, silent
+    blocking, message requests, privacy settings, reports to moderators.
+  - Slow mode in groups, send without sound, send later, stickers (your own, kept on the device), reply threads.
   - 1:1 voice and video calls with screen sharing (WebRTC; signaling sealed with an MLS-exported key).
   - Web Push with no content, an installable PWA, encrypted chat backups to move browsers, export of a live chat
     to WhatsApp / Telegram / HTML / Markdown / UniversalChat or the Vault, safety-number verification.
@@ -57,8 +58,8 @@ it is skipped in ordinary unit runs. `npm run dev:local -w @chatforge/api` runs 
 or Logto ([docs/development.md](docs/development.md)).
 
 ## Not yet (next iteration)
-Group calls (needs an SFU) · several devices per account · stories / status · a TURN server for calls across
-networks · api-client codegen from OpenAPI · native apps.
+Stories / status · several devices per account · group calls (needs an SFU) · a reachable TURN relay for calls
+across networks · api-client codegen from OpenAPI · native apps.
 (Running status lives at the bottom of [`agents.md`](./agents.md).)
 
 ## Layout

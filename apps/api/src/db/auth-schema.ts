@@ -1,4 +1,4 @@
-import { boolean, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { boolean, jsonb, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
 
 /**
  * User identity table. Authentication is delegated to **Logto** (OIDC); we keep a thin local row
@@ -29,6 +29,11 @@ export const user = pgTable('user', {
   readReceipts: boolean('read_receipts').notNull().default(true),
   /** Send typing indicators. */
   typingIndicators: boolean('typing_indicators').notNull().default(true),
+  /**
+   * Chat folders (tabs over the chat list): names and the conversation ids they hold, which the server already
+   * knows. Stored as one validated document, read and replaced whole.
+   */
+  chatFolders: jsonb('chat_folders').notNull().default([]),
   role: text('role').notNull().default('user'),
   status: text('status').notNull().default('active'), // 'active' | 'suspended'
   mustChangePassword: boolean('must_change_password').notNull().default(false), // legacy/no-op under Logto

@@ -113,6 +113,18 @@ describe('when the gateway pushes', () => {
     a.close();
   });
 
+  it('marks the push of a message sent without sound as silent', async () => {
+    const { conversationId } = (await (await rest('/api/chat/groups', 'POST', { title: 'Quiet', members: ['user@chatforge.local'] }, A)).json()) as { conversationId: string };
+    const before = sent.length;
+    const a = client(A);
+    await a.ready;
+    a.send({ t: 'send', conversationId, ciphertext: 'c2ho', clientId: 'q1', silent: true });
+    await a.waitFor((f) => f.t === 'delivered' && f.clientId === 'q1');
+    await delay(50);
+    expect(sent.slice(before)).toEqual([{ endpoint: 'https://fcm.googleapis.com/fcm/send/b', note: { t: 'msg', c: conversationId, s: 1 } }]);
+    a.close();
+  });
+
   it('does not push to someone online, or who muted the chat; rings an offline callee', async () => {
     const { conversationId } = (await (await rest('/api/chat/groups', 'POST', { title: 'Push', members: ['user@chatforge.local'] }, A)).json()) as { conversationId: string };
     const a = client(A);

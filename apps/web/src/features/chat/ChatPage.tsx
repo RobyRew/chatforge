@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api, type Me, type VaultItem } from '../../lib/api';
 import { signIn } from '../../lib/authClient';
 import { chatClient, isMuted } from '../../lib/chatClient';
@@ -7,7 +7,8 @@ import { useMe } from '../../lib/useMe';
 import { Banner, IconButton, Loading, Notice, Segmented } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import { ContactsSection } from './ContactsSection';
-import { badgeCount, ConversationList, type ListFilter, type ListView } from './ConversationList';
+import { badgeCount, ConversationList, folderRows, type ListFilter, type ListView } from './ConversationList';
+import { FoldersSheet } from './Folders';
 import { NewChat } from './NewChat';
 import { StarredSheet } from './StarredSheet';
 import { Thread } from './Thread';
@@ -64,6 +65,12 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   const [vaultItems, setVaultItems] = useState<VaultItem[] | null>(null);
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ListFilter>('all');
+  const [foldersOpen, setFoldersOpen] = useState(false);
+  const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
+  // A deleted folder's tab falls back to All.
+  useEffect(() => {
+    if (filter.startsWith('f:') && !state.folders.some((f) => `f:${f.id}` === filter)) setFilter('all');
+  }, [filter, state.folders]);
   const [view, setView] = useState<ListView>('main');
   const [starredOpen, setStarredOpen] = useState(false);
   /** A message to show once its conversation is open (from search or the starred list); `n` re-triggers it. */
@@ -179,6 +186,21 @@ function ChatApp({ me }: { me: Me }): ReactNode {
                   {label}
                 </button>
               ))}
+              {state.folders.map((f) => {
+                const value: ListFilter = `f:${f.id}`;
+                const unread = folderRows(state, f, contactIds).reduce((n, c) => (isMuted(c) ? n : n + badgeCount(state, c)), 0);
+                return (
+                  <button key={f.id} type="button" className={`cf-chip${filter === value ? ' is-on' : ''}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+                    {f.emoji ? <span aria-hidden="true">{f.emoji}</span> : null}
+                    {f.name}
+                    {unread > 0 && <span className="cf-chip__count">{unread > 99 ? '99+' : unread}</span>}
+                  </button>
+                );
+              })}
+              <button type="button" className="cf-chip cf-chip--icon" aria-label="Chat folders" title="Chat folders" onClick={() => setFoldersOpen(true)}>
+                <Icon name={state.folders.length ? 'sliders' : 'folder'} size={14} />
+                {state.folders.length ? null : 'Folders'}
+              </button>
             </div>
           )}
           {state.error && (
@@ -239,6 +261,7 @@ function ChatApp({ me }: { me: Me }): ReactNode {
       </div>
 
       {starredOpen && <StarredSheet state={state} onOpen={openAt} onClose={() => setStarredOpen(false)} />}
+      {foldersOpen && <FoldersSheet state={state} onClose={() => setFoldersOpen(false)} />}
 
       {creating && (
         <NewChat

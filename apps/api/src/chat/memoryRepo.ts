@@ -2,6 +2,7 @@ import {
   DEFAULT_PRIVACY,
   MAX_GROUP_MEMBERS,
   type BlockedUserDTO,
+  type ChatFolder,
   type ChatMessageDTO,
   type ContactDTO,
   type ConversationPeer,
@@ -52,8 +53,11 @@ export class MemoryChatRepo implements ChatRepo {
       onlyAdminsEdit?: boolean;
       broadcast?: boolean;
       joinApproval?: boolean;
+      slowModeSec?: number | null;
     }
   >();
+  private lastSent = new Map<string, number>(); // `${conv}:${user}` -> ms
+  private folders = new Map<string, ChatFolder[]>();
   private roles = new Map<string, GroupRole>(); // `${conv}:${user}` for groups
   private invites = new Map<string, { conversationId: string; revoked: boolean }>();
   private joinRequests = new Map<string, Map<string, number>>(); // conv -> user -> at
@@ -139,6 +143,7 @@ export class MemoryChatRepo implements ChatRepo {
                     onlyAdminsEdit: conv.onlyAdminsEdit ?? true,
                     broadcast: !!conv.broadcast,
                     joinApproval: !!conv.joinApproval,
+                    slowModeSec: conv.slowModeSec ?? null,
                     myRole,
                     roles: Object.fromEntries(others.map((id) => [id, this.roles.get(this.key(conv.id, id)) ?? 'member'] as const).filter(([, r]) => r !== 'member')),
                     ...(manage ? { inviteCode: code, joinRequests: [...(this.joinRequests.get(conv.id)?.keys() ?? [])].map((id) => ({ id, email: stores.users.get(id)?.email ?? id })) } : {}),
@@ -342,6 +347,7 @@ export class MemoryChatRepo implements ChatRepo {
       onlyAdminsEdit: c.onlyAdminsEdit ?? true,
       broadcast: !!c.broadcast,
       joinApproval: !!c.joinApproval,
+      slowModeSec: c.slowModeSec ?? null,
       memberCount: c.members.length,
     };
   }
@@ -360,6 +366,23 @@ export class MemoryChatRepo implements ChatRepo {
     if (patch.onlyAdminsSend !== undefined) c.onlyAdminsSend = patch.onlyAdminsSend;
     if (patch.onlyAdminsEdit !== undefined) c.onlyAdminsEdit = patch.onlyAdminsEdit;
     if (patch.joinApproval !== undefined) c.joinApproval = patch.joinApproval;
+    if (patch.slowModeSec !== undefined) c.slowModeSec = patch.slowModeSec;
+  }
+
+  async lastSentAt(conversationId: string, userId: string): Promise<number | null> {
+    return this.lastSent.get(this.key(conversationId, userId)) ?? null;
+  }
+
+  async touchLastSent(conversationId: string, userId: string, at: number): Promise<void> {
+    this.lastSent.set(this.key(conversationId, userId), at);
+  }
+
+  async getFolders(userId: string): Promise<ChatFolder[]> {
+    return structuredClone(this.folders.get(userId) ?? []);
+  }
+
+  async setFolders(userId: string, folders: ChatFolder[]): Promise<void> {
+    this.folders.set(userId, structuredClone(folders));
   }
 
   async createInvite(conversationId: string): Promise<string> {

@@ -290,3 +290,29 @@ describe('reports', () => {
     expect((await json<{ reports: unknown[] }>(await rest('/api/admin/reports?status=open', 'GET', undefined, A))).reports.find((r) => (r as { id: string }).id === report.id)).toBeUndefined();
   });
 });
+
+describe('chat folders', () => {
+  const folder = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: `F ${id}`, include: [], exclude: [], ...extra });
+
+  it('stores the list whole, tells my other connections, and keeps it to me', async () => {
+    expect(await json<{ folders: unknown[] }>(await rest('/api/chat/folders', 'GET', undefined, A))).toEqual({ folders: [] });
+    const a = client(A);
+    await a.ready;
+    const list = [folder('work', { emoji: '💼', groups: true, excludeMuted: true }), folder('fam', { include: ['c1', 'c2'] })];
+    const res = await rest('/api/chat/folders', 'PUT', { folders: list }, A);
+    expect(res.status).toBe(200);
+    await a.waitFor((f) => f.t === 'folders');
+    expect((await json<{ folders: Array<{ id: string }> }>(await rest('/api/chat/folders', 'GET', undefined, A))).folders.map((f) => f.id)).toEqual(['work', 'fam']);
+    expect(await json<{ folders: unknown[] }>(await rest('/api/chat/folders', 'GET', undefined, B))).toEqual({ folders: [] });
+    a.close();
+  });
+
+  it('refuses too many folders, duplicate ids and bad fields', async () => {
+    const many = Array.from({ length: 11 }, (_, i) => folder(`f${i}`));
+    expect((await rest('/api/chat/folders', 'PUT', { folders: many }, A)).status).toBe(400);
+    expect((await rest('/api/chat/folders', 'PUT', { folders: [folder('x'), folder('x')] }, A)).status).toBe(400);
+    expect((await rest('/api/chat/folders', 'PUT', { folders: [folder('x', { name: 'n'.repeat(25) })] }, A)).status).toBe(400);
+    expect((await rest('/api/chat/folders', 'PUT', { folders: [folder('x', { name: '   ' })] }, A)).status).toBe(400);
+    expect((await rest('/api/chat/folders', 'PUT', { folders: 'nope' }, A)).status).toBe(400);
+  });
+});

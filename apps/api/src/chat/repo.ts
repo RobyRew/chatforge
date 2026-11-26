@@ -1,7 +1,9 @@
 import {
+  ChatFoldersSchema,
   DEFAULT_PRIVACY,
   MAX_GROUP_MEMBERS,
   type BlockedUserDTO,
+  type ChatFolder,
   type ChatMessageDTO,
   type ContactDTO,
   type ConversationPeer,
@@ -76,6 +78,7 @@ export interface GroupMeta {
   onlyAdminsEdit: boolean;
   broadcast: boolean;
   joinApproval: boolean;
+  slowModeSec: number | null;
   memberCount: number;
 }
 
@@ -89,6 +92,7 @@ export interface GroupPermissionsPatch {
   onlyAdminsSend?: boolean;
   onlyAdminsEdit?: boolean;
   joinApproval?: boolean;
+  slowModeSec?: number | null;
 }
 
 /** Owner and admins manage a group. */
@@ -116,6 +120,12 @@ export interface ChatRepo {
   groupMeta(conversationId: string): Promise<GroupMeta | null>;
   updateGroupInfo(conversationId: string, patch: GroupInfoPatch): Promise<void>;
   updateGroupPermissions(conversationId: string, patch: GroupPermissionsPatch): Promise<void>;
+  /** When this member last sent a message (slow mode), or null. */
+  lastSentAt(conversationId: string, userId: string): Promise<number | null>;
+  touchLastSent(conversationId: string, userId: string, at: number): Promise<void>;
+  // ── Chat folders (one document per user) ──
+  getFolders(userId: string): Promise<ChatFolder[]>;
+  setFolders(userId: string, folders: ChatFolder[]): Promise<void>;
   // ── Invite links and join requests ──
   /** A fresh invite code for the group; any earlier one stops working. */
   createInvite(conversationId: string, actorId: string): Promise<string>;
@@ -264,6 +274,7 @@ export class DrizzleChatRepo implements ChatRepo {
         onlyAdminsEdit: chatConversations.onlyAdminsEdit,
         broadcast: chatConversations.broadcast,
         joinApproval: chatConversations.joinApproval,
+        slowModeSec: chatConversations.slowModeSec,
       })
       .from(chatMembers)
       .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
@@ -348,6 +359,7 @@ export class DrizzleChatRepo implements ChatRepo {
                 onlyAdminsEdit: row.onlyAdminsEdit,
                 broadcast: row.broadcast,
                 joinApproval: row.joinApproval,
+                slowModeSec: row.slowModeSec ?? null,
                 myRole: asRole(row.role),
                 roles: Object.fromEntries(peers.filter((p) => p.role !== 'member').map((p) => [p.id, asRole(p.role)])),
                 ...(canManage(asRole(row.role))
@@ -453,6 +465,7 @@ export class DrizzleChatRepo implements ChatRepo {
       onlyAdminsEdit: r.onlyAdminsEdit,
       broadcast: r.broadcast,
       joinApproval: r.joinApproval,
+      slowModeSec: r.slowModeSec ?? null,
       memberCount: await this.memberCount(conversationId),
     };
   }
@@ -470,7 +483,35 @@ export class DrizzleChatRepo implements ChatRepo {
     if (patch.onlyAdminsSend !== undefined) set.onlyAdminsSend = patch.onlyAdminsSend;
     if (patch.onlyAdminsEdit !== undefined) set.onlyAdminsEdit = patch.onlyAdminsEdit;
     if (patch.joinApproval !== undefined) set.joinApproval = patch.joinApproval;
+    if (patch.slowModeSec !== undefined) set.slowModeSec = patch.slowModeSec;
     if (Object.keys(set).length) await this.db.update(chatConversations).set(set).where(eq(chatConversations.id, conversationId));
+  }
+
+  async lastSentAt(conversationId: string, userId: string): Promise<number | null> {
+    const rows = await this.db
+      .select({ at: chatMembers.lastSentAt })
+      .from(chatMembers)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
+      .limit(1);
+    return rows[0]?.at ? rows[0].at.getTime() : null;
+  }
+
+  async touchLastSent(conversationId: string, userId: string, at: number): Promise<void> {
+    await this.db
+      .update(chatMembers)
+      .set({ lastSentAt: new Date(at) })
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
+  }
+
+  async getFolders(userId: string): Promise<ChatFolder[]> {
+    const rows = await this.db.select({ f: user.chatFolders }).from(user).where(eq(user.id, userId)).limit(1);
+    // Stored by setFolders after validation; re-validated on the way out so a hand-edited row cannot break clients.
+    const parsed = ChatFoldersSchema.safeParse(rows[0]?.f ?? []);
+    return parsed.success ? parsed.data : [];
+  }
+
+  async setFolders(userId: string, folders: ChatFolder[]): Promise<void> {
+    await this.db.update(user).set({ chatFolders: folders }).where(eq(user.id, userId));
   }
 
   async createInvite(conversationId: string, actorId: string): Promise<string> {

@@ -168,4 +168,20 @@ describe('DrizzleChatRepo on PGlite', () => {
     await repo.revokeInvites(id);
     expect(await repo.activeInvite(id)).toBeNull();
   });
+
+  it('keeps slow mode, the last-sent time and chat folders in SQL', async () => {
+    const { id } = await repo.createGroup('u-cid', 'Slow', ['u-dee']);
+    expect((await repo.groupMeta(id))!.slowModeSec).toBeNull();
+    await repo.updateGroupPermissions(id, { slowModeSec: 60 });
+    expect((await repo.groupMeta(id))!.slowModeSec).toBe(60);
+    expect((await repo.listConversations('u-dee')).find((c) => c.id === id)!.group!.slowModeSec).toBe(60);
+    expect(await repo.lastSentAt(id, 'u-dee')).toBeNull();
+    await repo.touchLastSent(id, 'u-dee', 1_800_000_000_000);
+    expect(await repo.lastSentAt(id, 'u-dee')).toBe(1_800_000_000_000);
+    expect(await repo.getFolders('u-dee')).toEqual([]);
+    const folders = [{ id: 'f1', name: 'Work', emoji: '💼', include: [id], exclude: [], groups: true }];
+    await repo.setFolders('u-dee', folders);
+    expect(await repo.getFolders('u-dee')).toEqual(folders);
+    expect(await repo.getFolders('u-cid')).toEqual([]);
+  });
 });

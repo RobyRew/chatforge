@@ -24,10 +24,10 @@ export function disableNotifications(): void {
   localStorage.setItem(PREF, 'off');
 }
 
-export function notify(title: string, body: string): void {
+export function notify(title: string, body: string, silent = false): void {
   if (!notificationsActive() || !document.hidden) return;
   try {
-    new Notification(title, { body: body.slice(0, 200), tag: 'chatforge' });
+    new Notification(title, { body: body.slice(0, 200), tag: 'chatforge', silent });
   } catch {
     /* ignore */
   }

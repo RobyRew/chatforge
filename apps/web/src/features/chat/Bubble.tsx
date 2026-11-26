@@ -5,7 +5,7 @@ import { Icon } from '../../ui/Icon';
 import { hueOf } from './Avatar';
 import { CallCard, ContactCard, LocationCard, PollCard } from './Cards';
 import { useLongPress } from './ContextMenu';
-import { MediaBlock } from './Media';
+import { MediaBlock, StickerImage } from './Media';
 import { MessageText, type MentionInfo } from './MessageText';
 
 export type Receipt = 'pending' | 'failed' | 'sent' | 'delivered' | 'read';
@@ -36,6 +36,8 @@ export function Bubble({
   onOpenOnce,
   onOpenChat,
   nameOf,
+  replyCount,
+  onOpenReplies,
 }: {
   m: UiMessage;
   cont: boolean;
@@ -54,19 +56,23 @@ export function Bubble({
   onOpenOnce: (seq: number) => void;
   onOpenChat: (handle: string) => void;
   nameOf: (userId: string) => string;
+  /** How many messages reply to this one (directly or further down the thread). */
+  replyCount?: number;
+  onOpenReplies?: (seq: number) => void;
 }): ReactNode {
   const press = useLongPress((x, y) => {
     if (m.seq !== null) onMenu(m.seq, x, y);
   });
   const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const mentionsMe = !m.mine && !!m.mentions?.includes(myId);
+  const sticker = !!m.sticker && !!m.attachment && !m.deleted;
   return (
     <div
       id={m.seq !== null ? `msg-${conversationId}-${m.seq}` : undefined}
       className={`cf-msg ${m.mine ? 'cf-msg--out' : 'cf-msg--in'}${cont ? ' is-cont' : ''}${m.pending ? ' is-pending' : ''}${m.failed ? ' is-failed' : ''}${flash ? ' is-flash' : ''}${mentionsMe ? ' is-mention' : ''}`}
     >
       <div className="cf-msg__line">
-        <div {...press} className={`cf-bubble${m.deleted ? ' is-deleted' : ''}${m.poll || m.location ? ' is-card' : ''}`}>
+        <div {...press} className={`cf-bubble${m.deleted ? ' is-deleted' : ''}${m.poll || m.location ? ' is-card' : ''}${sticker ? ' is-sticker' : ''}`}>
           {who && (
             <p className="cf-bubble__who" style={{ '--who-hue': hueOf(who) } as CSSProperties}>
               {who}
@@ -96,7 +102,11 @@ export function Bubble({
             </p>
           ) : (
             <>
-              {(m.attachment || m.once || m.viewed) && <MediaBlock m={m} onOpen={() => m.seq !== null && onOpenMedia(m.seq)} onOpenOnce={() => m.seq !== null && onOpenOnce(m.seq)} />}
+              {sticker ? (
+                <StickerImage att={m.attachment!} />
+              ) : (
+                (m.attachment || m.once || m.viewed) && <MediaBlock m={m} onOpen={() => m.seq !== null && onOpenMedia(m.seq)} onOpenOnce={() => m.seq !== null && onOpenOnce(m.seq)} />
+              )}
               {m.poll && <PollCard m={m} myId={myId} conversationId={conversationId} nameOf={nameOf} />}
               {m.location && <LocationCard m={m} conversationId={conversationId} />}
               {m.contact && <ContactCard m={m} onOpenChat={onOpenChat} />}
@@ -133,6 +143,12 @@ export function Bubble({
           </button>
         )}
       </div>
+      {!!replyCount && m.seq !== null && !m.deleted && (
+        <button type="button" className="cf-msg__replies" onClick={() => onOpenReplies?.(m.seq!)}>
+          <Icon name="message" size={13} />
+          {replyCount} {replyCount === 1 ? 'reply' : 'replies'}
+        </button>
+      )}
       {m.failed && (
         <div className="cf-msg__failed" role="status">
           <span>Not sent</span>

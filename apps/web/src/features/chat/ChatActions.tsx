@@ -16,7 +16,7 @@ function run(p: Promise<unknown>): void {
  * The actions on a conversation shared by its row in the list and the ⋯ menu in its header: pin, mute, archive, mark
  * read/unread, clear, delete. All are my own view of it; nobody else sees them.
  */
-export function conversationEntries(c: ConversationSummary, opts: { unread: number; onCleared?: () => void } = { unread: 0 }): MenuEntry[] {
+export function conversationEntries(c: ConversationSummary, opts: { unread: number; onCleared?: () => void; onFolders?: () => void } = { unread: 0 }): MenuEntry[] {
   const s = c.settings;
   const muted = isMuted(c);
   const isDm = c.kind !== 'group';
@@ -31,6 +31,7 @@ export function conversationEntries(c: ConversationSummary, opts: { unread: numb
       ? { label: 'Mark as read', icon: 'checks', onSelect: () => run(chatClient.setUnread(c.id, false)) }
       : { label: 'Mark as unread', icon: 'message', onSelect: () => run(chatClient.setUnread(c.id, true)) },
     { label: s?.archived ? 'Unarchive' : 'Archive', icon: 'archive', onSelect: () => run(chatClient.setArchived(c.id, !s?.archived)) },
+    opts.onFolders && { label: 'Add to folder…', icon: 'folder', onSelect: opts.onFolders },
     'separator',
     {
       label: 'Clear chat',

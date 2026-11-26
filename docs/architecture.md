@@ -216,6 +216,27 @@ video).
 - **Installable** (`manifest.webmanifest`, icons): standalone app with the unread count on its badge where supported.
 - **Profile links** `/u/<handle>` show a person's public profile (no email) with Message and Save.
 
+## Folders, slow mode, sending options, stickers, threads
+
+- **Chat folders** are one document per user (`user.chat_folders`, at most 10): a name, an emoji, the chat types it
+  takes in (people I saved, others, groups, channels), what it leaves out (muted, read, archived) and chats always or
+  never in it. `PUT /api/chat/folders` replaces the list; a `folders` frame makes the user's other tabs refetch. The
+  list shows them as tabs after All / Unread / Personal / Groups. Message requests never enter one through a rule.
+- **Slow mode** (groups, set by admins, admins exempt): the gateway refuses a member's message that comes before the
+  interval has passed since their previous one, with a `refused` frame (`slow_mode`, `retryAfter`). The client's
+  outbox holds that frame and everything queued after it for that conversation, and sends it again when the time is
+  up; other conversations keep sending. The composer counts down so this is rare. Announcement mode answers with
+  `refused` (`admins_only`) as well.
+- **Send without sound** sets `silent` on the send frame (push marked `s: 1`, shown silently) and in the payload (the
+  receiver's page notification is silent unless it mentions them). **Send later** keeps the message on the sending
+  device (`scheduled` store) and encrypts it when it is due — from that browser, so it goes the next time ChatForge is
+  open there if it is not open at the time. MLS keeps too few past keys for a message encrypted in advance to stay
+  readable (ADR-0043).
+- **Stickers** are image attachments flagged `sticker`, shown large without a bubble. The collection lives on the
+  device (in backups too), made from a picture or kept from a sticker someone sent.
+- **Reply threads** come from the `replyTo` each reply carries: replies to replies belong to the first message,
+  which shows "N replies" and opens the thread in a sheet.
+
 ## Groups
 
 A group has **two memberships, and both matter**:
@@ -315,6 +336,10 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Presence / typing / read and delivery receipts | **Yes** | Routing signals; receipts are stored as per-member positions (how far each member has received and read) |
 | Edits, pins, mentions, forwards | **No** | They are encrypted control frames or payload fields; the server sees another ciphertext row |
 | Mute, archive, pin, marked unread, message-request state | **Yes** | Per-member settings that must follow the account across devices |
+| Chat folders (names, rules, which chats are in them) | **Yes** | So they follow the account to every device; the chats themselves were already known |
+| Slow-mode interval and when each member last sent a message | **Yes** | The server enforces slow mode |
+| That a message was sent without sound | **Yes** | The server marks the push silent |
+| Scheduled messages, sticker collections | **No** | Kept on the sender's device; a scheduled message is encrypted and sent when due |
 | Disappearing-message timer and each message's expiry time | **Yes** | The server deletes expired ciphertext itself |
 | Who blocked whom | **Yes** | The server is what withholds delivery and presence |
 | Privacy settings (presence visibility, group-add policy, receipts, typing) | **Yes** | The server enforces them |

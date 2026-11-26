@@ -1,13 +1,16 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { chatClient } from '../../lib/chatClient';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { canManageGroup, chatClient, slowModeWait } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
 import { formatDuration, startVoiceRecording, type VoiceRecording } from '../../lib/media';
+import { slowLabel } from '../../lib/notices';
 import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import { Menu, Sheet } from '../../ui/Sheet';
 import { Avatar } from './Avatar';
 import { ContactPicker, LocationSheet, PollSheet } from './ComposeSheets';
+import { useLongPress } from './ContextMenu';
 import { EmojiPicker } from './EmojiPicker';
+import { ScheduleSheet } from './Schedule';
 
 const MAX_FILES_PER_DROP = 10;
 /** The field grows with its text up to this height, then scrolls. */
@@ -19,6 +22,26 @@ export interface MentionCandidate {
   username: string;
   label: string;
   image?: string | null;
+}
+
+/**
+ * Slow mode: ms until I may send here again, re-rendering every second while it counts down, and the group's interval
+ * (null when I am not held to it). Based on my newest message on this device; the server keeps the real clock.
+ */
+function useSlowWait(conversationId: string): { wait: number; sec: number | null } {
+  const state = useSyncExternalStore(
+    (cb) => chatClient.subscribe(cb),
+    () => chatClient.getState(),
+  );
+  const [, tick] = useState(0);
+  const conv = state.conversations.find((c) => c.id === conversationId);
+  const wait = slowModeWait(state, conv);
+  useEffect(() => {
+    if (wait <= 0) return;
+    const t = setTimeout(() => tick((n) => n + 1), Math.min(1000, wait));
+    return () => clearTimeout(t);
+  });
+  return { wait, sec: canManageGroup(conv) ? null : (conv?.group?.slowModeSec ?? null) };
 }
 
 /** Keyboard shortcuts that wrap the selection in a formatting marker. */
@@ -64,6 +87,12 @@ export function Composer({
   const textRef = useRef(text);
   textRef.current = text;
   const draftBeforeEdit = useRef<string | null>(null);
+  const { wait: slowWait, sec: slowSec } = useSlowWait(conversationId);
+  const [sendMenu, setSendMenu] = useState<{ x: number; y: number } | null>(null);
+  const [scheduling, setScheduling] = useState(false);
+  const sendPress = useLongPress((x, y) => {
+    if (!editing && text.trim()) setSendMenu({ x, y });
+  });
 
   // Switching conversations: keep this one's draft and show the next one's.
   const convRef = useRef(conversationId);
@@ -144,15 +173,15 @@ export function Composer({
     });
   };
 
-  const send = (): void => {
+  const send = (opts: { silent?: boolean } = {}): void => {
     const body = text.trim();
     if (editing) {
       void chatClient.editMessage(conversationId, editing.seq, body);
       onCancelEdit();
       return;
     }
-    if (!body) return;
-    void chatClient.sendMessage(conversationId, body, replyTo ?? undefined);
+    if (!body || slowWait > 0) return;
+    void chatClient.sendMessage(conversationId, body, replyTo ?? undefined, opts);
     update('');
     onClearReply();
   };
@@ -350,7 +379,7 @@ export function Composer({
             ref={field}
             className="cf-composer__field"
             rows={1}
-            placeholder={editing ? 'Edit message' : 'Message'}
+            placeholder={editing ? 'Edit message' : slowSec ? `Message · slow mode, one every ${slowLabel(slowSec)}` : 'Message'}
             aria-label="Message"
             value={text}
             onChange={(e) => onChange(e.target.value, e.target.selectionStart)}
@@ -377,12 +406,52 @@ export function Composer({
           <button type="button" className="cf-send cf-send--mic" aria-label="Record a voice message" title="Record a voice message" onClick={() => void startRecording()}>
             <Icon name="mic" size={19} />
           </button>
+        ) : slowWait > 0 && !editing ? (
+          <span
+            className="cf-send cf-send--wait"
+            role="timer"
+            aria-label={`Slow mode: you can send in ${Math.ceil(slowWait / 1000)} seconds`}
+            title={slowSec ? `Slow mode: one message every ${slowLabel(slowSec)}` : 'Slow mode'}
+          >
+            {formatDuration(Math.ceil(slowWait / 1000))}
+          </span>
         ) : (
-          <button type="button" className="cf-send" aria-label={editing ? 'Save edit' : 'Send'} title={editing ? 'Save (Enter)' : 'Send (Enter)'} onClick={send}>
+          <button
+            type="button"
+            className="cf-send"
+            aria-label={editing ? 'Save edit' : 'Send'}
+            title={editing ? 'Save (Enter)' : 'Send (Enter) · right-click or hold for more'}
+            onClick={() => send()}
+            {...sendPress}
+          >
             <Icon name={editing ? 'check' : 'send'} size={18} />
           </button>
         )}
       </div>
+      {sendMenu && (
+        <Sheet label="Send options" at={sendMenu} width={250} onClose={() => setSendMenu(null)}>
+          <Menu
+            label="Send options"
+            onClose={() => setSendMenu(null)}
+            entries={[
+              { label: 'Send without sound', icon: 'bellOff', hint: 'A notification with no sound', onSelect: () => send({ silent: true }) },
+              { label: 'Send later…', icon: 'calendar', hint: 'Choose a day and time', onSelect: () => setScheduling(true) },
+            ]}
+          />
+        </Sheet>
+      )}
+      {scheduling && (
+        <ScheduleSheet
+          conversationId={conversationId}
+          text={text}
+          replyTo={replyTo ?? undefined}
+          onScheduled={() => {
+            update('');
+            onClearReply();
+          }}
+          onClose={() => setScheduling(false)}
+        />
+      )}
       {micError && (
         <p className="cf-composer__error" role="alert">
           {micError}
@@ -417,6 +486,15 @@ export function Composer({
             setEmojiOpen(false);
             insertAtCaret(e);
           }}
+          {...(editing
+            ? {}
+            : {
+                onSticker: (st) => {
+                  setEmojiOpen(false);
+                  void chatClient.sendSticker(conversationId, st, replyTo ?? undefined);
+                  onClearReply();
+                },
+              })}
         />
       )}
     </div>

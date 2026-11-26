@@ -7,6 +7,8 @@ export interface PushNote {
   t: 'msg' | 'call';
   /** The conversation, so tapping opens Chat (an opaque id, inside the encrypted payload). */
   c: string;
+  /** Sent without sound: the service worker shows it silently. */
+  s?: 1;
 }
 
 /** At most one message push per person and conversation in this window; calls always go. */

@@ -1,6 +1,6 @@
-import { DEFAULT_PRIVACY, type ChatMessageDTO, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
-import { ApiError, api } from './api';
-import { encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
+import { DEFAULT_PRIVACY, type ChatFolder, type ChatMessageDTO, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
+import { ApiError, api, type GroupPermissions } from './api';
+import { attachmentUrl, encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
   allOutbox,
   deleteChatDb,
@@ -9,7 +9,12 @@ import {
   getConvState,
   getCursor,
   getMessages,
+  allScheduled,
+  claimScheduled,
+  deleteScheduled,
   migrateLegacyChatDb,
+  onChatDbOutdated,
+  putScheduled,
   pickBody,
   purgeLegacyChatDb,
   putConvState,
@@ -22,6 +27,7 @@ import {
   type ServiceNotice,
   type StoredConvState,
   type StoredMessage,
+  type StoredScheduled,
 } from './chatDb';
 import {
   encodeContent,
@@ -47,6 +53,7 @@ import { chatWorker } from './chatWorkerClient';
 import { mentionedHandles, plainText } from './markdown';
 import { compressPhoto, formatDuration, mediaExtras } from './media';
 import { notify } from './notifications';
+import { addSticker, stickerFile, type Sticker } from './stickers';
 
 export interface Reaction {
   emoji: string;
@@ -96,6 +103,10 @@ export interface ChatState {
   blocked: string[];
   /** My account-wide chat privacy (the server enforces it too). */
   privacy: PrivacySettings;
+  /** My chat folders, in tab order. */
+  folders: ChatFolder[];
+  /** Messages waiting to be sent later from this browser, soonest first. */
+  scheduled: StoredScheduled[];
 }
 
 /** A member's role in a group (owner, admin, member); `member` for DMs and anyone unknown. */
@@ -113,6 +124,36 @@ export function canManageGroup(c: ConversationSummary | undefined): boolean {
 /** Whether I may send messages here (announcement mode keeps plain members to reactions and votes). */
 export function canSend(c: ConversationSummary | undefined): boolean {
   return !c?.group?.onlyAdminsSend || canManageGroup(c);
+}
+
+/**
+ * Slow mode: how long (ms) before I may send my next message here; 0 when I may now. Measured from my newest message
+ * on this device; the server holds the real clock and refuses (then retries) a send that comes too early.
+ */
+export function slowModeWait(state: ChatState, c: ConversationSummary | undefined, now = Date.now()): number {
+  const sec = c?.group?.slowModeSec;
+  if (!sec || canManageGroup(c)) return 0;
+  const list = state.messages[c.id] ?? [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const m = list[i]!;
+    if (!m.mine || m.service || m.failed) continue;
+    return Math.max(0, m.ts + sec * 1000 - now);
+  }
+  return 0;
+}
+
+/** Whether a conversation belongs in a folder, given the ids of the people I saved. */
+export function inFolder(state: ChatState, folder: ChatFolder, c: ConversationSummary, contactIds: ReadonlySet<string>): boolean {
+  if (folder.exclude.includes(c.id)) return false;
+  if (folder.include.includes(c.id)) return true;
+  if (c.settings?.accepted === false) return false;
+  const typeMatch =
+    c.kind === 'group' ? (c.group?.broadcast ? !!folder.channels : !!folder.groups) : c.kind === 'dm' ? (contactIds.has(c.peers[0]?.id ?? '') ? !!folder.contacts : !!folder.nonContacts) : false;
+  if (!typeMatch) return false;
+  if (folder.excludeMuted && isMuted(c)) return false;
+  if (folder.excludeArchived && c.settings?.archived) return false;
+  if (folder.excludeRead && unreadCount(state, c.id) === 0 && !c.settings?.markedUnread) return false;
+  return true;
 }
 
 /** Whether notifications for a conversation are off right now. */
@@ -155,6 +196,7 @@ export const EDIT_WINDOW_MS = 24 * 3_600_000;
 interface Latest {
   title: string;
   body: string;
+  silent?: boolean;
 }
 
 /** What kind of thing a view-once attachment is, for the label that replaces it. */
@@ -163,7 +205,7 @@ export function onceKind(mime: string): 'photo' | 'video' | 'file' {
 }
 
 /** Short text for a reply quote, a pin notice or a notification. */
-export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'location' | 'contact' | 'once' | 'viewed' | 'call'>, max = 80): string {
+export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'location' | 'contact' | 'once' | 'viewed' | 'call' | 'sticker'>, max = 80): string {
   const t = plainText(m.text).replace(/\s+/g, ' ').trim();
   let s: string;
   if (m.call) s = `${m.call.video ? '🎥' : '📞'} ${m.call.status === 'missed' || m.call.status === 'cancelled' ? 'Missed' : m.call.status === 'declined' ? 'Declined' : m.call.status === 'failed' ? 'Failed' : ''} ${m.call.video ? 'video' : 'voice'} call${m.call.dur ? ` · ${formatDuration(m.call.dur)}` : ''}`.replace(/\s+/g, ' ');
@@ -171,6 +213,7 @@ export function excerpt(m: Pick<MessageBody, 'text' | 'attachment' | 'poll' | 'l
   else if (m.location) s = m.location.live ? '📍 Live location' : '📍 Location';
   else if (m.contact) s = `👤 ${m.contact.name ?? m.contact.handle}`;
   else if (m.once || m.viewed) s = `${(m.viewed?.kind ?? onceKind(m.attachment?.mime ?? '')) === 'video' ? '🎥 Video' : '📷 Photo'} · view once`;
+  else if (m.sticker) s = '✨ Sticker';
   else if (m.attachment?.voice) s = `🎤 Voice message${m.attachment.dur ? ` (${formatDuration(m.attachment.dur)})` : ''}`;
   else s = t || (m.attachment ? (m.attachment.mime.startsWith('image/') ? '📷 Photo' : m.attachment.mime.startsWith('video/') ? '🎥 Video' : `${m.attachment.mime.startsWith('audio/') ? '🎵' : '📎'} ${m.attachment.name}`) : '');
   if (t && (m.attachment || m.location) && !m.poll && !m.once) s = t;
@@ -186,6 +229,8 @@ export interface SendFileOptions {
   once?: boolean;
   /** A voice note recorded here: its length and waveform. */
   voice?: { dur: number; wave: number[] };
+  /** A sticker: sent as it is (already sized and transparent), shown large without a bubble. */
+  sticker?: boolean;
 }
 
 /** Unread messages from others in a conversation, from this device's cache. */
@@ -278,7 +323,14 @@ class ChatClient {
     local: {},
     blocked: [],
     privacy: { ...DEFAULT_PRIVACY },
+    folders: [],
+    scheduled: [],
   };
+  private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
+  private scheduledWatch = false;
+  private outdatedOff: (() => void) | null = null;
+  /** Wakes the outbox when the earliest slow-mode hold ends. */
+  private holdTimer: ReturnType<typeof setTimeout> | null = null;
   private expiryTimer: ReturnType<typeof setInterval> | null = null;
 
   subscribe(cb: () => void): () => void {
@@ -342,6 +394,16 @@ class ChatClient {
       const [privacy, blocked] = await Promise.all([api.chat.getPrivacy().catch(() => null), api.chat.listBlocked().catch(() => null)]);
       if (privacy) this.emit({ privacy });
       if (blocked) this.emit({ blocked: blocked.map((b) => b.id) });
+      void this.loadFolders();
+      void this.loadScheduled();
+      // Another tab may have scheduled, sent or cancelled one meanwhile.
+      if (!this.scheduledWatch) {
+        this.scheduledWatch = true;
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden && !this.stopped) void this.loadScheduled();
+        });
+      }
+      this.outdatedOff ??= onChatDbOutdated(() => this.emit({ error: 'ChatForge was updated in another tab. Reload this page to keep chatting.' }));
       for (const c of this.state.conversations) {
         await this.loadLocal(c.id);
         await this.showCached(c.id);
@@ -499,6 +561,7 @@ class ChatClient {
   private async restoreOutbox(): Promise<void> {
     this.outbox = await allOutbox().catch(() => [] as OutboxEntry[]);
     for (const e of this.outbox) this.lastStamp = Math.max(this.lastStamp, e.createdAt);
+    this.scheduleHold();
     const me = this.me;
     if (!me) return;
     for (const e of this.outbox) {
@@ -574,7 +637,7 @@ class ChatClient {
       // (an API older than ADR-0034): stop instead of asking for the same page forever.
       if (page.length < PAGE || after === from) break;
     }
-    if (latest.value) notify(latest.value.title, latest.value.body);
+    if (latest.value) notify(latest.value.title, latest.value.body, latest.value.silent);
   }
 
   /**
@@ -608,7 +671,7 @@ class ChatClient {
         const note = await this.applyInbound(conversationId, m, res.plaintext);
         if (note) {
           if (latest) latest.value = note;
-          else notify(note.title, note.body);
+          else notify(note.title, note.body, note.silent);
         }
       }
       await setCursor(conversationId, m.seq);
@@ -643,6 +706,8 @@ class ChatClient {
         ...(payload.fwd ? { forwarded: true } : {}),
         ...(payload.mentions ? { mentions: payload.mentions } : {}),
         ...(payload.once && payload.t === 'file' ? { once: true } : {}),
+        ...(payload.silent ? { silent: true } : {}),
+        ...(payload.sticker && payload.t === 'file' && payload.file.mime.startsWith('image/') ? { sticker: true } : {}),
         ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
       });
       await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
@@ -655,7 +720,7 @@ class ChatClient {
       // A muted conversation stays quiet, except when it mentions me.
       if (isMuted(conv) && !mentioned) return null;
       const title = conv?.kind === 'group' ? `${who} · ${conv.title ?? 'Group'}` : who;
-      return { title: mentioned ? `${who} mentioned you` : title, body: excerpt(body, 200) };
+      return { title: mentioned ? `${who} mentioned you` : title, body: excerpt(body, 200), ...(payload.silent && !mentioned ? { silent: true } : {}) };
     }
     switch (payload.t) {
       case 'reaction':
@@ -821,10 +886,107 @@ class ChatClient {
     else await this.groupEvent(conversationId, 'info');
   }
 
-  async setGroupPermissions(conversationId: string, p: { onlyAdminsSend?: boolean; onlyAdminsEdit?: boolean; joinApproval?: boolean }): Promise<void> {
+  async setGroupPermissions(conversationId: string, p: GroupPermissions): Promise<void> {
     await api.chat.setGroupPermissions(conversationId, p);
     await this.refreshConversations();
     if (p.onlyAdminsSend !== undefined) await this.groupEvent(conversationId, 'perm', undefined, p.onlyAdminsSend ? 'only-admins-send' : 'everyone-sends');
+    if (p.slowModeSec !== undefined) await this.groupEvent(conversationId, 'slow', undefined, String(p.slowModeSec ?? 0));
+  }
+
+  // ── send later ──
+
+  private async loadScheduled(): Promise<void> {
+    const scheduled = await allScheduled().catch(() => null);
+    if (!scheduled) return;
+    this.emit({ scheduled });
+    this.armScheduled();
+  }
+
+  /** Wake for the soonest scheduled message (at most a minute ahead, so a sleeping laptop catches up soon after). */
+  private armScheduled(): void {
+    if (this.scheduleTimer) clearTimeout(this.scheduleTimer);
+    this.scheduleTimer = null;
+    const next = this.state.scheduled[0];
+    if (!next || this.stopped) return;
+    this.scheduleTimer = setTimeout(() => void this.sendDue(), Math.max(0, Math.min(next.at - Date.now(), 60_000)));
+  }
+
+  /** Send every scheduled message whose time has come; one tab claims each, so none goes twice. */
+  private async sendDue(): Promise<void> {
+    this.scheduleTimer = null;
+    if (!this.synced || !this.ws) {
+      this.scheduleTimer = setTimeout(() => void this.sendDue(), 5_000);
+      return;
+    }
+    const now = Date.now();
+    for (const s of await allScheduled().catch(() => [] as StoredScheduled[])) {
+      if (s.at > now) continue;
+      const claimed = await claimScheduled(s.id).catch(() => null);
+      if (!claimed || !this.state.conversations.some((c) => c.id === claimed.conversationId)) continue;
+      await this.sendMessage(claimed.conversationId, claimed.text, claimed.replyTo, { silent: !!claimed.silent });
+    }
+    await this.loadScheduled();
+  }
+
+  /** Keep a message to send at `at` (ms). It waits on this device, unencrypted until then, and goes from this browser. */
+  async scheduleMessage(conversationId: string, text: string, at: number, opts: { replyTo?: ReplyRef; silent?: boolean } = {}): Promise<void> {
+    const body = text.trim();
+    if (!body) return;
+    await putScheduled({
+      id: crypto.randomUUID(),
+      conversationId,
+      text: body,
+      at,
+      createdAt: Date.now(),
+      ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
+      ...(opts.silent ? { silent: true } : {}),
+    });
+    await this.loadScheduled();
+  }
+
+  async cancelScheduled(id: string): Promise<void> {
+    await deleteScheduled(id);
+    await this.loadScheduled();
+  }
+
+  /** Send a scheduled message now instead. */
+  async sendScheduledNow(id: string): Promise<void> {
+    const s = await claimScheduled(id);
+    if (s) await this.sendMessage(s.conversationId, s.text, s.replyTo, { silent: !!s.silent });
+    await this.loadScheduled();
+  }
+
+  // ── chat folders ──
+
+  private async loadFolders(): Promise<void> {
+    const folders = await api.chat.getFolders().catch(() => null);
+    if (folders) this.emit({ folders });
+  }
+
+  /** Replace my folders (order included). Shown at once; reverted if the server refuses. */
+  async saveFolders(folders: ChatFolder[]): Promise<void> {
+    const before = this.state.folders;
+    this.emit({ folders });
+    try {
+      this.emit({ folders: await api.chat.setFolders(folders) });
+    } catch (e) {
+      this.emit({ folders: before });
+      throw e;
+    }
+  }
+
+  /** Put a chat in a folder (always included), or take it out (never included). */
+  async setInFolder(folderId: string, conversationId: string, on: boolean): Promise<void> {
+    const next = this.state.folders.map((f) =>
+      f.id !== folderId
+        ? f
+        : {
+            ...f,
+            include: on ? [...new Set([...f.include, conversationId])] : f.include.filter((x) => x !== conversationId),
+            exclude: on ? f.exclude.filter((x) => x !== conversationId) : [...new Set([...f.exclude, conversationId])],
+          },
+    );
+    await this.saveFolders(next);
   }
 
   async setRole(conversationId: string, userId: string, role: 'admin' | 'member'): Promise<void> {
@@ -943,10 +1105,10 @@ class ChatClient {
     return [...ids];
   }
 
-  async sendMessage(conversationId: string, text: string, replyTo?: ReplyRef): Promise<void> {
+  async sendMessage(conversationId: string, text: string, replyTo?: ReplyRef, opts: { silent?: boolean } = {}): Promise<void> {
     const body = text.trim();
     if (!body) return;
-    await this.sendContent(conversationId, { text: body, ...(replyTo ? { replyTo } : {}), mentions: this.mentionsIn(conversationId, body) });
+    await this.sendContent(conversationId, { text: body, ...(replyTo ? { replyTo } : {}), mentions: this.mentionsIn(conversationId, body), ...(opts.silent ? { silent: true } : {}) });
   }
 
   /**
@@ -969,12 +1131,24 @@ class ChatClient {
       ...(input.fwd ? { forwarded: true } : {}),
       ...(input.mentions?.length ? { mentions: input.mentions } : {}),
       ...(input.once && input.file ? { once: true } : {}),
+      ...(input.silent ? { silent: true } : {}),
+      ...(input.sticker && input.file ? { sticker: true } : {}),
     };
     if (!existingId) this.addMessage(conversationId, { ...ui, id: clientId, conversationId, senderId: this.me.id, seq: null, pending: true, mine: true });
     try {
       const { ciphertext } = await chatWorker.encrypt(conversationId, encodeContent(input));
       // `blobIds` tells the server which blob this message carries, so deleting it reclaims the file.
-      await this.enqueue({ clientId, conversationId, ciphertext, ...(input.file ? { blobIds: [input.file.blobId] } : {}), kind: 'message', createdAt: ts, attempts: 0, ui });
+      await this.enqueue({
+        clientId,
+        conversationId,
+        ciphertext,
+        ...(input.file ? { blobIds: [input.file.blobId] } : {}),
+        kind: 'message',
+        createdAt: ts,
+        attempts: 0,
+        ui,
+        ...(input.silent ? { silent: true } : {}),
+      });
     } catch (e) {
       this.updateById(conversationId, clientId, (m) => ({ ...m, pending: false, failed: true }));
       this.emit({ error: e instanceof Error ? e.message : String(e) });
@@ -1003,10 +1177,11 @@ class ChatClient {
       uploading: true,
       ...(opts.replyTo ? { replyTo: opts.replyTo } : {}),
       ...(opts.once ? { once: true } : {}),
+      ...(opts.sticker ? { sticker: true } : {}),
     });
     let ref: AttachmentRef;
     try {
-      const file = opts.asFile || opts.voice ? original : await compressPhoto(original);
+      const file = opts.asFile || opts.voice || opts.sticker ? original : await compressPhoto(original);
       const extras: AttachmentExtras = opts.voice ? { voice: true, dur: opts.voice.dur, wave: opts.voice.wave } : opts.asFile ? {} : await mediaExtras(file);
       ref = await encryptAndUpload(file, conversationId, extras);
     } catch (e) {
@@ -1016,7 +1191,24 @@ class ChatClient {
     }
     this.updateById(conversationId, clientId, (m) => ({ ...m, attachment: ref, uploading: false }));
     const mentions = this.mentionsIn(conversationId, caption);
-    await this.sendContent(conversationId, { text: caption, file: ref, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}), mentions, ...(opts.once ? { once: true } : {}) }, clientId);
+    await this.sendContent(
+      conversationId,
+      { text: opts.sticker ? '' : caption, file: ref, ...(opts.replyTo ? { replyTo: opts.replyTo } : {}), mentions, ...(opts.once ? { once: true } : {}), ...(opts.sticker ? { sticker: true } : {}) },
+      clientId,
+    );
+  }
+
+  /** Send one of my stickers. */
+  async sendSticker(conversationId: string, sticker: Sticker, replyTo?: ReplyRef): Promise<void> {
+    const file = await stickerFile(sticker);
+    await this.sendAttachment(conversationId, file, { sticker: true, ...(replyTo ? { replyTo } : {}) });
+  }
+
+  /** Add a sticker someone sent (or I sent) to my own collection. */
+  async saveSticker(ref: AttachmentRef): Promise<void> {
+    const url = await attachmentUrl(ref);
+    const blob = await (await fetch(url)).blob();
+    await addSticker(new Blob([blob], { type: ref.mime }));
   }
 
   async sendPoll(conversationId: string, poll: PollSpec): Promise<void> {
@@ -1159,6 +1351,8 @@ class ChatClient {
       ...(msg.forwarded ? { fwd: true } : {}),
       ...(msg.mentions ? { mentions: msg.mentions } : {}),
       ...(msg.once ? { once: true } : {}),
+      ...(msg.silent ? { silent: true } : {}),
+      ...(msg.sticker ? { sticker: true } : {}),
     });
   }
 
@@ -1514,7 +1708,19 @@ class ChatClient {
   private pump(): void {
     const ws = this.ws;
     if (this.stopped || this.inFlight || !this.synced || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const entry = this.outbox.find((e) => !e.failed);
+    // A conversation held by slow mode keeps its order: nothing queued after the held frame overtakes it.
+    const now = Date.now();
+    const held = new Set<string>();
+    let entry: OutboxEntry | undefined;
+    for (const e of this.outbox) {
+      if (e.failed || held.has(e.conversationId)) continue;
+      if (e.holdUntil && e.holdUntil > now) {
+        held.add(e.conversationId);
+        continue;
+      }
+      entry = e;
+      break;
+    }
     if (!entry) return;
     entry.attempts += 1;
     void putOutbox(entry).catch(() => undefined);
@@ -1527,8 +1733,49 @@ class ChatClient {
       ...(entry.blobIds?.length ? { blobIds: entry.blobIds } : {}),
       // Everything but a message is a control frame, which members may send even in announcement mode.
       ...(entry.kind !== 'message' ? { control: true } : {}),
+      ...(entry.silent ? { silent: true } : {}),
     };
     ws.send(JSON.stringify(frame));
+  }
+
+  /**
+   * The server would not store a frame. Slow mode: hold it (and its conversation's queue) until the time the server
+   * named, then send it again; not a failed attempt. Admins only: it can never go, so it fails like any refused send.
+   */
+  private onRefused(clientId: string, reason: 'slow_mode' | 'admins_only', retryAfter?: number): void {
+    if (this.inFlight?.clientId === clientId) {
+      if (this.inFlight.timer) clearTimeout(this.inFlight.timer);
+      this.inFlight = null;
+    }
+    const entry = this.outbox.find((e) => e.clientId === clientId);
+    if (!entry) {
+      this.pump();
+      return;
+    }
+    if (reason === 'slow_mode') {
+      entry.holdUntil = Date.now() + Math.min(Math.max(retryAfter ?? 1000, 250), 3_600_000) + 250;
+      entry.attempts = Math.max(0, entry.attempts - 1);
+      void putOutbox(entry).catch(() => undefined);
+      this.scheduleHold();
+      this.pump();
+      return;
+    }
+    if (entry.kind === 'message') this.emit({ error: 'Only admins can send messages in this group.' });
+    void this.giveUp(entry);
+  }
+
+  /** One timer for the earliest slow-mode hold, so the outbox wakes when it ends. */
+  private scheduleHold(): void {
+    if (this.holdTimer) clearTimeout(this.holdTimer);
+    this.holdTimer = null;
+    const now = Date.now();
+    const next = Math.min(...this.outbox.filter((e) => !e.failed && e.holdUntil && e.holdUntil > now).map((e) => e.holdUntil!));
+    if (!Number.isFinite(next)) return;
+    this.holdTimer = setTimeout(() => {
+      this.holdTimer = null;
+      this.pump();
+      this.scheduleHold();
+    }, next - now + 20);
   }
 
   /**
@@ -1729,6 +1976,12 @@ class ChatClient {
         // Membership or title changed — refetch rather than trying to patch state from the wire.
         void this.refreshConversations();
         break;
+      case 'refused':
+        this.onRefused(f.clientId, f.reason, f.retryAfter);
+        break;
+      case 'folders':
+        void this.loadFolders();
+        break;
       case 'deleted': {
         // Drop the cached plaintext too — otherwise "delete for everyone" would only hide it.
         void dbDeleteMessage(f.conversationId, f.seq);
@@ -1844,6 +2097,10 @@ function bump(map: Record<string, Record<string, number>>, conversationId: strin
 }
 
 export const chatClient = new ChatClient();
+
+// In development, a hot update of this module (or of one it imports) would leave the old client running beside the
+// new one: two sockets decrypting the same messages, the second failing. Reload the page instead.
+import.meta.hot?.accept(() => window.location.reload());
 
 /** The device's position, asked for once (the browser shows its own permission prompt the first time). */
 function currentPosition(): Promise<{ lat: number; lon: number; acc: number }> {

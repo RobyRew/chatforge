@@ -62,6 +62,8 @@ export const chatConversations = pgTable('chat_conversations', {
   broadcast: boolean('broadcast').notNull().default(false),
   /** Groups: people joining by link wait for an admin to approve them. */
   joinApproval: boolean('join_approval').notNull().default(false),
+  /** Groups: slow mode — seconds a plain member waits between messages (admins are exempt); null = off. */
+  slowModeSec: integer('slow_mode_sec'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
@@ -92,6 +94,8 @@ export const chatMembers = pgTable(
     accepted: boolean('accepted').notNull().default(true),
     /** Groups: 'owner' (exactly one), 'admin' or 'member'. DMs: 'member'. */
     role: text('role').notNull().default('member'),
+    /** When this member last sent a message (not a control frame): slow mode measures from it. */
+    lastSentAt: timestamp('last_sent_at'),
     joinedAt: timestamp('joined_at').notNull().defaultNow(),
   },
   (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),

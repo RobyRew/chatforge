@@ -39,7 +39,18 @@ function phrase(n: ServiceNotice, actor: string, nameOf: (userId: string) => str
           return `${actor} changed the group info`;
         case 'perm':
           return n.value === 'only-admins-send' ? `${actor} let only admins send messages` : `${actor} let everyone send messages`;
+        case 'slow': {
+          const sec = Number(n.value);
+          return sec > 0 ? `${actor} turned on slow mode: one message every ${slowLabel(sec)}` : `${actor} turned off slow mode`;
+        }
       }
     }
   }
+}
+
+/** "30 seconds", "5 minutes", "1 hour". */
+export function slowLabel(sec: number): string {
+  if (sec < 60) return `${sec} seconds`;
+  if (sec < 3600) return sec === 60 ? '1 minute' : `${sec / 60} minutes`;
+  return sec === 3600 ? '1 hour' : `${sec / 3600} hours`;
 }

@@ -967,6 +967,46 @@ closed, installing it, and sharing a link to yourself.
 can see" table lists it. Push needs VAPID keys configured in production to do anything.
 **Status:** Accepted.
 
+## ADR-0043 — Organising and sending: folders, slow mode, silent and scheduled sends, stickers, reply threads (2026-11-26) · Accepted
+
+**Context:** after ADR-0042 the reference apps still had ways to organise a long chat list (Telegram's folders,
+WhatsApp's lists), to pace a busy group (Telegram's and Discord's slow mode), to send quietly or later (Telegram), to
+send stickers (all four), and to follow one conversation inside a group (Discord's and Slack's threads). Calls stay
+as ADR-0041 left them (the TURN relay is parked: the hosting provider's firewall blocks its ports).
+**Decision:**
+- **Chat folders**: one validated document per user (`user.chat_folders` jsonb, at most 10, migration `0018`) of names,
+  an optional emoji, chat types (people I saved, others, groups, channels), "leave out" rules (muted, read, archived)
+  and chats always or never in it — nothing the server does not already know. `GET`/`PUT /api/chat/folders` replace the
+  list whole; a `folders` frame tells the user's other connections to refetch. Message requests never enter a folder
+  through a rule. The client shows them as tabs after the built-in filters.
+- **Slow mode**: `chat_conversations.slow_mode_sec` (an allowed interval, admins set it; admins are exempt) and
+  `chat_members.last_sent_at`. The gateway measures from a member's previous message (control frames do not count)
+  and answers a send that comes too early with a new `refused` frame (`reason: 'slow_mode'`, `retryAfter` ms) instead
+  of storing it. The client holds that frame and everything queued after it for the same conversation, then sends it
+  again; other conversations keep sending. The composer counts down from the member's newest message so a refusal is
+  rare. Announcement mode now answers with `refused` (`admins_only`) too, which fails that one message at once.
+- **Send without sound**: `silent` on the send frame (the server marks the recipients' push `s: 1`, which the service
+  worker shows without sound) and inside the payload (the receiving page's notification is silent, unless it mentions
+  them).
+- **Send later**: held on the sender's device (`scheduled` IndexedDB store, plaintext there until due) and encrypted
+  when it is sent. A server-held ciphertext was rejected: MLS keeps only a short window of past keys (ts-mls retains 4
+  epochs and 10 skipped generations), so a message encrypted now would stop decrypting once the sender sent about ten
+  more. Consequence: it goes from that browser — the next time ChatForge is open there if it is not open at the time —
+  and the UI says so. One tab claims a due message in a single IndexedDB transaction, so it is sent once.
+- **Stickers**: an image attachment with `sticker` in the payload, shown large without a bubble. My collection is
+  kept on the device (`stickers` store, data URLs so backups stay JSON), normalised to 512 px WebP or PNG with
+  transparency (small animated GIF/WebP kept as they are), filled from a picture or from any sticker received
+  ("Add to stickers"). Nothing about the collection reaches the server; each send is encrypted for its conversation.
+- **Reply threads**: built from the `replyTo` every reply already carries — replies to replies belong to the first
+  message's thread. The first message shows "N replies"; the thread opens in a sheet with a field that answers its
+  newest message. No protocol change.
+- **Outdated tabs**: IndexedDB moved to version 3. A tab still on an older build closes its connection when a newer
+  one upgrades the database and now says to reload, instead of every read failing silently.
+
+**Consequences:** the server learns which chats a user groups together (it already knew the chats) and when a message
+was sent silently. Scheduled messages are not sent while no tab of that browser is open.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1034,4 +1074,5 @@ against (2026-06-01):
 - [x] **Groups and channels (ADR-0040)** — owner/admin/member roles with transfer, group description and picture, only-admins-send and only-admins-edit, channels, invite links with optional approval and join requests added by an admin's client, membership events in the timeline, @all, 200 members; migration `0016`.
 - [x] **Calls (ADR-0041)** — 1:1 voice and video over WebRTC with screen sharing, signaling sealed with the MLS exporter and relayed without storage, ICE servers only from configuration (coturn REST credentials), call history messages, chat and calls running on every page.
 - [x] **Platform (ADR-0042)** — Saved messages, live-chat export to WhatsApp/Telegram/HTML/Markdown/UniversalChat or the Vault, passphrase-sealed chat backups and restore, Web Push (RFC 8291/8292 on node:crypto, content-free) with a service worker, installable PWA with app badge, profile links; migration `0017`.
-- [ ] Roadmap next: group calls (needs an SFU decision), multi-device accounts (each device an MLS leaf), stories/status, a TURN server on the VPS, VAPID keys in production; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **ADR-0043 — organising and sending** — chat folders (server-stored document, tabs), slow mode (server-enforced, `refused` frame, client holds and resends), send without sound, send later (device-held, encrypted when due), stickers (device collection, sent encrypted), reply threads (from `replyTo`), outdated-tab notice. Migration `0018`.
+- [ ] Roadmap next: stories/status, multi-device accounts (each device an MLS leaf), group calls (needs an SFU decision), a reachable TURN relay; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

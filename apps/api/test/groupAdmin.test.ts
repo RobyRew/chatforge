@@ -144,11 +144,43 @@ describe('group info and permissions', () => {
     const o = client(OWNER);
     await Promise.all([m.ready, o.ready]);
     m.send({ t: 'send', conversationId: id, ciphertext: 'bm9wZQ==', clientId: 'x1' });
-    await m.waitFor((f) => f.t === 'error' && f.message.includes('only admins'));
+    await m.waitFor((f) => f.t === 'refused' && f.clientId === 'x1' && f.reason === 'admins_only');
     m.send({ t: 'send', conversationId: id, ciphertext: 'cmVhY3Q=', clientId: 'x2', control: true });
     await m.waitFor((f) => f.t === 'delivered' && f.clientId === 'x2');
     o.send({ t: 'send', conversationId: id, ciphertext: 'b2s=', clientId: 'x3' });
     await o.waitFor((f) => f.t === 'delivered' && f.clientId === 'x3');
+    m.close();
+    o.close();
+  });
+
+  it('holds plain members to the slow-mode interval, exempts admins and control frames, and accepts only listed intervals', async () => {
+    const id = await makeGroup();
+    expect((await rest(`/api/chat/conversations/${id}/permissions`, 'PATCH', { slowModeSec: 7 }, OWNER)).status).toBe(400);
+    expect((await rest(`/api/chat/conversations/${id}/permissions`, 'PATCH', { slowModeSec: 30 }, MEMBER)).status).toBe(403);
+    expect((await rest(`/api/chat/conversations/${id}/permissions`, 'PATCH', { slowModeSec: 30 }, OWNER)).status).toBe(200);
+    expect((await group(MEMBER, id)).slowModeSec).toBe(30);
+    const m = client(MEMBER);
+    const o = client(OWNER);
+    await Promise.all([m.ready, o.ready]);
+    m.send({ t: 'send', conversationId: id, ciphertext: 'b25l', clientId: 's1' });
+    await m.waitFor((f) => f.t === 'delivered' && f.clientId === 's1');
+    m.send({ t: 'send', conversationId: id, ciphertext: 'dHdv', clientId: 's2' });
+    const refused = await m.waitFor((f) => f.t === 'refused' && f.clientId === 's2');
+    expect(refused).toMatchObject({ reason: 'slow_mode' });
+    expect((refused as { retryAfter: number }).retryAfter).toBeGreaterThan(28_000);
+    expect((refused as { retryAfter: number }).retryAfter).toBeLessThanOrEqual(30_000);
+    m.send({ t: 'send', conversationId: id, ciphertext: 'cmVhY3Q=', clientId: 's3', control: true });
+    await m.waitFor((f) => f.t === 'delivered' && f.clientId === 's3');
+    o.send({ t: 'send', conversationId: id, ciphertext: 'YQ==', clientId: 's4' });
+    o.send({ t: 'send', conversationId: id, ciphertext: 'Yg==', clientId: 's5' });
+    await o.waitFor((f) => f.t === 'delivered' && f.clientId === 's5');
+    // Once the interval has passed (the previous send moved back in time), the member may send again.
+    await repo.touchLastSent(id, MEMBER, Date.now() - 31_000);
+    m.send({ t: 'send', conversationId: id, ciphertext: 'dGhyZWU=', clientId: 's6' });
+    await m.waitFor((f) => f.t === 'delivered' && f.clientId === 's6');
+    expect((await rest(`/api/chat/conversations/${id}/permissions`, 'PATCH', { slowModeSec: null }, OWNER)).status).toBe(200);
+    m.send({ t: 'send', conversationId: id, ciphertext: 'Zm91cg==', clientId: 's7' });
+    await m.waitFor((f) => f.t === 'delivered' && f.clientId === 's7');
     m.close();
     o.close();
   });

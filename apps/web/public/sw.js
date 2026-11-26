@@ -24,6 +24,7 @@ self.addEventListener('push', (event) => {
         tag: data.c ? `chatforge-${data.c}` : 'chatforge',
         renotify: true,
         requireInteraction: call,
+        silent: !call && data.s === 1,
         icon: '/icon-192.png',
         badge: '/icon-192.png',
         data: { url: '/chat' },

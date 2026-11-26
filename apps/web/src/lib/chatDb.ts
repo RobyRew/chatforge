@@ -22,7 +22,7 @@ import type { AttachmentRef } from './attachments';
 
 const LEGACY_DB_NAME = 'chatforge-chat';
 /** 2 adds `convState`. Opening an older database runs `createStores`, which adds only the stores it lacks. */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export interface StoredBundle {
   id?: number;
@@ -32,7 +32,7 @@ export interface StoredBundle {
 
 /** A timeline notice: something that happened in the conversation rather than a message someone wrote. */
 /** Something that changed in a group, announced by the member who did it (an encrypted `event` frame). */
-export type GroupEvent = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm';
+export type GroupEvent = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm' | 'slow';
 
 export type ServiceNotice =
   | { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string }
@@ -73,6 +73,10 @@ export interface MessageBody {
   expiresAt?: number;
   /** A call's entry in the history: voice or video, how long, how it ended. */
   call?: { video: boolean; dur: number; status: CallStatus };
+  /** Sent without sound. */
+  silent?: boolean;
+  /** A sticker: shown large, without a bubble. */
+  sticker?: boolean;
 }
 
 export type CallStatus = 'ended' | 'missed' | 'declined' | 'busy' | 'failed' | 'cancelled';
@@ -97,6 +101,8 @@ const BODY_KEYS = [
   'openedBy',
   'expiresAt',
   'call',
+  'silent',
+  'sticker',
 ] as const satisfies ReadonlyArray<keyof MessageBody>;
 
 /** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */
@@ -143,7 +149,14 @@ export interface OutboxEntry {
   /** Set when a message gave up after its attempts; it stays until the user retries or deletes it. */
   failed?: boolean;
   /** For `message` entries: what the pending bubble shows after a reload. */
-  ui?: Pick<MessageBody, 'text' | 'replyTo' | 'attachment' | 'forwarded' | 'mentions' | 'poll' | 'location' | 'contact' | 'once'> & { ts: number };
+  ui?: Pick<MessageBody, 'text' | 'replyTo' | 'attachment' | 'forwarded' | 'mentions' | 'poll' | 'location' | 'contact' | 'once' | 'silent' | 'sticker'> & { ts: number };
+  /** Sent without sound (the server marks the recipients' push silent). */
+  silent?: boolean;
+  /**
+   * Slow mode refused it until this time (ms). It, and everything queued after it for the same conversation, waits;
+   * other conversations keep sending.
+   */
+  holdUntil?: number;
   /** For a control frame that shows in the timeline (a pin): the notice to add at its `seq` once stored. */
   notice?: ServiceNotice;
 }
@@ -184,6 +197,92 @@ function createStores(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'clientId' });
   if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
   if (!db.objectStoreNames.contains('convState')) db.createObjectStore('convState'); // conversationId -> StoredConvState
+  if (!db.objectStoreNames.contains('stickers')) db.createObjectStore('stickers', { keyPath: 'id' }); // StoredSticker
+  if (!db.objectStoreNames.contains('scheduled')) db.createObjectStore('scheduled', { keyPath: 'id' }); // StoredScheduled
+}
+
+/** A sticker in my collection: the image itself (a data URL, so backups stay JSON), kept only on this device. */
+export interface StoredSticker {
+  id: string;
+  dataUrl: string;
+  mime: string;
+  w: number;
+  h: number;
+  addedAt: number;
+}
+
+/**
+ * A message to send later. It waits here, as plaintext on this device, until it is due; then it is encrypted and sent
+ * like any other (encrypting it now would not survive the group's key changes in between).
+ */
+export interface StoredScheduled {
+  id: string;
+  conversationId: string;
+  text: string;
+  at: number;
+  replyTo?: { seq: number; text: string; senderId: string };
+  silent?: boolean;
+  createdAt: number;
+}
+
+export async function allStickers(): Promise<StoredSticker[]> {
+  const db = await openDb();
+  return (await storeEntries<StoredSticker>(db, 'stickers')).map(([, v]) => v).sort((a, b) => b.addedAt - a.addedAt);
+}
+export async function putSticker(s: StoredSticker): Promise<void> {
+  await tx('stickers', 'readwrite', (st) => st.put(s));
+}
+export async function deleteSticker(id: string): Promise<void> {
+  await tx('stickers', 'readwrite', (st) => st.delete(id));
+}
+export async function allScheduled(): Promise<StoredScheduled[]> {
+  const db = await openDb();
+  return (await storeEntries<StoredScheduled>(db, 'scheduled')).map(([, v]) => v).sort((a, b) => a.at - b.at);
+}
+export async function putScheduled(s: StoredScheduled): Promise<void> {
+  await tx('scheduled', 'readwrite', (st) => st.put(s));
+}
+export async function deleteScheduled(id: string): Promise<void> {
+  await tx('scheduled', 'readwrite', (st) => st.delete(id));
+}
+/**
+ * Take a due message out of the store in one transaction and hand it to the caller, or null if another tab already
+ * took it. Transactions on one store run one after another, so exactly one tab sends it.
+ */
+export async function claimScheduled(id: string): Promise<StoredScheduled | null> {
+  const db = await openDb();
+  return new Promise<StoredScheduled | null>((resolve, reject) => {
+    const t = db.transaction('scheduled', 'readwrite');
+    const store = t.objectStore('scheduled');
+    let found: StoredScheduled | null = null;
+    const req = store.get(id);
+    req.onsuccess = () => {
+      found = (req.result as StoredScheduled | undefined) ?? null;
+      if (found) store.delete(id);
+    };
+    t.oncomplete = () => resolve(found);
+    t.onerror = () => reject(t.error ?? new Error('indexedDB transaction failed'));
+    t.onabort = () => reject(t.error ?? new Error('indexedDB transaction aborted'));
+  });
+}
+
+/**
+ * A newer build (in another tab) upgraded the database past this code's version. This page cannot use it until it
+ * reloads; listeners show that instead of letting every read fail silently.
+ */
+let outdated = false;
+const outdatedListeners = new Set<() => void>();
+function markOutdated(): void {
+  if (outdated) return;
+  outdated = true;
+  outdatedListeners.forEach((cb) => cb());
+}
+export function onChatDbOutdated(cb: () => void): () => void {
+  if (outdated) cb();
+  outdatedListeners.add(cb);
+  return () => {
+    outdatedListeners.delete(cb);
+  };
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -203,10 +302,14 @@ function openDb(): Promise<IDBDatabase> {
         db.close();
         if (dbPromise === p) dbPromise = null;
         if (ev.newVersion === null) deletedName = name;
+        else if (ev.newVersion > DB_VERSION) markOutdated();
       };
       resolve(db);
     };
-    req.onerror = () => reject(req.error ?? new Error('indexedDB open failed'));
+    req.onerror = () => {
+      if (req.error?.name === 'VersionError') markOutdated();
+      reject(req.error ?? new Error('indexedDB open failed'));
+    };
   });
   dbPromise = p;
   p.catch(() => {
@@ -281,7 +384,7 @@ export const allOutbox = (): Promise<OutboxEntry[]> =>
 // ── backup and restore (lib/backup.ts) ──
 
 /** Stores a backup carries. The outbox is left out: unsent frames belong to the browser that encrypted them. */
-const BACKUP_STORES = ['bundles', 'groups', 'messages', 'cursors', 'verifications', 'convState', 'meta'] as const;
+const BACKUP_STORES = ['bundles', 'groups', 'messages', 'cursors', 'verifications', 'convState', 'meta', 'stickers', 'scheduled'] as const;
 export type BackupStoreName = (typeof BACKUP_STORES)[number];
 
 /** Every record of the account's database, as [key, value] pairs per store. */

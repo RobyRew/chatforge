@@ -1,5 +1,7 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { EMOJI_GROUPS, recentEmoji, rememberEmoji, searchEmoji } from '../../lib/emoji';
+import { addSticker, listStickers, onStickersChange, removeSticker, type Sticker } from '../../lib/stickers';
+import { Icon } from '../../ui/Icon';
 import { Sheet } from '../../ui/Sheet';
 
 /**
@@ -12,13 +14,17 @@ export function EmojiPicker({
   anchor,
   at,
   label = 'Choose an emoji',
+  onSticker,
 }: {
   onPick: (emoji: string) => void;
   onClose: () => void;
   anchor?: HTMLElement | null;
   at?: { x: number; y: number };
   label?: string;
+  /** With this, a Stickers tab sits next to the emoji: my stickers, sent on a tap. */
+  onSticker?: (s: Sticker) => void;
 }): ReactNode {
+  const [tab, setTab] = useState<'emoji' | 'stickers'>('emoji');
   const [query, setQuery] = useState('');
   const recent = useMemo(() => recentEmoji(), []);
   const found = useMemo(() => searchEmoji(query), [query]);
@@ -41,6 +47,19 @@ export function EmojiPicker({
 
   return (
     <Sheet label={label} onClose={onClose} {...(anchor ? { anchor } : {})} {...(at ? { at } : {})} width={340}>
+      {onSticker && (
+        <div className="cf-emoji__mode" role="tablist" aria-label="Emoji or stickers">
+          <button type="button" role="tab" aria-selected={tab === 'emoji'} className={tab === 'emoji' ? 'is-on' : ''} onClick={() => setTab('emoji')}>
+            Emoji
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'stickers'} className={tab === 'stickers' ? 'is-on' : ''} onClick={() => setTab('stickers')}>
+            Stickers
+          </button>
+        </div>
+      )}
+      {tab === 'stickers' && onSticker ? (
+        <StickerPanel onSticker={onSticker} />
+      ) : (
       <div className="cf-emoji">
         <input
           className="rw-field cf-emoji__search"
@@ -99,6 +118,73 @@ export function EmojiPicker({
           )}
         </div>
       </div>
+      )}
     </Sheet>
+  );
+}
+
+/** My stickers: tap to send, add one from a picture, remove in edit mode. Kept on this device only. */
+function StickerPanel({ onSticker }: { onSticker: (s: Sticker) => void }): ReactNode {
+  const [stickers, setStickers] = useState<Sticker[] | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    let live = true;
+    const load = (): void => void listStickers().then((s) => live && setStickers(s));
+    load();
+    const off = onStickersChange(load);
+    return () => {
+      live = false;
+      off();
+    };
+  }, []);
+  return (
+    <div className="cf-stickers">
+      <input
+        ref={input}
+        type="file"
+        accept="image/png,image/webp,image/gif,image/jpeg"
+        hidden
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (!f) return;
+          setError(null);
+          void addSticker(f).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+        }}
+      />
+      <div className="cf-stickers__bar">
+        <span>{stickers?.length ? 'My stickers' : 'No stickers yet'}</span>
+        {!!stickers?.length && (
+          <button type="button" className="rw-btn rw-btn--sm" onClick={() => setEditing((v) => !v)}>
+            {editing ? 'Done' : 'Edit'}
+          </button>
+        )}
+      </div>
+      {error && <p className="cf-stickers__error">{error}</p>}
+      <div className="cf-stickers__grid">
+        <button type="button" className="cf-stickers__add" onClick={() => input.current?.click()} aria-label="Add a sticker from a picture" title="Add a sticker from a picture">
+          <Icon name="plusCircle" size={22} />
+        </button>
+        {(stickers ?? []).map((s) => (
+          <span key={s.id} className="cf-stickers__cell">
+            <button type="button" className="cf-stickers__btn" aria-label="Send this sticker" onClick={() => !editing && onSticker(s)}>
+              <img src={s.dataUrl} alt="" />
+            </button>
+            {editing && (
+              <button type="button" className="cf-stickers__remove" aria-label="Remove this sticker" onClick={() => void removeSticker(s.id)}>
+                <Icon name="x" size={12} />
+              </button>
+            )}
+          </span>
+        ))}
+      </div>
+      {!stickers?.length && (
+        <p className="cf-stickers__note">
+          Make one from any picture with +, or keep one someone sends you: open its menu and choose Add to stickers. They stay on this device.
+        </p>
+      )}
+    </div>
   );
 }

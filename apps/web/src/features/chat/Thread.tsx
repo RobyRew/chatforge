@@ -19,6 +19,7 @@ import { ContextMenu } from './ContextMenu';
 import { Menu, Sheet } from '../../ui/Sheet';
 import { ConversationInfo } from './ConversationInfo';
 import { ExportSheet } from './ExportSheet';
+import { FolderPickSheet } from './Folders';
 import { EmojiPicker } from './EmojiPicker';
 import { ForwardSheet } from './ForwardSheet';
 import { GroupPanel } from './GroupPanel';
@@ -26,6 +27,8 @@ import { Lightbox, saveAttachment } from './Media';
 import { MessageInfo } from './MessageInfo';
 import type { MentionInfo } from './MessageText';
 import { PinnedBar } from './PinnedBar';
+import { replyThreads, RepliesSheet } from './Replies';
+import { ScheduledSheet, whenLabel } from './Schedule';
 import { VerifyKeys } from './VerifyKeys';
 
 const QUICK_EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -122,6 +125,9 @@ export function Thread({
   const [editing, setEditing] = useState<{ seq: number; text: string } | null>(null);
   const [forwarding, setForwarding] = useState<string[] | null>(null);
   const [infoSeq, setInfoSeq] = useState<number | null>(null);
+  const [repliesOf, setRepliesOf] = useState<number | null>(null);
+  const [scheduledOpen, setScheduledOpen] = useState(false);
+  const scheduledHere = state.scheduled.filter((s) => s.conversationId === convId);
   const [dragging, setDragging] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyStatus, setVerifyStatus] = useState<VerificationStatus>('unverified');
@@ -138,6 +144,7 @@ export function Thread({
   const [infoOpen, setInfoOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
+  const [foldersOpen, setFoldersOpen] = useState(false);
   const [reporting, setReporting] = useState(false);
   const [exporting, setExporting] = useState(false);
   const moreBtn = useRef<HTMLButtonElement>(null);
@@ -185,6 +192,19 @@ export function Thread({
     () => messages.filter((m) => !m.deleted && !m.once && !m.viewed && m.attachment && !m.attachment.voice && (isRenderableImage(m.attachment.mime) || isPlayableVideo(m.attachment.mime))),
     [messages],
   );
+  const threads = useMemo(() => replyThreads(messages), [messages]);
+  /** The message a reply's thread started from: up the chain of replies, as far as this device has them. */
+  const rootOf = (m: UiMessage): number => {
+    let cur = m;
+    const seen = new Set<number>();
+    while (cur.replyTo && !seen.has(cur.replyTo.seq)) {
+      seen.add(cur.replyTo.seq);
+      const up = messages.find((x) => x.seq === cur.replyTo!.seq && !x.deleted);
+      if (!up) break;
+      cur = up;
+    }
+    return cur.seq ?? m.seq ?? 0;
+  };
   const hits = useMemo(() => (searchOpen ? searchMessages(messages.map((m) => ({ ...m })), query) : []), [searchOpen, messages, query]);
   const visible = useMemo(() => messages.slice(Math.max(0, messages.length - limit)), [messages, limit]);
   const rows = useMemo(() => toRows(visible, unreadFrom, unreadAtOpen), [visible, unreadFrom, unreadAtOpen]);
@@ -402,7 +422,7 @@ export function Thread({
     },
     { label: 'Export chat…', icon: 'download', hint: 'WhatsApp, Telegram, HTML, Vault', onSelect: () => setExporting(true) },
     'separator',
-    ...conversationEntries(conversation, { unread: unreadCount(state, convId) }),
+    ...conversationEntries(conversation, { unread: unreadCount(state, convId), onFolders: () => setFoldersOpen(true) }),
     !isGroup && base && 'separator',
     !isGroup &&
       base &&
@@ -442,6 +462,15 @@ export function Thread({
                 { label: pins.includes(menu.seq) ? 'Unpin' : 'Pin', icon: 'pin', hint: 'For everyone', onSelect: () => void chatClient.togglePin(convId, menu.seq) },
                 { label: menuMsg.starred ? 'Unstar' : 'Star', icon: 'star', hint: 'Only on this device', onSelect: () => chatClient.toggleStar(convId, menu.seq) },
                 menuMsg.attachment ? { label: 'Save file', icon: 'download', onSelect: () => void saveAttachment(menuMsg.attachment!) } : null,
+                menuMsg.sticker && menuMsg.attachment
+                  ? {
+                      label: 'Add to stickers',
+                      icon: 'smile',
+                      hint: 'Kept on this device',
+                      onSelect: () => void chatClient.saveSticker(menuMsg.attachment!).catch((e: unknown) => chatClient.showError(e instanceof Error ? e.message : String(e))),
+                    }
+                  : null,
+                threads.counts.get(menu.seq) || menuMsg.replyTo ? { label: 'View thread', icon: 'message', onSelect: () => setRepliesOf(rootOf(menuMsg)) } : null,
                 { label: 'Info', icon: 'info', onSelect: () => setInfoSeq(menu.seq) },
                 'separator',
                 // Only my own messages can be unsent — the server enforces this too.
@@ -630,6 +659,8 @@ export function Thread({
                   onOpenOnce={(seq) => setViewer({ index: 0, once: seq })}
                   onOpenChat={onOpenChat}
                   nameOf={senderLabel}
+                  replyCount={row.m.seq !== null ? threads.counts.get(row.m.seq) : undefined}
+                  onOpenReplies={setRepliesOf}
                 />
               </div>
             ),
@@ -693,6 +724,15 @@ export function Thread({
           </button>
         </div>
       ) : (
+        <>
+          {scheduledHere.length > 0 && (
+            <button type="button" className="cf-scheduledbar" onClick={() => setScheduledOpen(true)}>
+              <Icon name="calendar" size={14} />
+              {scheduledHere.length === 1
+                ? `1 message scheduled for ${whenLabel(scheduledHere[0]!.at)}`
+                : `${scheduledHere.length} scheduled messages, the next ${whenLabel(scheduledHere[0]!.at)}`}
+            </button>
+          )}
       <Composer
         conversationId={convId}
         replyTo={replyTo}
@@ -703,6 +743,7 @@ export function Thread({
         onEditLast={editLast}
         members={mentionable}
       />
+        </>
       )}
 
       {moreOpen && (
@@ -711,6 +752,28 @@ export function Thread({
         </Sheet>
       )}
       {timerOpen && <TimerSheet conversation={conversation} onClose={() => setTimerOpen(false)} />}
+      {foldersOpen && <FolderPickSheet state={state} conversation={conversation} onClose={() => setFoldersOpen(false)} />}
+      {scheduledOpen && <ScheduledSheet state={state} conversationId={convId} onClose={() => setScheduledOpen(false)} />}
+      {repliesOf !== null &&
+        (() => {
+          const root = messages.find((m) => m.seq === repliesOf);
+          if (!root) return null;
+          return (
+            <RepliesSheet
+              conversationId={convId}
+              root={root}
+              replies={threads.members(repliesOf)}
+              nameOf={senderLabel}
+              resolveMention={resolveWithMe}
+              canWrite={canSend(conversation)}
+              onJump={(seq) => {
+                setRepliesOf(null);
+                jumpTo(seq);
+              }}
+              onClose={() => setRepliesOf(null)}
+            />
+          );
+        })()}
       {exporting && (
         <ExportSheet
           conversation={conversation}

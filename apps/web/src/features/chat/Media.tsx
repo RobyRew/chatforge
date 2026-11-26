@@ -87,6 +87,19 @@ export function MediaBlock({ m, onOpen, onOpenOnce }: { m: UiMessage; onOpen: ()
   return <FileChip att={att} />;
 }
 
+/** A sticker: the image alone, large, with no frame (transparent parts show the chat behind). */
+export function StickerImage({ att }: { att: AttachmentRef }): ReactNode {
+  const { url, error } = useDecrypted(att, true);
+  if (error) return <AttError error={error} />;
+  const w = att.w && att.h ? Math.round((160 * att.w) / Math.max(att.w, att.h)) : 160;
+  const h = att.w && att.h ? Math.round((160 * att.h) / Math.max(att.w, att.h)) : 160;
+  return (
+    <span className="cf-sticker" style={{ width: w, height: h }}>
+      {url ? <img src={url} alt="Sticker" width={w} height={h} /> : att.thumb ? <img src={att.thumb} alt="" aria-hidden="true" width={w} height={h} className="cf-sticker__thumb" /> : null}
+    </span>
+  );
+}
+
 function Photo({ att, onOpen }: { att: AttachmentRef; onOpen: () => void }): ReactNode {
   const { url, error, loading } = useDecrypted(att, true);
   if (error) return <AttError error={error} />;
