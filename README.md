@@ -1,6 +1,6 @@
 # ChatForge
 
-> Privacy-first **chat converter** + (future) chat platform.
+> Privacy-first **chat converter** + end-to-end encrypted chat platform.
 > Import your *own* official chat exports, convert losslessly between formats, keep everything
 > end-to-end encrypted. Web now; native macOS/iOS/Android later.
 
@@ -17,6 +17,18 @@ See [`agents.md`](./agents.md) for the architecture decision log — the source 
   inbox for multi-chat exports; edit, preview and convert on the device) plus **Save to Vault**; chat, settings, admin.
   Built on the house design system (`@robyrew/ui` via `@robyrew/web-config`) in chat-converter's app-frame layout,
   with Auto / Light / Dark themes (ADR-0033).
+- **End-to-end encrypted chat** (MLS, RFC 9420; the server stores ciphertext only):
+  - DMs, groups with owner/admins, channels, invite links (with optional approval), Saved messages.
+  - Replies, reactions with any emoji, edits with history, delete for everyone, forwarding, pins, stars, @mentions,
+    formatting (bold, italic, strike, code, spoilers, quotes, links), drafts, local search per chat and across chats.
+  - Photos (scaled, with blurred previews), video, audio, files, voice notes, view-once media, polls and quizzes,
+    static and live location (no map tiles), contact cards, a media viewer and shared-media gallery.
+  - Sent / delivered / read receipts per member, typing names, presence, unread badges.
+  - Mute, archive, pin chats, filters, disappearing messages enforced by the server, silent blocking, message
+    requests, privacy settings, reports to moderators.
+  - 1:1 voice and video calls with screen sharing (WebRTC; signaling sealed with an MLS-exported key).
+  - Web Push with no content, an installable PWA, encrypted chat backups to move browsers, export of a live chat
+    to WhatsApp / Telegram / HTML / Markdown / UniversalChat or the Vault, safety-number verification.
 - **Crypto** (`@chatforge/crypto`): zero-knowledge `seal`/`open` (Argon2id + XChaCha20-Poly1305), BIP39 recovery,
   and **real MLS (RFC 9420)** via `ts-mls` behind a bytes-only, swappable provider.
 - **API** (`@chatforge/api`): Hono + OpenAPI and RBAC admin (roles / feature flags / audit). Identity via self-hosted **Logto** (OIDC),
@@ -38,12 +50,15 @@ Full docs live in **[`docs/`](docs/)** — start at [docs/README.md](docs/README
 | [infra/dokploy/DEPLOY.md](infra/dokploy/DEPLOY.md) | Deploying to the VPS |
 | [agents.md](agents.md) | Decision log (ADRs) — *why* each choice was made |
 
-The unit suite contains 87 tests (api 72 · crypto 15); the converter's tests live in chat-converter. The real S3 contract test requires
-an explicit disposable endpoint and is run by the image workflow; it is skipped in ordinary unit runs.
+Unit suites: `apps/api` (HTTP, gateway and, on PGlite, the SQL repository), `packages/crypto` (vault, MLS,
+safety numbers, exporter) and `apps/web` (formatting, payloads, search, export, backups); the converter's tests live in
+chat-converter. The real S3 contract test requires an explicit disposable endpoint and is run by the image workflow;
+it is skipped in ordinary unit runs. `npm run dev:local -w @chatforge/api` runs the whole app locally without Docker
+or Logto ([docs/development.md](docs/development.md)).
 
 ## Not yet (next iteration)
-MLS safety-number key verification · Spotify “now playing” status · api-client codegen from OpenAPI ·
-Discord/Signal importers (in chat-converter) · attachment garbage collection · native apps.
+Group calls (needs an SFU) · several devices per account · stories / status · a TURN server for calls across
+networks · api-client codegen from OpenAPI · native apps.
 (Running status lives at the bottom of [`agents.md`](./agents.md).)
 
 ## Layout
