@@ -78,6 +78,8 @@ export type ControlPayload =
   | { v: 1; t: 'viewed'; targetSeq: number; ts: number }
   /** The disappearing-message timer changed (the server holds the setting; this frame is the timeline notice). */
   | { v: 1; t: 'timer'; seconds: number | null; ts: number }
+  /** A group change, announced by whoever made it (the roster itself is the server's). */
+  | { v: 1; t: 'event'; event: GroupEventName; target?: string; value?: string; ts: number }
   | { v: 1; t: 'unknown'; ts: number };
 
 export type ChatPayload = ContentPayload | ControlPayload;
@@ -128,6 +130,13 @@ export function encodePollClose(targetSeq: number): string {
 
 export function encodeLocUpdate(targetSeq: number, loc: { lat: number; lon: number; acc?: number }, stop = false): string {
   return JSON.stringify({ v: 1, t: 'locupd', targetSeq, lat: loc.lat, lon: loc.lon, ...(loc.acc !== undefined ? { acc: loc.acc } : {}), ...(stop ? { stop: true } : {}), ts: Date.now() } satisfies ChatPayload);
+}
+
+export type GroupEventName = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm';
+const GROUP_EVENTS: GroupEventName[] = ['add', 'join', 'remove', 'leave', 'promote', 'demote', 'owner', 'title', 'info', 'perm'];
+
+export function encodeEvent(event: GroupEventName, target?: string, value?: string): string {
+  return JSON.stringify({ v: 1, t: 'event', event, ...(target ? { target } : {}), ...(value ? { value } : {}), ts: Date.now() } satisfies ChatPayload);
 }
 
 export function encodeTimer(seconds: number | null): string {
@@ -268,6 +277,15 @@ export function parsePayload(plaintext: string): ChatPayload {
     case 'viewed':
       if (target !== undefined) return { v: 1, t: 'viewed', targetSeq: target, ts };
       break;
+    case 'event': {
+      const ev = o['event'];
+      if (typeof ev === 'string' && (GROUP_EVENTS as string[]).includes(ev)) {
+        const tgt = typeof o['target'] === 'string' && o['target'].length <= 128 ? o['target'] : undefined;
+        const val = typeof o['value'] === 'string' ? o['value'].slice(0, 200) : undefined;
+        return { v: 1, t: 'event', event: ev as GroupEventName, ...(tgt ? { target: tgt } : {}), ...(val ? { value: val } : {}), ts };
+      }
+      break;
+    }
     case 'timer': {
       const sec = o['seconds'];
       if (sec === null || (typeof sec === 'number' && Number.isInteger(sec) && sec > 0 && sec <= 31_536_000)) return { v: 1, t: 'timer', seconds: sec as number | null, ts };
@@ -299,6 +317,6 @@ export function parsePayload(plaintext: string): ChatPayload {
       if (typeof t === 'string') return { v: 1, t: 'unknown', ts };
   }
   // A malformed control frame changes nothing; malformed content shows what text it has.
-  if (t === 'reaction' || t === 'edit' || t === 'pin' || t === 'vote' || t === 'pollclose' || t === 'locupd' || t === 'viewed' || t === 'timer' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
+  if (t === 'reaction' || t === 'edit' || t === 'pin' || t === 'vote' || t === 'pollclose' || t === 'locupd' || t === 'viewed' || t === 'timer' || t === 'event' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
   return { v: 1, t: 'msg', text: text(o['text'])!, ts };
 }

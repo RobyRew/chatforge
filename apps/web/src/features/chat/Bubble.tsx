@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { chatClient, ttlLabel, type UiMessage } from '../../lib/chatClient';
+import { chatClient, type UiMessage } from '../../lib/chatClient';
+import { noticeText } from '../../lib/notices';
 import { Icon } from '../../ui/Icon';
 import { hueOf } from './Avatar';
 import { ContactCard, LocationCard, PollCard } from './Cards';
@@ -161,28 +162,29 @@ export function Bubble({
   );
 }
 
-/** A centred line in the timeline for something that happened (a pin, a timer change), not something someone wrote. */
-export function ServiceRow({ m, actor, onJump }: { m: UiMessage; actor: string; onJump: (seq: number) => void }): ReactNode {
+/** A centred line in the timeline for something that happened (a pin, a timer change, a group event). */
+export function ServiceRow({ m, actor, onJump, nameOf }: { m: UiMessage; actor: string; onJump: (seq: number) => void; nameOf: (userId: string) => string }): ReactNode {
   const n = m.service;
   if (!n) return null;
-  if (n.kind === 'timer') {
+  const id = m.seq !== null ? `msg-${m.conversationId}-${m.seq}` : undefined;
+  if (n.kind === 'pin') {
     return (
-      <div className="cf-service" id={m.seq !== null ? `msg-${m.conversationId}-${m.seq}` : undefined}>
+      <div className="cf-service" id={id}>
         <span>
-          <Icon name="timer" size={13} />
-          {n.seconds ? `${actor} set messages to disappear after ${ttlLabel(n.seconds)}` : `${actor} turned off disappearing messages`}
+          <Icon name="pin" size={13} />
+          {actor} {n.unpin ? 'unpinned' : 'pinned'}{' '}
+          <button type="button" onClick={() => onJump(n.targetSeq)}>
+            “{n.excerpt}”
+          </button>
         </span>
       </div>
     );
   }
   return (
-    <div className="cf-service" id={m.seq !== null ? `msg-${m.conversationId}-${m.seq}` : undefined}>
+    <div className="cf-service" id={id}>
       <span>
-        <Icon name="pin" size={13} />
-        {actor} {n.unpin ? 'unpinned' : 'pinned'}{' '}
-        <button type="button" onClick={() => onJump(n.targetSeq)}>
-          “{n.excerpt}”
-        </button>
+        <Icon name={n.kind === 'timer' ? 'timer' : 'users'} size={13} />
+        {noticeText(n, actor, nameOf)}
       </span>
     </div>
   );

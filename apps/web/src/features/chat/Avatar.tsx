@@ -30,11 +30,12 @@ export function Avatar({ image, label, size = 32 }: { image?: string | null; lab
   );
 }
 
-/** The mark of a group conversation. */
-export function GroupMark({ size = 32 }: { size?: number }): ReactNode {
+/** The mark of a group conversation: its picture if it has one, otherwise a people (or, for a channel, megaphone) icon. */
+export function GroupMark({ size = 32, image, channel }: { size?: number; image?: string | null | undefined; channel?: boolean | undefined }): ReactNode {
+  if (image) return <img src={image} alt="" className="cf-avatar" style={{ width: size, height: size }} />;
   return (
-    <span className="cf-avatar cf-avatar--group" style={{ width: size, height: size }} aria-hidden="true">
-      <Icon name="users" size={Math.round(size * 0.52)} />
+    <span className={`cf-avatar cf-avatar--group${channel ? ' is-channel' : ''}`} style={{ width: size, height: size }} aria-hidden="true">
+      <Icon name={channel ? 'zap' : 'users'} size={Math.round(size * 0.52)} />
     </span>
   );
 }

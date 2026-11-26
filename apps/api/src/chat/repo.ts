@@ -1,9 +1,12 @@
 import {
   DEFAULT_PRIVACY,
+  MAX_GROUP_MEMBERS,
   type BlockedUserDTO,
   type ChatMessageDTO,
   type ContactDTO,
+  type ConversationPeer,
   type ConversationSummary,
+  type GroupRole,
   type PrivacySettings,
   type ReportDTO,
   type ReportEvidence,
@@ -12,7 +15,20 @@ import {
 } from '@chatforge/types';
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notInArray, sql } from 'drizzle-orm';
 import { getDb } from '../db';
-import { chatBlocks, chatContacts, chatConversations, chatMembers, chatMessages, chatReports, keyPackages, mlsWelcomes, user, userPresence } from '../db/schema';
+import {
+  chatBlocks,
+  chatContacts,
+  chatConversations,
+  chatInvites,
+  chatJoinRequests,
+  chatMembers,
+  chatMessages,
+  chatReports,
+  keyPackages,
+  mlsWelcomes,
+  user,
+  userPresence,
+} from '../db/schema';
 
 /**
  * Persistence boundary for chat. Bodies are opaque base64 `ciphertext` — the server never reads
@@ -50,17 +66,66 @@ export interface NewReport {
   evidence: ReportEvidence[];
 }
 
+/** A group's own settings, readable by its members. */
+export interface GroupMeta {
+  title: string | null;
+  description: string | null;
+  image: string | null;
+  onlyAdminsSend: boolean;
+  onlyAdminsEdit: boolean;
+  broadcast: boolean;
+  joinApproval: boolean;
+  memberCount: number;
+}
+
+export interface GroupInfoPatch {
+  title?: string;
+  description?: string | null;
+  image?: string | null;
+}
+
+export interface GroupPermissionsPatch {
+  onlyAdminsSend?: boolean;
+  onlyAdminsEdit?: boolean;
+  joinApproval?: boolean;
+}
+
+/** Owner and admins manage a group. */
+export const canManage = (role: GroupRole | null): boolean => role === 'owner' || role === 'admin';
+
 const PEER_FIELDS = { id: user.id, email: user.email, name: user.name, username: user.username, image: user.image, statusEmoji: user.statusEmoji, statusText: user.statusText };
 
 export interface ChatRepo {
   /** Open (or find) the DM between `a` and `b`. With `pendingForB`, a new DM is a message request on b's side. */
   createDm(a: string, b: string, opts?: { pendingForB?: boolean }): Promise<{ id: string; created: boolean }>;
-  /** Create a group conversation. `creator` becomes its owner — the only one who may add/remove. */
-  createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }>;
-  /** Add a member. Owner-only; returns false if the caller isn't the owner or they're already in. */
+  /** Create a group conversation. `creator` becomes its owner. A `broadcast` group (a channel) is only-admins-send. */
+  createGroup(creator: string, title: string, memberIds: string[], opts?: { broadcast?: boolean; description?: string | null }): Promise<{ id: string }>;
+  /** Add a member. Owner or admin only; false if the caller may not, the group is full, or they are already in. */
   addGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean>;
-  /** Remove a member — the owner removing someone, or anyone removing themselves (leaving). */
+  /**
+   * Remove a member: the owner removes anyone, an admin removes plain members, anyone removes themselves (leaving),
+   * except the owner, who hands the group over first.
+   */
   removeGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean>;
+  memberRole(conversationId: string, userId: string): Promise<GroupRole | null>;
+  /** The owner makes a member an admin or an admin a member again. */
+  setMemberRole(conversationId: string, actorId: string, userId: string, role: 'admin' | 'member'): Promise<boolean>;
+  /** The owner hands the group to another member and becomes an admin. */
+  transferOwnership(conversationId: string, actorId: string, userId: string): Promise<boolean>;
+  groupMeta(conversationId: string): Promise<GroupMeta | null>;
+  updateGroupInfo(conversationId: string, patch: GroupInfoPatch): Promise<void>;
+  updateGroupPermissions(conversationId: string, patch: GroupPermissionsPatch): Promise<void>;
+  // ── Invite links and join requests ──
+  /** A fresh invite code for the group; any earlier one stops working. */
+  createInvite(conversationId: string, actorId: string): Promise<string>;
+  revokeInvites(conversationId: string): Promise<void>;
+  activeInvite(conversationId: string): Promise<string | null>;
+  /** The group an active code opens, or null. */
+  conversationForInvite(code: string): Promise<string | null>;
+  addJoinRequest(conversationId: string, userId: string): Promise<void>;
+  removeJoinRequest(conversationId: string, userId: string): Promise<boolean>;
+  hasJoinRequest(conversationId: string, userId: string): Promise<boolean>;
+  listJoinRequests(conversationId: string): Promise<ConversationPeer[]>;
   listConversations(userId: string): Promise<ConversationSummary[]>;
   memberIds(conversationId: string): Promise<string[]>;
   conversationPeers(userId: string): Promise<string[]>;
@@ -185,6 +250,13 @@ export class DrizzleChatRepo implements ChatRepo {
         pinnedAt: chatMembers.pinnedAt,
         markedUnread: chatMembers.markedUnread,
         accepted: chatMembers.accepted,
+        role: chatMembers.role,
+        description: chatConversations.description,
+        image: chatConversations.image,
+        onlyAdminsSend: chatConversations.onlyAdminsSend,
+        onlyAdminsEdit: chatConversations.onlyAdminsEdit,
+        broadcast: chatConversations.broadcast,
+        joinApproval: chatConversations.joinApproval,
       })
       .from(chatMembers)
       .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
@@ -198,6 +270,7 @@ export class DrizzleChatRepo implements ChatRepo {
         c: chatMembers.conversationId,
         receipt: chatMembers.receiptSeq,
         delivered: chatMembers.deliveredSeq,
+        role: chatMembers.role,
         id: user.id,
         email: user.email,
         name: user.name,
@@ -221,6 +294,21 @@ export class DrizzleChatRepo implements ChatRepo {
       .where(inArray(chatMessages.conversationId, ids))
       .groupBy(chatMessages.conversationId);
     const lastBy = new Map(lasts.map((l) => [l.c, l]));
+    // For the groups I manage: the active invite code and who is waiting to join.
+    const managed = mine.filter((r) => r.kind === 'group' && canManage(asRole(r.role))).map((r) => r.c);
+    const invites = managed.length
+      ? await this.db
+          .select({ c: chatInvites.conversationId, code: chatInvites.code })
+          .from(chatInvites)
+          .where(and(inArray(chatInvites.conversationId, managed), isNull(chatInvites.revokedAt)))
+      : [];
+    const requests = managed.length
+      ? await this.db
+          .select({ c: chatJoinRequests.conversationId, ...PEER_FIELDS })
+          .from(chatJoinRequests)
+          .innerJoin(user, eq(chatJoinRequests.userId, user.id))
+          .where(inArray(chatJoinRequests.conversationId, managed))
+      : [];
     const out: ConversationSummary[] = mine.map((row) => {
       const peers = others.filter((o) => o.c === row.c);
       const last = lastBy.get(row.c);
@@ -244,34 +332,60 @@ export class DrizzleChatRepo implements ChatRepo {
           markedUnread: row.markedUnread,
           accepted: row.accepted,
         },
+        ...(row.kind === 'group'
+          ? {
+              group: {
+                description: row.description,
+                image: row.image,
+                onlyAdminsSend: row.onlyAdminsSend || row.broadcast,
+                onlyAdminsEdit: row.onlyAdminsEdit,
+                broadcast: row.broadcast,
+                joinApproval: row.joinApproval,
+                myRole: asRole(row.role),
+                roles: Object.fromEntries(peers.filter((p) => p.role !== 'member').map((p) => [p.id, asRole(p.role)])),
+                ...(canManage(asRole(row.role))
+                  ? {
+                      inviteCode: invites.find((i) => i.c === row.c)?.code ?? null,
+                      joinRequests: requests.filter((r) => r.c === row.c).map(({ c: _c, ...p }) => p),
+                    }
+                  : {}),
+              },
+            }
+          : {}),
       };
     });
     return sortByActivity(out);
   }
 
-  async createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }> {
+  async createGroup(creator: string, title: string, memberIds: string[], opts: { broadcast?: boolean; description?: string | null } = {}): Promise<{ id: string }> {
     const inserted = await this.db
       .insert(chatConversations)
-      .values({ kind: 'group', title, createdBy: creator })
+      .values({ kind: 'group', title, createdBy: creator, broadcast: !!opts.broadcast, onlyAdminsSend: !!opts.broadcast, description: opts.description ?? null })
       .returning({ id: chatConversations.id });
     const id = inserted[0]!.id;
     const unique = [...new Set([creator, ...memberIds])];
-    await this.db.insert(chatMembers).values(unique.map((userId) => ({ conversationId: id, userId })));
+    await this.db.insert(chatMembers).values(unique.map((userId) => ({ conversationId: id, userId, role: userId === creator ? 'owner' : 'member' })));
     return { id };
   }
 
-  /** True only if `actorId` created this conversation and it is a group. */
-  private async isGroupOwner(conversationId: string, actorId: string): Promise<boolean> {
+  async memberRole(conversationId: string, userId: string): Promise<GroupRole | null> {
     const rows = await this.db
-      .select({ kind: chatConversations.kind, createdBy: chatConversations.createdBy })
-      .from(chatConversations)
-      .where(eq(chatConversations.id, conversationId))
+      .select({ role: chatMembers.role })
+      .from(chatMembers)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
       .limit(1);
-    return rows[0]?.kind === 'group' && rows[0]?.createdBy === actorId;
+    return rows[0] ? asRole(rows[0].role) : null;
+  }
+
+  private async memberCount(conversationId: string): Promise<number> {
+    const agg = await this.db.select({ n: sql<number>`count(*)::int` }).from(chatMembers).where(eq(chatMembers.conversationId, conversationId));
+    return agg[0]?.n ?? 0;
   }
 
   async addGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean> {
-    if (!(await this.isGroupOwner(conversationId, actorId))) return false;
+    if ((await this.conversationKind(conversationId)) !== 'group') return false;
+    if (!canManage(await this.memberRole(conversationId, actorId))) return false;
+    if ((await this.memberCount(conversationId)) >= MAX_GROUP_MEMBERS) return false;
     const added = await this.db
       .insert(chatMembers)
       .values({ conversationId, userId })
@@ -281,16 +395,137 @@ export class DrizzleChatRepo implements ChatRepo {
   }
 
   async removeGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean> {
-    // Either the owner removing someone, or anyone removing themselves (leaving).
-    const allowed = actorId === userId || (await this.isGroupOwner(conversationId, actorId));
-    if (!allowed) return false;
-    // The owner leaving would orphan the group with nobody able to manage it.
-    if (actorId === userId && (await this.isGroupOwner(conversationId, actorId))) return false;
+    if ((await this.conversationKind(conversationId)) !== 'group') return false;
+    const actor = await this.memberRole(conversationId, actorId);
+    const target = await this.memberRole(conversationId, userId);
+    if (!actor || !target) return false;
+    // The owner leaving would orphan the group; they hand it over first.
+    if (actorId === userId) {
+      if (actor === 'owner') return false;
+    } else if (!(actor === 'owner' || (actor === 'admin' && target === 'member'))) {
+      return false;
+    }
     const removed = await this.db
       .delete(chatMembers)
       .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
       .returning({ userId: chatMembers.userId });
     return removed.length > 0;
+  }
+
+  async setMemberRole(conversationId: string, actorId: string, userId: string, role: 'admin' | 'member'): Promise<boolean> {
+    if ((await this.memberRole(conversationId, actorId)) !== 'owner' || actorId === userId) return false;
+    const target = await this.memberRole(conversationId, userId);
+    if (!target || target === 'owner') return false;
+    await this.db
+      .update(chatMembers)
+      .set({ role })
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
+    return true;
+  }
+
+  async transferOwnership(conversationId: string, actorId: string, userId: string): Promise<boolean> {
+    if ((await this.memberRole(conversationId, actorId)) !== 'owner' || actorId === userId) return false;
+    if (!(await this.memberRole(conversationId, userId))) return false;
+    await this.db.transaction(async (tx) => {
+      await tx.update(chatMembers).set({ role: 'admin' }).where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, actorId)));
+      await tx.update(chatMembers).set({ role: 'owner' }).where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
+      await tx.update(chatConversations).set({ createdBy: userId }).where(eq(chatConversations.id, conversationId));
+    });
+    return true;
+  }
+
+  async groupMeta(conversationId: string): Promise<GroupMeta | null> {
+    const rows = await this.db.select().from(chatConversations).where(eq(chatConversations.id, conversationId)).limit(1);
+    const r = rows[0];
+    if (!r || r.kind !== 'group') return null;
+    return {
+      title: r.title,
+      description: r.description,
+      image: r.image,
+      onlyAdminsSend: r.onlyAdminsSend || r.broadcast,
+      onlyAdminsEdit: r.onlyAdminsEdit,
+      broadcast: r.broadcast,
+      joinApproval: r.joinApproval,
+      memberCount: await this.memberCount(conversationId),
+    };
+  }
+
+  async updateGroupInfo(conversationId: string, patch: GroupInfoPatch): Promise<void> {
+    const set: Partial<typeof chatConversations.$inferInsert> = {};
+    if (patch.title !== undefined) set.title = patch.title;
+    if (patch.description !== undefined) set.description = patch.description;
+    if (patch.image !== undefined) set.image = patch.image;
+    if (Object.keys(set).length) await this.db.update(chatConversations).set(set).where(eq(chatConversations.id, conversationId));
+  }
+
+  async updateGroupPermissions(conversationId: string, patch: GroupPermissionsPatch): Promise<void> {
+    const set: Partial<typeof chatConversations.$inferInsert> = {};
+    if (patch.onlyAdminsSend !== undefined) set.onlyAdminsSend = patch.onlyAdminsSend;
+    if (patch.onlyAdminsEdit !== undefined) set.onlyAdminsEdit = patch.onlyAdminsEdit;
+    if (patch.joinApproval !== undefined) set.joinApproval = patch.joinApproval;
+    if (Object.keys(set).length) await this.db.update(chatConversations).set(set).where(eq(chatConversations.id, conversationId));
+  }
+
+  async createInvite(conversationId: string, actorId: string): Promise<string> {
+    await this.revokeInvites(conversationId);
+    const code = inviteCode();
+    await this.db.insert(chatInvites).values({ code, conversationId, createdBy: actorId });
+    return code;
+  }
+
+  async revokeInvites(conversationId: string): Promise<void> {
+    await this.db
+      .update(chatInvites)
+      .set({ revokedAt: new Date() })
+      .where(and(eq(chatInvites.conversationId, conversationId), isNull(chatInvites.revokedAt)));
+  }
+
+  async activeInvite(conversationId: string): Promise<string | null> {
+    const rows = await this.db
+      .select({ code: chatInvites.code })
+      .from(chatInvites)
+      .where(and(eq(chatInvites.conversationId, conversationId), isNull(chatInvites.revokedAt)))
+      .limit(1);
+    return rows[0]?.code ?? null;
+  }
+
+  async conversationForInvite(code: string): Promise<string | null> {
+    const rows = await this.db
+      .select({ c: chatInvites.conversationId })
+      .from(chatInvites)
+      .where(and(eq(chatInvites.code, code), isNull(chatInvites.revokedAt)))
+      .limit(1);
+    return rows[0]?.c ?? null;
+  }
+
+  async addJoinRequest(conversationId: string, userId: string): Promise<void> {
+    await this.db.insert(chatJoinRequests).values({ conversationId, userId }).onConflictDoNothing();
+  }
+
+  async removeJoinRequest(conversationId: string, userId: string): Promise<boolean> {
+    const rows = await this.db
+      .delete(chatJoinRequests)
+      .where(and(eq(chatJoinRequests.conversationId, conversationId), eq(chatJoinRequests.userId, userId)))
+      .returning({ u: chatJoinRequests.userId });
+    return rows.length > 0;
+  }
+
+  async hasJoinRequest(conversationId: string, userId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ u: chatJoinRequests.userId })
+      .from(chatJoinRequests)
+      .where(and(eq(chatJoinRequests.conversationId, conversationId), eq(chatJoinRequests.userId, userId)))
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  async listJoinRequests(conversationId: string): Promise<ConversationPeer[]> {
+    return this.db
+      .select(PEER_FIELDS)
+      .from(chatJoinRequests)
+      .innerJoin(user, eq(chatJoinRequests.userId, user.id))
+      .where(eq(chatJoinRequests.conversationId, conversationId))
+      .orderBy(asc(chatJoinRequests.createdAt));
   }
 
   async memberIds(conversationId: string): Promise<string[]> {
@@ -696,6 +931,16 @@ export class DrizzleChatRepo implements ChatRepo {
       .returning({ id: chatReports.id });
     return rows.length > 0;
   }
+}
+
+export function asRole(v: string | null | undefined): GroupRole {
+  return v === 'owner' || v === 'admin' ? v : 'member';
+}
+
+/** 22 URL-safe random characters (about 131 bits): unguessable, short enough to share. */
+export function inviteCode(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Buffer.from(bytes).toString('base64url').slice(0, 22);
 }
 
 /** Most recent activity first: the newest message, or the creation time of a conversation with none yet. */

@@ -1,6 +1,6 @@
-import { MAX_PINNED_CHATS, REPORT_REASONS, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
+import { MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
-import { getChatRepo, type MemberSettingsPatch } from '../chat/repo';
+import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
 
 /** REST surface for chat: create/list DMs + paginated history. Realtime is the WS gateway. */
@@ -56,19 +56,21 @@ async function canAddToGroup(actorId: string, targetId: string): Promise<boolean
 // MLS's: adding someone means the client relays a Welcome to them and a commit to everyone else.
 // Both must happen — see docs/architecture.md.
 
-const MAX_GROUP_MEMBERS = 50;
-
-/** Create a group. The creator is its owner and the only one who may add or remove members. */
+/**
+ * Create a group, or a channel (`broadcast`: only admins post). The creator is its owner. It may start with nobody
+ * else: people can join through an invite link.
+ */
 chatModule.post('/groups', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown; members?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { title?: unknown; members?: unknown; broadcast?: unknown; description?: unknown };
   const title = typeof body.title === 'string' ? body.title.trim().slice(0, 80) : '';
   if (!title) return c.json({ error: 'title required' }, 400);
-  if (!Array.isArray(body.members) || body.members.length === 0) return c.json({ error: 'at least one member required' }, 400);
-  if (body.members.length > MAX_GROUP_MEMBERS) return c.json({ error: `at most ${MAX_GROUP_MEMBERS} members` }, 400);
+  const members = body.members === undefined ? [] : body.members;
+  if (!Array.isArray(members)) return c.json({ error: 'members must be a list of handles' }, 400);
+  if (members.length >= MAX_GROUP_MEMBERS) return c.json({ error: `at most ${MAX_GROUP_MEMBERS} members` }, 400);
 
   const ids: string[] = [];
-  for (const entry of body.members) {
+  for (const entry of members) {
     if (typeof entry !== 'string' || !entry.trim()) return c.json({ error: 'invalid member handle' }, 400);
     const id = await resolveHandle(entry);
     if (!id) return c.json({ error: `no such user: ${entry}` }, 404);
@@ -77,29 +79,41 @@ chatModule.post('/groups', requirePermission('chat:use'), async (c) => {
       ids.push(id);
     }
   }
-  if (!ids.length) return c.json({ error: 'a group needs someone other than you' }, 400);
-
-  const { id } = await getChatRepo().createGroup(me.id, title, ids);
+  const description = typeof body.description === 'string' && body.description.trim() ? body.description.trim().slice(0, 500) : null;
+  const { id } = await getChatRepo().createGroup(me.id, title, ids, { broadcast: body.broadcast === true, description });
   return c.json({ conversationId: id, memberIds: ids }, 201);
 });
 
-/** Add a member. Owner-only — enforced in the repo, not just here. */
+/**
+ * Add a member: by handle (owner or admin; the person's group-add policy applies), or by user id when that person
+ * asked to join by link (the request is their consent, so their policy does not apply). The repo enforces the role.
+ */
 chatModule.post('/conversations/:id/members', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const conversationId = c.req.param('id');
-  const body = (await c.req.json().catch(() => ({}))) as { handle?: unknown };
-  if (typeof body.handle !== 'string' || !body.handle.trim()) return c.json({ error: 'handle required' }, 400);
-  const userId = await resolveHandle(body.handle);
-  if (!userId) return c.json({ error: 'no such user' }, 404);
-  if (!(await canAddToGroup(me.id, userId))) return c.json({ error: 'That person only accepts group invitations from their contacts' }, 403);
-  if (!(await getChatRepo().addGroupMember(conversationId, me.id, userId))) {
-    return c.json({ error: 'cannot add that member (not the group owner, or already a member)' }, 403);
+  const repo = getChatRepo();
+  const body = (await c.req.json().catch(() => ({}))) as { handle?: unknown; userId?: unknown };
+  let userId: string | undefined;
+  let fromRequest = false;
+  if (typeof body.userId === 'string') {
+    if (!(await repo.hasJoinRequest(conversationId, body.userId))) return c.json({ error: 'no such join request' }, 404);
+    userId = body.userId;
+    fromRequest = true;
+  } else {
+    if (typeof body.handle !== 'string' || !body.handle.trim()) return c.json({ error: 'handle required' }, 400);
+    userId = await resolveHandle(body.handle);
+    if (!userId) return c.json({ error: 'no such user' }, 404);
+    if (!(await canAddToGroup(me.id, userId))) return c.json({ error: 'That person only accepts group invitations from their contacts' }, 403);
   }
+  if (!(await repo.addGroupMember(conversationId, me.id, userId))) {
+    return c.json({ error: 'cannot add that member (not an admin, the group is full, or they are already in)' }, 403);
+  }
+  if (fromRequest) await repo.removeJoinRequest(conversationId, userId);
   await notifyConversationChanged(conversationId);
   return c.json({ userId }, 201);
 });
 
-/** Remove a member (owner) or leave (yourself). The owner cannot leave their own group. */
+/** Remove a member (owner: anyone; admin: plain members) or leave (yourself). The owner hands the group over first. */
 chatModule.delete('/conversations/:id/members/:userId', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const conversationId = c.req.param('id');
@@ -252,14 +266,170 @@ chatModule.put('/conversations/:id/ttl', requirePermission('chat:use'), async (c
   if (seconds !== null && !(typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 30 && seconds <= 31_536_000)) {
     return c.json({ error: 'seconds must be null or a whole number from 30 to 31536000' }, 400);
   }
-  if ((await repo.conversationKind(id)) === 'group') {
-    const conv = (await repo.listConversations(me.id)).find((x) => x.id === id);
-    if (conv?.createdBy !== me.id) return c.json({ error: 'only the group owner can change disappearing messages' }, 403);
+  if ((await repo.conversationKind(id)) === 'group' && !canManage(await repo.memberRole(id, me.id))) {
+    return c.json({ error: 'only group admins can change disappearing messages' }, 403);
   }
   await repo.setMessageTtl(id, seconds);
   const { broadcastTo } = await import('../chat/broadcast');
   for (const m of await repo.memberIds(id)) broadcastTo(m, { t: 'conversation', conversationId: id });
   return c.json({ seconds });
+});
+
+// ── Group info, roles, permissions ───────────────────────────────────────────
+
+const AVATAR_URL = /^\/api\/blobs\/[0-9a-f-]{36}$/i;
+
+/** Rename, describe or picture a group: admins, or any member when the group allows it. */
+chatModule.patch('/conversations/:id', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  const meta = await repo.groupMeta(id);
+  const role = await repo.memberRole(id, me.id);
+  if (!meta || !role) return c.json({ error: 'not found' }, 404);
+  if (meta.onlyAdminsEdit && !canManage(role)) return c.json({ error: 'only admins can change the group info' }, 403);
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const patch: GroupInfoPatch = {};
+  if ('title' in body) {
+    const t = typeof body['title'] === 'string' ? body['title'].trim().slice(0, 80) : '';
+    if (!t) return c.json({ error: 'title cannot be empty' }, 400);
+    patch.title = t;
+  }
+  if ('description' in body) {
+    const d = body['description'];
+    if (d !== null && typeof d !== 'string') return c.json({ error: 'description must be text or null' }, 400);
+    patch.description = typeof d === 'string' && d.trim() ? d.trim().slice(0, 500) : null;
+  }
+  if ('image' in body) {
+    const i = body['image'];
+    // Only a picture uploaded here (an avatar blob): never an arbitrary URL that would make every member's browser
+    // fetch from somewhere else.
+    if (i !== null && !(typeof i === 'string' && AVATAR_URL.test(i))) return c.json({ error: 'image must be an uploaded picture URL or null' }, 400);
+    patch.image = i as string | null;
+  }
+  await repo.updateGroupInfo(id, patch);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
+});
+
+/** Group permissions: who sends, who edits the info, whether joining by link needs approval. Admins only. */
+chatModule.patch('/conversations/:id/permissions', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  const meta = await repo.groupMeta(id);
+  if (!meta || !(await repo.isMember(id, me.id))) return c.json({ error: 'not found' }, 404);
+  if (!canManage(await repo.memberRole(id, me.id))) return c.json({ error: 'only admins can change the permissions' }, 403);
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const patch: GroupPermissionsPatch = {};
+  for (const k of ['onlyAdminsSend', 'onlyAdminsEdit', 'joinApproval'] as const) {
+    if (k in body) {
+      if (typeof body[k] !== 'boolean') return c.json({ error: `${k} must be a boolean` }, 400);
+      patch[k] = body[k] as boolean;
+    }
+  }
+  if (meta.broadcast && patch.onlyAdminsSend === false) return c.json({ error: 'a channel is always only-admins-send' }, 400);
+  await repo.updateGroupPermissions(id, patch);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
+});
+
+/** The owner makes someone an admin, or a plain member again. */
+chatModule.post('/conversations/:id/members/:userId/role', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const body = (await c.req.json().catch(() => ({}))) as { role?: unknown };
+  if (body.role !== 'admin' && body.role !== 'member') return c.json({ error: 'role must be admin or member' }, 400);
+  if (!(await getChatRepo().setMemberRole(id, me.id, c.req.param('userId'), body.role))) return c.json({ error: 'only the owner can change roles' }, 403);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
+});
+
+/** The owner hands the group to another member (and becomes an admin), e.g. before leaving. */
+chatModule.post('/conversations/:id/owner', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const body = (await c.req.json().catch(() => ({}))) as { userId?: unknown };
+  if (typeof body.userId !== 'string') return c.json({ error: 'userId required' }, 400);
+  if (!(await getChatRepo().transferOwnership(id, me.id, body.userId))) return c.json({ error: 'only the owner can hand over the group, to a member' }, 403);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
+});
+
+// ── Invite links ─────────────────────────────────────────────────────────────
+// A link puts the person on a waiting list; an admin's client then adds them (roster + MLS). Without approval that
+// happens as soon as any admin is online; with approval an admin chooses. MLS needs an existing member to bring
+// someone in, so a link never adds anyone by itself.
+
+/** Create (or replace) the group's invite link. Admins only. */
+chatModule.post('/conversations/:id/invite', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  if (!(await repo.groupMeta(id)) || !canManage(await repo.memberRole(id, me.id))) return c.json({ error: 'only admins can make invite links' }, 403);
+  const code = await repo.createInvite(id, me.id);
+  await notifyConversationChanged(id);
+  return c.json({ code }, 201);
+});
+
+chatModule.delete('/conversations/:id/invite', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  if (!canManage(await repo.memberRole(id, me.id))) return c.json({ error: 'only admins can revoke invite links' }, 403);
+  await repo.revokeInvites(id);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
+});
+
+const INVITE_CODE = /^[A-Za-z0-9_-]{16,64}$/;
+
+/** What a link opens, before joining: name, description, picture, size. Any signed-in user with the code. */
+chatModule.get('/invites/:code', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const code = c.req.param('code');
+  const repo = getChatRepo();
+  const id = INVITE_CODE.test(code) ? await repo.conversationForInvite(code) : null;
+  const meta = id ? await repo.groupMeta(id) : null;
+  if (!id || !meta) return c.json({ error: 'This invite link is not valid any more.' }, 404);
+  const preview: InvitePreview = {
+    conversationId: id,
+    title: meta.title ?? 'Group',
+    description: meta.description,
+    image: meta.image,
+    memberCount: meta.memberCount,
+    broadcast: meta.broadcast,
+    joinApproval: meta.joinApproval,
+    alreadyMember: await repo.isMember(id, me.id),
+  };
+  return c.json({ invite: preview });
+});
+
+/** Ask to join through a link. The admins' clients are told; one of them adds the person. */
+chatModule.post('/invites/:code/join', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const code = c.req.param('code');
+  const repo = getChatRepo();
+  const id = INVITE_CODE.test(code) ? await repo.conversationForInvite(code) : null;
+  const meta = id ? await repo.groupMeta(id) : null;
+  if (!id || !meta) return c.json({ error: 'This invite link is not valid any more.' }, 404);
+  if (await repo.isMember(id, me.id)) return c.json({ conversationId: id, joined: true });
+  if (meta.memberCount >= MAX_GROUP_MEMBERS) return c.json({ error: 'This group is full.' }, 409);
+  await repo.addJoinRequest(id, me.id);
+  await notifyConversationChanged(id);
+  return c.json({ conversationId: id, requested: true, approval: meta.joinApproval }, 202);
+});
+
+/** Decline a join request (admins), or withdraw my own. */
+chatModule.delete('/conversations/:id/join-requests/:userId', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const target = c.req.param('userId');
+  const repo = getChatRepo();
+  if (target !== me.id && !canManage(await repo.memberRole(id, me.id))) return c.json({ error: 'only admins can decline join requests' }, 403);
+  if (!(await repo.removeJoinRequest(id, target))) return c.json({ error: 'not found' }, 404);
+  await notifyConversationChanged(id);
+  return c.json({ ok: true });
 });
 
 // ── Blocking ─────────────────────────────────────────────────────────────────

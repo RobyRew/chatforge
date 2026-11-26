@@ -26,6 +26,7 @@ import {
 import {
   encodeContent,
   encodeEdit,
+  encodeEvent,
   encodeLocUpdate,
   encodePin,
   encodePollClose,
@@ -37,6 +38,7 @@ import {
   parsePayload,
   type ContactSpec,
   type ContentInput,
+  type GroupEventName,
   type PollSpec,
   type ReplyRef,
 } from './chatPayload';
@@ -93,6 +95,23 @@ export interface ChatState {
   blocked: string[];
   /** My account-wide chat privacy (the server enforces it too). */
   privacy: PrivacySettings;
+}
+
+/** A member's role in a group (owner, admin, member); `member` for DMs and anyone unknown. */
+export function roleOf(c: ConversationSummary | undefined, userId: string, myId: string | null): 'owner' | 'admin' | 'member' {
+  if (!c?.group) return 'member';
+  if (userId === myId) return c.group.myRole;
+  return c.group.roles[userId] ?? 'member';
+}
+
+/** Whether I may manage a group (add, remove, edit when restricted, invite links). */
+export function canManageGroup(c: ConversationSummary | undefined): boolean {
+  return c?.group?.myRole === 'owner' || c?.group?.myRole === 'admin';
+}
+
+/** Whether I may send messages here (announcement mode keeps plain members to reactions and votes). */
+export function canSend(c: ConversationSummary | undefined): boolean {
+  return !c?.group?.onlyAdminsSend || canManageGroup(c);
 }
 
 /** Whether notifications for a conversation are off right now. */
@@ -229,6 +248,8 @@ class ChatClient {
   private waiters = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   /** The last outbox `createdAt` handed out (see stamp). */
   private lastStamp = 0;
+  /** Join requests this client is adding right now (`conversation:user`), so a refresh does not add them twice. */
+  private joining = new Set<string>();
   /** Delivery receipts waiting to go out, per conversation (the highest seq), sent together shortly after. */
   private recvQueue = new Map<string, number>();
   private recvTimer: ReturnType<typeof setTimeout> | null = null;
@@ -378,6 +399,33 @@ class ChatClient {
     for (const c of conversations) if (!this.state.local[c.id]) await this.loadLocal(c.id);
     if (this.ws?.readyState === WebSocket.OPEN) {
       for (const c of conversations) this.wsSend({ t: 'sub', conversationId: c.id });
+    }
+    void this.processJoinRequests();
+  }
+
+  /**
+   * People who asked to join by link, in groups I manage that do not need approval: add them now. Only a member can
+   * bring someone into the MLS group, so this runs on whichever admin's client sees the request first. The roster add
+   * comes first and acts as the lock: if another admin got there before, it fails and this client does nothing more.
+   */
+  private async processJoinRequests(): Promise<void> {
+    for (const c of this.state.conversations) {
+      if (!c.group || !canManageGroup(c) || c.group.joinApproval) continue;
+      for (const p of c.group.joinRequests ?? []) await this.addRequested(c.id, p.id).catch(() => undefined);
+    }
+  }
+
+  /** Add someone who asked to join by link: the roster, then the MLS add (Welcome + commit), then a notice. */
+  async addRequested(conversationId: string, userId: string): Promise<void> {
+    const key = `${conversationId}:${userId}`;
+    if (this.joining.has(key)) return;
+    this.joining.add(key);
+    try {
+      await api.chat.addRequested(conversationId, userId);
+      await this.mlsAddMember(conversationId, userId);
+      await this.groupEvent(conversationId, 'join', userId);
+    } finally {
+      this.joining.delete(key);
     }
   }
 
@@ -576,6 +624,9 @@ class ChatClient {
   /** Act on one decrypted payload from someone else. Returns the notification it deserves, if any. */
   private async applyInbound(conversationId: string, m: ChatMessageDTO, plaintext: string): Promise<Latest | null> {
     const payload = parsePayload(plaintext);
+    const convNow = this.state.conversations.find((c) => c.id === conversationId);
+    // Announcement mode: content from a plain member is dropped here too (the server only checks a client-set flag).
+    if (isContent(payload) && convNow?.group?.onlyAdminsSend && roleOf(convNow, m.senderId, this.myId) === 'member') return null;
     if (isContent(payload)) {
       const body: MessageBody = pickBody({
         text: payload.text,
@@ -594,7 +645,8 @@ class ChatClient {
       const conv = this.state.conversations.find((c) => c.id === conversationId);
       const peer = conv?.peers.find((p) => p.id === m.senderId);
       const who = peer?.name || peer?.email || 'Someone';
-      const mentioned = !!this.me && !!payload.mentions?.includes(this.me.id);
+      // @all counts only from an admin, as Discord's @everyone does.
+      const mentioned = !!this.me && (!!payload.mentions?.includes(this.me.id) || (!!payload.mentions?.includes('*') && roleOf(conv, m.senderId, this.myId) !== 'member'));
       // A muted conversation stays quiet, except when it mentions me.
       if (isMuted(conv) && !mentioned) return null;
       const title = conv?.kind === 'group' ? `${who} · ${conv.title ?? 'Group'}` : who;
@@ -627,6 +679,14 @@ class ChatClient {
         break;
       case 'timer':
         await this.addNotice(conversationId, m.seq, m.senderId, payload.ts, { kind: 'timer', seconds: payload.seconds });
+        break;
+      case 'event':
+        await this.addNotice(conversationId, m.seq, m.senderId, payload.ts, {
+          kind: 'event',
+          event: payload.event,
+          ...(payload.target ? { target: payload.target } : {}),
+          ...(payload.value ? { value: payload.value } : {}),
+        });
         break;
       case 'viewed':
         this.updateMessage(conversationId, payload.targetSeq, (t) =>
@@ -675,10 +735,10 @@ class ChatClient {
    * same ordered `seq` stream as everything else — a member who processed message N has, by
    * construction, already processed every commit before it.
    */
-  async newGroup(title: string, handles: string[]): Promise<string | null> {
+  async newGroup(title: string, handles: string[], opts: { broadcast?: boolean; description?: string } = {}): Promise<string | null> {
     const cleaned = handles.map((h) => h.trim().replace(/^@/, '').toLowerCase()).filter(Boolean);
-    if (!title.trim() || !cleaned.length) return null;
-    const { conversationId, memberIds } = await api.chat.createGroup(title.trim(), cleaned);
+    if (!title.trim()) return null;
+    const { conversationId, memberIds } = await api.chat.createGroup(title.trim(), cleaned, opts);
     await chatWorker.createGroup(conversationId);
     for (const userId of memberIds) {
       await this.mlsAddMember(conversationId, userId);
@@ -719,10 +779,62 @@ class ChatClient {
     }
   }
 
-  /** Add someone to an existing group (owner only — the server enforces it). */
+  /** Add someone to an existing group (owner or admin — the server enforces it). */
   async addGroupMember(conversationId: string, handle: string): Promise<void> {
     const { userId } = await api.chat.addMember(conversationId, handle);
     await this.mlsAddMember(conversationId, userId);
+    await this.groupEvent(conversationId, 'add', userId);
+    await this.refreshConversations();
+  }
+
+  /** Announce a group change to the members, as an encrypted notice in the timeline. */
+  private async groupEvent(conversationId: string, event: GroupEventName, target?: string, value?: string): Promise<void> {
+    await this.sendControl(conversationId, encodeEvent(event, target, value), 'control', {
+      kind: 'event',
+      event,
+      ...(target ? { target } : {}),
+      ...(value ? { value } : {}),
+    });
+  }
+
+  async updateGroupInfo(conversationId: string, info: { title?: string; description?: string | null; image?: string | null }): Promise<void> {
+    await api.chat.updateGroup(conversationId, info);
+    await this.refreshConversations();
+    if (info.title !== undefined) await this.groupEvent(conversationId, 'title', undefined, info.title);
+    else await this.groupEvent(conversationId, 'info');
+  }
+
+  async setGroupPermissions(conversationId: string, p: { onlyAdminsSend?: boolean; onlyAdminsEdit?: boolean; joinApproval?: boolean }): Promise<void> {
+    await api.chat.setGroupPermissions(conversationId, p);
+    await this.refreshConversations();
+    if (p.onlyAdminsSend !== undefined) await this.groupEvent(conversationId, 'perm', undefined, p.onlyAdminsSend ? 'only-admins-send' : 'everyone-sends');
+  }
+
+  async setRole(conversationId: string, userId: string, role: 'admin' | 'member'): Promise<void> {
+    await api.chat.setRole(conversationId, userId, role);
+    await this.refreshConversations();
+    await this.groupEvent(conversationId, role === 'admin' ? 'promote' : 'demote', userId);
+  }
+
+  async transferOwnership(conversationId: string, userId: string): Promise<void> {
+    await api.chat.transferOwnership(conversationId, userId);
+    await this.refreshConversations();
+    await this.groupEvent(conversationId, 'owner', userId);
+  }
+
+  async createInvite(conversationId: string): Promise<string> {
+    const { code } = await api.chat.createInvite(conversationId);
+    await this.refreshConversations();
+    return code;
+  }
+
+  async revokeInvite(conversationId: string): Promise<void> {
+    await api.chat.revokeInvite(conversationId);
+    await this.refreshConversations();
+  }
+
+  async declineJoin(conversationId: string, userId: string): Promise<void> {
+    await api.chat.declineJoin(conversationId, userId);
     await this.refreshConversations();
   }
 
@@ -755,11 +867,21 @@ class ChatClient {
     }
     await api.chat.removeMember(conversationId, userId);
     await this.refreshConversations();
+    await this.groupEvent(conversationId, 'remove', userId);
   }
 
-  /** Leave a group (anyone but the owner). */
+  /** Leave a group (anyone but the owner). The goodbye notice goes out first, while I can still send. */
   async leaveGroup(conversationId: string): Promise<void> {
     if (!this.me) return;
+    const clientId = crypto.randomUUID();
+    const stored = new Promise<void>((resolve, reject) => this.waiters.set(clientId, { resolve, reject }));
+    try {
+      const { ciphertext } = await chatWorker.encrypt(conversationId, encodeEvent('leave'));
+      await this.enqueue({ clientId, conversationId, ciphertext, kind: 'control', createdAt: Date.now(), attempts: 0, notice: { kind: 'event', event: 'leave' } });
+      await Promise.race([stored, new Promise((r) => setTimeout(r, 5000))]);
+    } catch {
+      /* leaving goes ahead without the notice */
+    }
     await api.chat.removeMember(conversationId, this.me.id);
     // Nothing still queued for it can be delivered any more.
     for (const e of this.outbox.filter((x) => x.conversationId === conversationId)) await this.dropQueued(e.clientId);
@@ -794,6 +916,10 @@ class ChatClient {
     const people = [...(conv?.peers ?? []).map((p) => ({ id: p.id, username: this.state.profiles[p.id]?.username ?? p.username })), ...(this.me ? [{ id: this.me.id, username: this.me.username }] : [])];
     const ids = new Set<string>();
     for (const h of handles) {
+      if (h === 'all' && conv?.group && canManageGroup(conv)) {
+        ids.add('*');
+        continue;
+      }
       const hit = people.find((p) => p.username?.toLowerCase() === h);
       if (hit) ids.add(hit.id);
     }
@@ -1169,6 +1295,13 @@ class ChatClient {
     if (list) this.setMessages(conversationId, list.filter((m) => m.seq !== seq));
   }
 
+  /** Ask to join a group by its invite link. The group appears once an admin's client has added me. */
+  async joinInvite(code: string): Promise<{ conversationId: string; joined?: boolean; requested?: boolean; approval?: boolean }> {
+    const res = await api.chat.joinInvite(code);
+    if (res.joined) await this.refreshConversations();
+    return res;
+  }
+
   // ── drafts, typing, receipts ──
 
   /** Keep what is typed in the composer; written to IndexedDB shortly after, without re-rendering. */
@@ -1351,6 +1484,8 @@ class ChatClient {
       ciphertext: entry.ciphertext,
       clientId: entry.clientId,
       ...(entry.blobIds?.length ? { blobIds: entry.blobIds } : {}),
+      // Everything but a message is a control frame, which members may send even in announcement mode.
+      ...(entry.kind !== 'message' ? { control: true } : {}),
     };
     ws.send(JSON.stringify(frame));
   }

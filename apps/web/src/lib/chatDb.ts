@@ -31,7 +31,13 @@ export interface StoredBundle {
 }
 
 /** A timeline notice: something that happened in the conversation rather than a message someone wrote. */
-export type ServiceNotice = { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string } | { kind: 'timer'; seconds: number | null };
+/** Something that changed in a group, announced by the member who did it (an encrypted `event` frame). */
+export type GroupEvent = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demote' | 'owner' | 'title' | 'info' | 'perm';
+
+export type ServiceNotice =
+  | { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string }
+  | { kind: 'timer'; seconds: number | null }
+  | { kind: 'event'; event: GroupEvent; target?: string; value?: string };
 
 /**
  * What a message carries, shared by the local cache (`StoredMessage`) and the UI (`UiMessage` in chatClient), so a

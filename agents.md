@@ -872,6 +872,40 @@ from a stranger shares no receipts or presence until answered; tests that relied
 DM now accept it first.
 **Status:** Accepted.
 
+## ADR-0040 — Groups and channels: admins, info, permissions, invite links (2026-11-26) · Accepted
+
+**Amends** ADR-0027 (one owner who alone adds and removes).
+**Context:** groups had one owner and nothing else: no admins, no description or picture, no way to restrict who
+posts, no channels, no invite links. Telegram, WhatsApp, Signal and Discord all have these.
+**Decision:**
+- **Roles** (migration `0016`): `chat_members.role` = owner (exactly one, backfilled from `created_by`), admin or
+  member. The owner promotes/demotes admins and transfers ownership (`created_by` follows, so older code paths
+  agree); owner and admins add people and remove plain members; only the owner removes admins; the owner cannot
+  leave without handing over. Enforced in both repositories.
+- **Group info**: `description`, `image` (only an uploaded avatar URL, `/api/blobs/<uuid>`, so members' browsers never
+  fetch an arbitrary URL), title. `only_admins_edit` (default on) decides who may change them.
+- **Announcement mode** (`only_admins_send`) and **channels** (`broadcast`, always only-admins-send). The gateway
+  refuses a non-admin's `send` unless it carries `control: true` (reactions, votes, edits, pins, receipts' kin);
+  clients mark every non-message frame that way. Since the flag is the client's word, receiving clients also drop
+  content payloads from plain members in such groups.
+- **Invite links** (`chat_invites`, one active link per group, 128 random bits as 22 base64url characters; a new
+  link revokes the old) and **join requests** (`chat_join_requests`). A link never adds anyone by itself: MLS needs a
+  member to commit the add, so any admin's client turns a request into membership — automatically on its next list
+  refresh when the group does not require approval (`join_approval`), or when an admin approves. The roster add
+  goes first and acts as the lock between two admins processing the same request. The add route takes a `userId`
+  only when that person has a pending request, and then skips their group-add policy (joining was their choice).
+  A joiner sees what is sent after they join, not earlier history (MLS forward secrecy).
+- **Groups may start empty** (fill them by link) and hold up to 200 members (was 50).
+- **Timeline events**: an encrypted `event` control frame from whoever made the change (add, join, remove, leave,
+  promote, demote, owner, title, info, perm). Leaving sends it first and waits up to 5 s for it to be stored.
+- **@all**: an admin's `@all` puts `*` in `mentions`; receivers treat it as mentioning them only when the sender is an
+  admin.
+- **Disappearing-message timers** in groups: any admin (was the owner).
+
+**Consequences:** someone joining by link with approval off waits until an admin's client is online. Group metadata
+(roles, info, permissions, codes, requests) is server-visible; the "what the server can see" table lists it.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -936,4 +970,5 @@ against (2026-06-01):
 - [x] **Messaging core (ADR-0037)** — local dev server on PGlite + SQL tests (found and fixed `createDm` returning a shared group); edits with history, formatting, forwarding, pins with timeline notices, stars, local search (per chat and global), @mentions with suggestions, per-member delivery and read positions (migration `0014`), unread badges + "New messages" divider + tab-title count, drafts, any-emoji reactions; web unit tests.
 - [x] **Media and cards (ADR-0038)** — voice notes with waveform and speed, inline video/audio, a photo/video viewer, shared media/files/voice/links per chat, photo downscaling with blurred previews, view once, polls and quizzes, static and live location without map tiles, contact cards; `Permissions-Policy` and CSP `media-src` fixed for them.
 - [x] **Chat management and privacy (ADR-0039)** — mute/archive/pin/mark unread per member, chat filters, server-enforced disappearing messages with an expiry sweeper, silent one-way blocking, message requests, privacy settings (presence visibility, group-add policy, read receipts, typing), reports with attached evidence and an admin Reports tab (`reports:review`); migration `0015`.
-- [ ] Roadmap next: group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **Groups and channels (ADR-0040)** — owner/admin/member roles with transfer, group description and picture, only-admins-send and only-admins-edit, channels, invite links with optional approval and join requests added by an admin's client, membership events in the timeline, @all, 200 members; migration `0016`.
+- [ ] Roadmap next: calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

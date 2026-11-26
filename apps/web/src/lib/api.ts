@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, InvitePreview, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Same-origin by default; only set VITE_API_URL when the SPA is served from another host. */
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? '';
@@ -179,10 +179,24 @@ export const api = {
     claimKeyPackage: (target: { userId?: string; email?: string; username?: string }): Promise<{ userId: string; keyPackage: string }> =>
       post('/api/chat/keypackages/claim', target),
 
-    createGroup: (title: string, members: string[]): Promise<{ conversationId: string; memberIds: string[] }> =>
-      post('/api/chat/groups', { title, members }),
+    createGroup: (title: string, members: string[], opts: { broadcast?: boolean; description?: string } = {}): Promise<{ conversationId: string; memberIds: string[] }> =>
+      post('/api/chat/groups', { title, members, ...opts }),
     addMember: (conversationId: string, handle: string): Promise<{ userId: string }> =>
       post(`/api/chat/conversations/${conversationId}/members`, { handle }),
+    /** Add someone who asked to join by link (admins). */
+    addRequested: (conversationId: string, userId: string): Promise<{ userId: string }> => post(`/api/chat/conversations/${conversationId}/members`, { userId }),
+    updateGroup: (conversationId: string, info: { title?: string; description?: string | null; image?: string | null }): Promise<{ ok: boolean }> =>
+      patch(`/api/chat/conversations/${conversationId}`, info),
+    setGroupPermissions: (conversationId: string, p: { onlyAdminsSend?: boolean; onlyAdminsEdit?: boolean; joinApproval?: boolean }): Promise<{ ok: boolean }> =>
+      patch(`/api/chat/conversations/${conversationId}/permissions`, p),
+    setRole: (conversationId: string, userId: string, role: 'admin' | 'member'): Promise<{ ok: boolean }> =>
+      post(`/api/chat/conversations/${conversationId}/members/${encodeURIComponent(userId)}/role`, { role }),
+    transferOwnership: (conversationId: string, userId: string): Promise<{ ok: boolean }> => post(`/api/chat/conversations/${conversationId}/owner`, { userId }),
+    createInvite: (conversationId: string): Promise<{ code: string }> => post(`/api/chat/conversations/${conversationId}/invite`),
+    revokeInvite: (conversationId: string): Promise<{ ok: boolean }> => del(`/api/chat/conversations/${conversationId}/invite`),
+    invitePreview: (code: string): Promise<InvitePreview> => get<{ invite: InvitePreview }>(`/api/chat/invites/${encodeURIComponent(code)}`).then((r) => r.invite),
+    joinInvite: (code: string): Promise<{ conversationId: string; joined?: boolean; requested?: boolean; approval?: boolean }> => post(`/api/chat/invites/${encodeURIComponent(code)}/join`),
+    declineJoin: (conversationId: string, userId: string): Promise<{ ok: boolean }> => del(`/api/chat/conversations/${conversationId}/join-requests/${encodeURIComponent(userId)}`),
     removeMember: (conversationId: string, userId: string): Promise<{ ok: boolean }> =>
       del(`/api/chat/conversations/${conversationId}/members/${userId}`),
 

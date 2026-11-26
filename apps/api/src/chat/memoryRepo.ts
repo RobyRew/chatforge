@@ -1,15 +1,29 @@
 import {
   DEFAULT_PRIVACY,
+  MAX_GROUP_MEMBERS,
   type BlockedUserDTO,
   type ChatMessageDTO,
   type ContactDTO,
+  type ConversationPeer,
   type ConversationSummary,
+  type GroupRole,
   type PrivacySettings,
   type ReportDTO,
   type WelcomeDTO,
 } from '@chatforge/types';
 import { stores } from '../stores';
-import { sortByActivity, type ChatRepo, type ListMessagesOptions, type MemberSettingsPatch, type NewReport } from './repo';
+import {
+  canManage,
+  inviteCode,
+  sortByActivity,
+  type ChatRepo,
+  type GroupInfoPatch,
+  type GroupMeta,
+  type GroupPermissionsPatch,
+  type ListMessagesOptions,
+  type MemberSettingsPatch,
+  type NewReport,
+} from './repo';
 
 interface MemberView {
   mutedUntil: number | null;
@@ -21,7 +35,27 @@ interface MemberView {
 
 /** In-memory ChatRepo for tests/dev — lets the WS transport run in-process without Postgres. */
 export class MemoryChatRepo implements ChatRepo {
-  private convs = new Map<string, { id: string; members: string[]; kind: 'dm' | 'group'; title?: string; createdBy?: string; createdAt: number; ttl?: number | null }>();
+  private convs = new Map<
+    string,
+    {
+      id: string;
+      members: string[];
+      kind: 'dm' | 'group';
+      title?: string;
+      createdBy?: string;
+      createdAt: number;
+      ttl?: number | null;
+      description?: string | null;
+      image?: string | null;
+      onlyAdminsSend?: boolean;
+      onlyAdminsEdit?: boolean;
+      broadcast?: boolean;
+      joinApproval?: boolean;
+    }
+  >();
+  private roles = new Map<string, GroupRole>(); // `${conv}:${user}` for groups
+  private invites = new Map<string, { conversationId: string; revoked: boolean }>();
+  private joinRequests = new Map<string, Map<string, number>>(); // conv -> user -> at
   private views = new Map<string, MemberView>(); // `${conv}:${user}`
   private blocks = new Map<string, Map<string, number>>(); // blocker -> blocked -> at
   private privacy = new Map<string, PrivacySettings>();
@@ -91,6 +125,26 @@ export class MemoryChatRepo implements ChatRepo {
             const v = this.view(conv.id, userId);
             return { mutedUntil: v.mutedUntil, archived: v.archived, pinned: v.pinnedAt !== null, markedUnread: v.markedUnread, accepted: v.accepted };
           })(),
+          ...(conv.kind === 'group'
+            ? {
+                group: (() => {
+                  const myRole = this.roles.get(this.key(conv.id, userId)) ?? 'member';
+                  const manage = canManage(myRole);
+                  const code = [...this.invites.entries()].find(([, i]) => i.conversationId === conv.id && !i.revoked)?.[0] ?? null;
+                  return {
+                    description: conv.description ?? null,
+                    image: conv.image ?? null,
+                    onlyAdminsSend: !!conv.onlyAdminsSend || !!conv.broadcast,
+                    onlyAdminsEdit: conv.onlyAdminsEdit ?? true,
+                    broadcast: !!conv.broadcast,
+                    joinApproval: !!conv.joinApproval,
+                    myRole,
+                    roles: Object.fromEntries(others.map((id) => [id, this.roles.get(this.key(conv.id, id)) ?? 'member'] as const).filter(([, r]) => r !== 'member')),
+                    ...(manage ? { inviteCode: code, joinRequests: [...(this.joinRequests.get(conv.id)?.keys() ?? [])].map((id) => ({ id, email: stores.users.get(id)?.email ?? id })) } : {}),
+                  };
+                })(),
+              }
+            : {}),
         });
       }
     }
@@ -210,38 +264,133 @@ export class MemoryChatRepo implements ChatRepo {
     this.welcomes = this.welcomes.filter((w) => !(w.id === id && w.recipientId === recipientId));
   }
 
-  async createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }> {
+  async createGroup(creator: string, title: string, memberIds: string[], opts: { broadcast?: boolean; description?: string | null } = {}): Promise<{ id: string }> {
     const id = crypto.randomUUID();
     const members = [...new Set([creator, ...memberIds])];
-    this.convs.set(id, { id, members, kind: 'group', title, createdBy: creator, createdAt: Date.now() });
+    this.convs.set(id, { id, members, kind: 'group', title, createdBy: creator, createdAt: Date.now(), broadcast: !!opts.broadcast, onlyAdminsSend: !!opts.broadcast, description: opts.description ?? null });
+    this.roles.set(this.key(id, creator), 'owner');
     for (const m of members) this.lastRead.set(this.key(id, m), 0);
     this.msgs.set(id, []);
     this.seq.set(id, 0);
     return { id };
   }
 
-  private isGroupOwner(conversationId: string, actorId: string): boolean {
-    const c = this.convs.get(conversationId);
-    return c?.kind === 'group' && c.createdBy === actorId;
+  async memberRole(conversationId: string, userId: string): Promise<GroupRole | null> {
+    if (!(await this.isMember(conversationId, userId))) return null;
+    return this.roles.get(this.key(conversationId, userId)) ?? 'member';
   }
 
   async addGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean> {
-    if (!this.isGroupOwner(conversationId, actorId)) return false;
-    const c = this.convs.get(conversationId)!;
-    if (c.members.includes(userId)) return false;
+    const c = this.convs.get(conversationId);
+    if (c?.kind !== 'group' || !canManage(await this.memberRole(conversationId, actorId))) return false;
+    if (c.members.includes(userId) || c.members.length >= MAX_GROUP_MEMBERS) return false;
     c.members.push(userId);
     this.lastRead.set(this.key(conversationId, userId), 0);
     return true;
   }
 
   async removeGroupMember(conversationId: string, actorId: string, userId: string): Promise<boolean> {
-    const owner = this.isGroupOwner(conversationId, actorId);
-    if (actorId !== userId && !owner) return false;
-    if (actorId === userId && owner) return false; // the owner leaving would orphan the group
     const c = this.convs.get(conversationId);
-    if (!c || !c.members.includes(userId)) return false;
+    if (c?.kind !== 'group') return false;
+    const actor = await this.memberRole(conversationId, actorId);
+    const target = await this.memberRole(conversationId, userId);
+    if (!actor || !target) return false;
+    if (actorId === userId) {
+      if (actor === 'owner') return false; // the owner hands the group over first
+    } else if (!(actor === 'owner' || (actor === 'admin' && target === 'member'))) {
+      return false;
+    }
     c.members = c.members.filter((m) => m !== userId);
+    this.roles.delete(this.key(conversationId, userId));
     return true;
+  }
+
+  async setMemberRole(conversationId: string, actorId: string, userId: string, role: 'admin' | 'member'): Promise<boolean> {
+    if ((await this.memberRole(conversationId, actorId)) !== 'owner' || actorId === userId) return false;
+    const target = await this.memberRole(conversationId, userId);
+    if (!target || target === 'owner') return false;
+    this.roles.set(this.key(conversationId, userId), role);
+    return true;
+  }
+
+  async transferOwnership(conversationId: string, actorId: string, userId: string): Promise<boolean> {
+    if ((await this.memberRole(conversationId, actorId)) !== 'owner' || actorId === userId || !(await this.memberRole(conversationId, userId))) return false;
+    this.roles.set(this.key(conversationId, actorId), 'admin');
+    this.roles.set(this.key(conversationId, userId), 'owner');
+    this.convs.get(conversationId)!.createdBy = userId;
+    return true;
+  }
+
+  async groupMeta(conversationId: string): Promise<GroupMeta | null> {
+    const c = this.convs.get(conversationId);
+    if (c?.kind !== 'group') return null;
+    return {
+      title: c.title ?? null,
+      description: c.description ?? null,
+      image: c.image ?? null,
+      onlyAdminsSend: !!c.onlyAdminsSend || !!c.broadcast,
+      onlyAdminsEdit: c.onlyAdminsEdit ?? true,
+      broadcast: !!c.broadcast,
+      joinApproval: !!c.joinApproval,
+      memberCount: c.members.length,
+    };
+  }
+
+  async updateGroupInfo(conversationId: string, patch: GroupInfoPatch): Promise<void> {
+    const c = this.convs.get(conversationId);
+    if (!c) return;
+    if (patch.title !== undefined) c.title = patch.title;
+    if (patch.description !== undefined) c.description = patch.description;
+    if (patch.image !== undefined) c.image = patch.image;
+  }
+
+  async updateGroupPermissions(conversationId: string, patch: GroupPermissionsPatch): Promise<void> {
+    const c = this.convs.get(conversationId);
+    if (!c) return;
+    if (patch.onlyAdminsSend !== undefined) c.onlyAdminsSend = patch.onlyAdminsSend;
+    if (patch.onlyAdminsEdit !== undefined) c.onlyAdminsEdit = patch.onlyAdminsEdit;
+    if (patch.joinApproval !== undefined) c.joinApproval = patch.joinApproval;
+  }
+
+  async createInvite(conversationId: string): Promise<string> {
+    await this.revokeInvites(conversationId);
+    const code = inviteCode();
+    this.invites.set(code, { conversationId, revoked: false });
+    return code;
+  }
+
+  async revokeInvites(conversationId: string): Promise<void> {
+    for (const i of this.invites.values()) if (i.conversationId === conversationId) i.revoked = true;
+  }
+
+  async activeInvite(conversationId: string): Promise<string | null> {
+    return [...this.invites.entries()].find(([, i]) => i.conversationId === conversationId && !i.revoked)?.[0] ?? null;
+  }
+
+  async conversationForInvite(code: string): Promise<string | null> {
+    const i = this.invites.get(code);
+    return i && !i.revoked ? i.conversationId : null;
+  }
+
+  async addJoinRequest(conversationId: string, userId: string): Promise<void> {
+    let m = this.joinRequests.get(conversationId);
+    if (!m) {
+      m = new Map();
+      this.joinRequests.set(conversationId, m);
+    }
+    if (!m.has(userId)) m.set(userId, Date.now());
+  }
+
+  async removeJoinRequest(conversationId: string, userId: string): Promise<boolean> {
+    return this.joinRequests.get(conversationId)?.delete(userId) ?? false;
+  }
+
+  async hasJoinRequest(conversationId: string, userId: string): Promise<boolean> {
+    return this.joinRequests.get(conversationId)?.has(userId) ?? false;
+  }
+
+  async listJoinRequests(conversationId: string): Promise<ConversationPeer[]> {
+    return [...(this.joinRequests.get(conversationId)?.keys() ?? [])].map((id) => ({ id, email: stores.users.get(id)?.email ?? id }));
   }
 
   private contacts = new Map<string, Map<string, { nickname: string | null; createdAt: number }>>(); // owner -> contact -> entry

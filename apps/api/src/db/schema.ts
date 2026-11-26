@@ -50,6 +50,18 @@ export const chatConversations = pgTable('chat_conversations', {
   createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
   /** Disappearing messages: seconds a message lives after it is stored; null = off. */
   messageTtl: integer('message_ttl'),
+  /** Groups: shown under the title. Plaintext profile data, like the title. */
+  description: text('description'),
+  /** Groups: picture URL (an avatar blob, plaintext like profile pictures). */
+  image: text('image'),
+  /** Groups: only admins send messages (announcement mode); members may still react and vote. */
+  onlyAdminsSend: boolean('only_admins_send').notNull().default(false),
+  /** Groups: only admins change the title, description and picture. */
+  onlyAdminsEdit: boolean('only_admins_edit').notNull().default(true),
+  /** Groups: a channel — shown as a broadcast to subscribers rather than a chat (always only-admins-send). */
+  broadcast: boolean('broadcast').notNull().default(false),
+  /** Groups: people joining by link wait for an admin to approve them. */
+  joinApproval: boolean('join_approval').notNull().default(false),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
@@ -78,6 +90,8 @@ export const chatMembers = pgTable(
      * they accept or reply, their receipts, typing and presence are not shared with the sender.
      */
     accepted: boolean('accepted').notNull().default(true),
+    /** Groups: 'owner' (exactly one), 'admin' or 'member'. DMs: 'member'. */
+    role: text('role').notNull().default('member'),
     joinedAt: timestamp('joined_at').notNull().defaultNow(),
   },
   (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),
@@ -106,6 +120,39 @@ export const chatMessages = pgTable(
     uqSeq: unique('chat_messages_conv_seq').on(t.conversationId, t.seq),
     byExpiry: index('chat_messages_expires_idx').on(t.expiresAt),
   }),
+);
+
+/** A group's invite link. One active link per group; rotating revokes the old one. */
+export const chatInvites = pgTable(
+  'chat_invites',
+  {
+    code: text('code').primaryKey(),
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => chatConversations.id, { onDelete: 'cascade' }),
+    createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+    revokedAt: timestamp('revoked_at'),
+  },
+  (t) => ({ byConversation: index('chat_invites_conversation_idx').on(t.conversationId) }),
+);
+
+/**
+ * Someone asked to join a group by its link. An admin's client turns it into membership: the server roster changes
+ * and the MLS add happens on that client, because only a member can bring someone into the MLS group.
+ */
+export const chatJoinRequests = pgTable(
+  'chat_join_requests',
+  {
+    conversationId: uuid('conversation_id')
+      .notNull()
+      .references(() => chatConversations.id, { onDelete: 'cascade' }),
+    userId: text('user_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),
 );
 
 /** One person blocked another. One-directional; the blocked person is not told. */

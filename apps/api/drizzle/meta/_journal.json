@@ -113,6 +113,13 @@
       "when": 1795712720778,
       "tag": "0015_chat_management",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1795713781455,
+      "tag": "0016_groups_admins_invites",
+      "breakpoints": true
     }
   ]
 }

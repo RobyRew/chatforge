@@ -4416,6 +4416,153 @@ body {
     flex: 1;
     min-width: 10rem;
   }
+
+  /* ============================================================ groups, channels, invites */
+
+  .cf-avatar--group.is-channel {
+    background: color-mix(in oklab, var(--cf-warn) 22%, var(--panel));
+    color: var(--cf-warn);
+  }
+  .cf-chipbtn .cf-badge {
+    min-width: 18px;
+    height: 18px;
+    font-size: 0.66rem;
+  }
+  .cf-gpanel {
+    display: grid;
+    gap: 1rem;
+  }
+  .cf-gpanel__head {
+    display: grid;
+    justify-items: center;
+    gap: 0.25rem;
+    text-align: center;
+  }
+  .cf-gpanel__pic {
+    position: relative;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: none;
+    cursor: pointer;
+  }
+  .cf-gpanel__pic:disabled {
+    cursor: default;
+  }
+  .cf-gpanel__picedit {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border: 2px solid var(--panel);
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .cf-gpanel__title {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    margin: 0.4rem 0 0;
+    font-size: 1.1rem;
+    font-weight: 800;
+  }
+  .cf-gpanel__desc {
+    margin: 0;
+    max-width: 32rem;
+    color: var(--ink-2);
+    font-size: 0.88rem;
+    white-space: pre-wrap;
+  }
+  .cf-gpanel__sub {
+    margin: 0;
+    color: var(--ink-3);
+    font-size: 0.82rem;
+  }
+  .cf-gpanel__edit {
+    width: 100%;
+    text-align: left;
+  }
+  .cf-gpanel__section {
+    display: grid;
+    gap: 0.55rem;
+  }
+  .cf-gpanel__section h3 {
+    margin: 0;
+    color: var(--ink-3);
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+  }
+  .cf-gpanel__foot {
+    display: flex;
+    justify-content: flex-start;
+  }
+  .cf-form__switch > span {
+    display: grid;
+  }
+  .cf-form__switch small {
+    color: var(--ink-3);
+    font-size: 0.76rem;
+    font-weight: 400;
+  }
+  .cf-invite {
+    display: grid;
+    gap: 0.45rem;
+  }
+  .cf-invite__link {
+    overflow: hidden;
+    padding: 0.45rem 0.6rem;
+    border-radius: 9px;
+    background: var(--rw-fill);
+    font: 0.8rem var(--g-mono);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cf-invite__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+  .cf-joincard {
+    display: grid;
+    justify-items: center;
+    gap: 0.6rem;
+    margin: clamp(1rem, 6vw, 3rem) auto;
+    padding: 1.75rem 1.25rem;
+    border: 1px solid var(--hair-soft);
+    border-radius: 20px;
+    background: var(--panel);
+    text-align: center;
+  }
+  .cf-joincard__title {
+    margin: 0.4rem 0 0;
+    font-size: 1.4rem;
+    font-weight: 800;
+    letter-spacing: -0.01em;
+  }
+  .cf-joincard__desc {
+    margin: 0;
+    max-width: 30rem;
+    color: var(--ink-2);
+    white-space: pre-wrap;
+  }
+  .cf-joincard__sub {
+    margin: 0 0 0.4rem;
+    color: var(--ink-3);
+    font-size: 0.86rem;
+  }
+  .cf-joincard__wait {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0;
+    color: var(--ink-2);
+  }
 }
 
 /* ============================================================ <chat-converter-app> host overrides

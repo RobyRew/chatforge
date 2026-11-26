@@ -10,12 +10,14 @@ import { sweepExpiredMessages } from '../src/chat/expiry';
 import { createChatGateway } from '../src/chat/gateway';
 import { MemoryChatRepo } from '../src/chat/memoryRepo';
 import { setChatRepo } from '../src/chat/repo';
+import { MemoryBlobRepo, setBlobRepo } from '../src/storage/blobRepo';
 import { stores } from '../src/stores';
 
 // Chat management and privacy (ADR-0039) over HTTP and the gateway, on the in-memory repositories.
 const repo = new MemoryChatRepo();
 setChatRepo(repo);
 setAdminRepo(new MemoryAdminRepo());
+setBlobRepo(new MemoryBlobRepo()); // the expiry sweeper reclaims attachments through it
 
 const A = 'u_owner'; // owner-token
 const B = 'u_user'; // user-token

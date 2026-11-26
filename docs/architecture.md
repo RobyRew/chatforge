@@ -189,9 +189,29 @@ leave a removed member cryptographically able to read anything they could still 
 Commits are relayed as ordinary messages, so they land in the same monotonic `seq` stream as
 everything else: a client that processed message N has already applied every commit before it.
 
-**One owner.** The creator is the only member who may add or remove, and cannot leave (that would
-orphan a group nobody can manage). Anyone else may leave. This is enforced in the repository layer —
-the route cannot skip it.
+**Roles: one owner, any number of admins** (`chat_members.role`). The owner promotes and demotes admins
+and can hand the group over (becoming an admin); the owner cannot leave without doing so, which would
+orphan the group. Owner and admins add people, remove plain members (only the owner removes admins), make
+invite links and change permissions. Anyone else may leave. This is enforced in the repository layer — the
+route cannot skip it.
+
+**Group info and permissions.** Title, description and picture (an avatar blob, plaintext like profile
+pictures) are editable by admins, or by everyone when the group allows it. *Only admins send* (announcement
+mode) lets plain members send control frames (reactions, votes) but not messages: the gateway refuses a
+`send` without `control: true`, and because that flag is the client's word, receiving clients drop content
+from plain members in such a group too. A **channel** is a group created with `broadcast`: always
+only-admins-send, shown with subscribers instead of members.
+
+**Invite links.** An admin creates a link (`chat_invites`, one active per group, 22 random URL-safe
+characters). Opening it shows the group's name, description, picture and size; joining puts the person on
+`chat_join_requests`. MLS needs an existing member to bring someone in, so a link never adds anyone by
+itself: an admin's client adds them (the roster first, which acts as the lock between two admins, then the
+MLS add) — automatically when the group does not ask for approval, by an admin's choice when it does. The
+joiner's group-add policy does not apply: they asked.
+
+**Timeline events.** Whoever changes a group announces it in an encrypted `event` frame (added, joined with
+the link, removed, left, promoted, demoted, new owner, renamed, info, permissions); the roster itself stays
+the server's.
 
 > A removed member keeps what they already received. That is forward secrecy behaving as designed:
 > MLS protects *future* messages after a re-key, not past ones already delivered.
@@ -236,6 +256,7 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Attachment filename + MIME type | **No** | Deliberately kept out of the DB — they're in the encrypted payload |
 | Vault (saved imported chats) | **Ciphertext only** | Device key or passphrase-derived key |
 | Who talks to whom, and when | **Yes** | Membership and `seq`/timestamps are needed to route and order |
+| Group roles, title, description, picture, permissions, invite codes, join requests | **Yes** | The server enforces roles and permissions and resolves invite links; group pictures are plaintext like profile pictures |
 | Attachment byte size | **Yes** | Needed to enforce the per-user quota |
 | What an attachment is (photo, video, voice note), its preview, length or waveform | **No** | Inside the encrypted payload, with its key and name |
 | Polls, votes, shared locations, contact cards | **No** | Encrypted payloads; a location is read by the browser and never sent to a map provider (no map tiles load) |

@@ -33,9 +33,11 @@ const req = async (path: string, method: string, body?: unknown, token?: string)
 const makeGroup = async (): Promise<string> => (await chat.createGroup('u_owner', 'Team', ['u_user'])).id;
 
 describe('groups — creation', () => {
-  it('rejects a group with no title or no members', async () => {
+  it('rejects a group with no title or malformed members, and allows one that starts empty (ADR-0040)', async () => {
     expect((await req('/api/chat/groups', 'POST', { members: ['@someone'] }, OWNER)).status).toBe(400);
-    expect((await req('/api/chat/groups', 'POST', { title: 'Team', members: [] }, OWNER)).status).toBe(400);
+    expect((await req('/api/chat/groups', 'POST', { title: 'Team', members: 'everyone' }, OWNER)).status).toBe(400);
+    // People can join later through an invite link.
+    expect((await req('/api/chat/groups', 'POST', { title: 'Team', members: [] }, OWNER)).status).toBe(201);
   });
 
   it('404s on a member handle that does not resolve, rather than creating a half-empty group', async () => {

@@ -130,4 +130,42 @@ describe('DrizzleChatRepo on PGlite', () => {
     expect(await repo.resolveReport(id, 'u-cid', 'dismissed', 'fine')).toBe(true);
     expect((await repo.listReports('dismissed')).find((r) => r.id === id)).toMatchObject({ status: 'dismissed', resolvedBy: 'u-cid', resolutionNote: 'fine' });
   });
+
+  it('keeps group roles, info, permissions, invites and join requests in SQL', async () => {
+    const { id } = await repo.createGroup('u-ana', 'Roles', ['u-ben', 'u-cid'], { description: 'd' });
+    expect(await repo.memberRole(id, 'u-ana')).toBe('owner');
+    expect(await repo.memberRole(id, 'u-ben')).toBe('member');
+    expect(await repo.setMemberRole(id, 'u-ben', 'u-cid', 'admin')).toBe(false);
+    expect(await repo.setMemberRole(id, 'u-ana', 'u-ben', 'admin')).toBe(true);
+    expect(await repo.addGroupMember(id, 'u-ben', 'u-dee')).toBe(true); // an admin adds
+    expect(await repo.removeGroupMember(id, 'u-ben', 'u-dee')).toBe(true); // and removes a member
+    expect(await repo.removeGroupMember(id, 'u-cid', 'u-ben')).toBe(false); // a member removes nobody else
+    expect(await repo.removeGroupMember(id, 'u-ana', 'u-ana')).toBe(false); // the owner does not leave
+
+    const summary = (await repo.listConversations('u-ana')).find((c) => c.id === id)!;
+    expect(summary.group).toMatchObject({ description: 'd', myRole: 'owner', roles: { 'u-ben': 'admin' }, inviteCode: null, joinRequests: [] });
+    expect((await repo.listConversations('u-cid')).find((c) => c.id === id)!.group).not.toHaveProperty('inviteCode');
+
+    expect(await repo.transferOwnership(id, 'u-ana', 'u-cid')).toBe(true);
+    expect(await repo.memberRole(id, 'u-cid')).toBe('owner');
+    expect(await repo.memberRole(id, 'u-ana')).toBe('admin');
+
+    await repo.updateGroupInfo(id, { title: 'Renamed', image: '/api/blobs/0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e' });
+    await repo.updateGroupPermissions(id, { onlyAdminsSend: true, joinApproval: true });
+    expect(await repo.groupMeta(id)).toMatchObject({ title: 'Renamed', onlyAdminsSend: true, joinApproval: true, memberCount: 3 });
+
+    const first = await repo.createInvite(id, 'u-cid');
+    const second = await repo.createInvite(id, 'u-cid');
+    expect(await repo.conversationForInvite(first)).toBeNull();
+    expect(await repo.conversationForInvite(second)).toBe(id);
+    expect(await repo.activeInvite(id)).toBe(second);
+    await repo.addJoinRequest(id, 'u-dee');
+    await repo.addJoinRequest(id, 'u-dee');
+    expect((await repo.listJoinRequests(id)).map((p) => p.id)).toEqual(['u-dee']);
+    expect((await repo.listConversations('u-cid')).find((c) => c.id === id)!.group!.joinRequests!.map((p) => p.id)).toEqual(['u-dee']);
+    expect(await repo.hasJoinRequest(id, 'u-dee')).toBe(true);
+    expect(await repo.removeJoinRequest(id, 'u-dee')).toBe(true);
+    await repo.revokeInvites(id);
+    expect(await repo.activeInvite(id)).toBeNull();
+  });
 });

@@ -25,6 +25,11 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
      * conversation scope are re-checked before anything is linked.
      */
     blobIds: z.array(z.string().uuid()).max(10).optional(),
+    /**
+     * A control frame (a reaction, a vote, an edit…), not a message. In an only-admins-send group members may still
+     * send these. The server cannot check it, so receiving clients drop content from non-admins there anyway.
+     */
+    control: z.boolean().optional(),
   }),
   z.object({ t: z.literal('delete'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('typing'), conversationId: convId }),
@@ -102,6 +107,44 @@ export interface ConversationSummary {
   messageTtl?: number | null;
   /** My own view of this conversation (other members never see it). */
   settings?: MemberSettings;
+  /** Groups only. */
+  group?: GroupInfo;
+}
+
+export type GroupRole = 'owner' | 'admin' | 'member';
+
+export interface GroupInfo {
+  description: string | null;
+  image: string | null;
+  /** Only admins send messages (announcement mode). */
+  onlyAdminsSend: boolean;
+  /** Only admins change the title, description and picture. */
+  onlyAdminsEdit: boolean;
+  /** A channel: a broadcast from its admins to subscribers. */
+  broadcast: boolean;
+  /** Joining by link waits for an admin's approval. */
+  joinApproval: boolean;
+  myRole: GroupRole;
+  /** Roles of the other members that are not plain members (owner, admins). */
+  roles: Record<string, GroupRole>;
+  /** The active invite code, for admins only. */
+  inviteCode?: string | null;
+  /** People waiting to join by link, for admins only. */
+  joinRequests?: ConversationPeer[];
+}
+
+export const MAX_GROUP_MEMBERS = 200;
+
+/** What an invite link shows before joining. */
+export interface InvitePreview {
+  conversationId: string;
+  title: string;
+  description: string | null;
+  image: string | null;
+  memberCount: number;
+  broadcast: boolean;
+  joinApproval: boolean;
+  alreadyMember: boolean;
 }
 
 export interface MemberSettings {

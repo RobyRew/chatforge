@@ -5,6 +5,7 @@ import { fold, searchMessages, type SearchHit } from '../../lib/chatSearch';
 import { contactLabel, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
 import { plainText } from '../../lib/markdown';
+import { noticeText } from '../../lib/notices';
 import { Icon } from '../../ui/Icon';
 import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
 import { conversationEntries } from './ChatActions';
@@ -28,7 +29,7 @@ function lastShown(state: ChatState, id: string): UiMessage | undefined {
 
 function preview(m: UiMessage): ReactNode {
   if (m.deleted) return <em>Message deleted</em>;
-  if (m.service) return <em>{m.service.kind === 'timer' ? (m.service.seconds ? 'Disappearing messages on' : 'Disappearing messages off') : m.service.unpin ? 'Unpinned a message' : 'Pinned a message'}</em>;
+  if (m.service) return <em>{noticeText(m.service, m.mine ? 'You' : 'Someone', () => 'someone')}</em>;
   const who = m.mine ? 'You: ' : '';
   if (m.poll || m.location || m.contact || m.once || m.viewed || (m.attachment && !m.text)) return `${who}${excerpt(m, 120)}`;
   return `${who}${plainText(m.text).replace(/\s+/g, ' ')}`;
@@ -224,7 +225,7 @@ function Row({
   const blocked = !isGroup && !!peer && state.blocked.includes(peer.id);
   const typingText = typists.length ? (isGroup ? `${typists.length === 1 ? (c.peers.find((p) => p.id === typists[0])?.name ?? 'Someone') : `${typists.length} people`} typing…` : 'typing…') : null;
   // A group's subtitle is its size; a custom status only makes sense for one person.
-  const status = isGroup ? `${c.peers.length + 1} members` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
+  const status = isGroup ? `${c.peers.length + 1} ${c.group?.broadcast ? 'subscribers' : 'members'}` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
   return (
     <li className="cf-rowwrap">
       <button
@@ -236,7 +237,7 @@ function Row({
       >
         <span className="cf-row__avatar">
           {isGroup ? (
-            <GroupMark size={40} />
+            <GroupMark size={40} image={c.group?.image} channel={c.group?.broadcast} />
           ) : (
             <>
               <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={40} />

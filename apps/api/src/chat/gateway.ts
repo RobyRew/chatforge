@@ -2,7 +2,7 @@ import type { IncomingMessage, Server } from 'node:http';
 import { ClientFrameSchema, type ServerFrame } from '@chatforge/types';
 import { WebSocket, WebSocketServer } from 'ws';
 import { setBroadcaster, setDirectSender, setOnlineLister } from './broadcast';
-import type { ChatRepo } from './repo';
+import { canManage, type ChatRepo } from './repo';
 
 /** Resolve a WS upgrade request to a user id (or null to reject). */
 export type Authenticate = (req: IncomingMessage) => Promise<string | null>;
@@ -210,6 +210,15 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               }
             } else if (frame.t === 'send') {
               const dm = (await repo.conversationKind(frame.conversationId)) === 'dm';
+              // Announcement mode: plain members may send control frames (reactions, votes), not messages. The flag
+              // is the client's word; receiving clients drop content from non-admins in such a group as well.
+              if (!dm && !frame.control) {
+                const meta = await repo.groupMeta(frame.conversationId);
+                if (meta?.onlyAdminsSend && !canManage(await repo.memberRole(frame.conversationId, uid))) {
+                  send(ws, { t: 'error', message: 'only admins can send messages in this group' });
+                  return;
+                }
+              }
               // Replying to a message request accepts it.
               if (!(await repo.memberAccepted(frame.conversationId, uid))) {
                 await repo.updateMemberSettings(frame.conversationId, uid, { accepted: true });

@@ -1,6 +1,6 @@
 import type { ConversationSummary } from '@chatforge/types';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { canManageGroup, canSend, chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
 import { isPlayableVideo, isRenderableImage } from '../../lib/attachments';
 import { searchMessages } from '../../lib/chatSearch';
@@ -168,8 +168,12 @@ export function Thread({
   );
 
   const mentionable: MentionCandidate[] = useMemo(
-    () => people.filter((p) => !!p.username).map((p) => ({ id: p.id, username: p.username!.toLowerCase(), label: contactLabel(p, contacts), image: p.image ?? null })),
-    [people, contacts],
+    () => [
+      // @all, for group admins (counted only from an admin, as Discord's @everyone).
+      ...(isGroup && canManageGroup(conversation) ? [{ id: '*', username: 'all', label: 'Everyone in this group', image: null }] : []),
+      ...people.filter((p) => !!p.username).map((p) => ({ id: p.id, username: p.username!.toLowerCase(), label: contactLabel(p, contacts), image: p.image ?? null })),
+    ],
+    [people, contacts, isGroup, conversation],
   );
 
   // Photos and videos the viewer pages through (view-once items open on their own).
@@ -369,7 +373,7 @@ export function Thread({
   const subtitle =
     typingLine ??
     (isGroup
-      ? `${conversation.peers.length + 1} members`
+      ? `${conversation.group?.broadcast ? 'Channel · ' : ''}${conversation.peers.length + 1} ${conversation.group?.broadcast ? 'subscribers' : 'members'}`
       : kind === 'away'
         ? 'Away'
         : kind === 'online'
@@ -474,7 +478,7 @@ export function Thread({
         </button>
         <span className="cf-topbar__avatar">
           {isGroup ? (
-            <GroupMark size={38} />
+            <GroupMark size={38} image={conversation.group?.image} channel={conversation.group?.broadcast} />
           ) : (
             <>
               <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={38} />
@@ -507,7 +511,8 @@ export function Thread({
           {isGroup ? (
             <button type="button" className="cf-chipbtn" onClick={() => setShowGroup(true)}>
               <Icon name="users" size={16} />
-              <span>Members</span>
+              <span>{conversation.group?.broadcast ? 'Info' : 'Members'}</span>
+              {canManageGroup(conversation) && (conversation.group?.joinRequests?.length ?? 0) > 0 && <span className="cf-badge">{conversation.group!.joinRequests!.length}</span>}
             </button>
           ) : (
             <>
@@ -585,7 +590,7 @@ export function Thread({
               </div>
             ) : row.m.service ? (
               <div key={row.key} data-seq={row.m.seq ?? undefined}>
-                <ServiceRow m={row.m} actor={senderLabel(row.m.senderId)} onJump={jumpTo} />
+                <ServiceRow m={row.m} actor={senderLabel(row.m.senderId)} onJump={jumpTo} nameOf={(id) => (id === myId ? 'you' : senderLabel(id))} />
               </div>
             ) : (
               <div key={row.key} data-seq={row.m.seq ?? undefined}>
@@ -660,7 +665,12 @@ export function Thread({
         </div>
       ) : null}
 
-      {blocked ? (
+      {!canSend(conversation) && !blocked ? (
+        <div className="cf-blockedbar">
+          <Icon name="lock" size={15} />
+          <span>{conversation.group?.broadcast ? 'Only admins post in this channel. You can react and vote.' : 'Only admins can send messages in this group. You can react and vote.'}</span>
+        </div>
+      ) : blocked ? (
         <div className="cf-blockedbar">
           <span>You blocked {title}.</span>
           <button type="button" className="rw-btn rw-btn--sm" onClick={() => void chatClient.unblock(base!.id).catch(() => undefined)}>
