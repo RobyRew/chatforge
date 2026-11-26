@@ -237,6 +237,20 @@ video).
 - **Reply threads** come from the `replyTo` each reply carries: replies to replies belong to the first message,
   which shows "N replies" and opens the thread in a sheet.
 
+## Stories
+
+- Each person has one conversation of kind `story` (`POST /api/chat/stories`), an MLS group whose members are their
+  audience. Every post lives a day (`message_ttl` fixed at 86 400 s; the expiry sweeper deletes it). Only the owner
+  posts; posts never push.
+- The owner's client builds the audience from the story settings (`GET`/`PUT /api/chat/stories/settings`: everyone
+  I saved, all but some, only some) and adds or removes members (`POST`/`DELETE /api/chat/stories/viewers`, with the
+  MLS add or remove). The server admits only people connected to the owner (saved them, share a group, accepted DM)
+  and never across a block.
+- Viewers do not learn about each other from ChatForge: their summary lists only the owner, their read receipts go to
+  the owner only, and they are not each other's peers for presence or profile updates. Their devices do hold the MLS
+  member list (ADR-0044).
+- Views are read receipts; replies and reactions are messages in the DM with the owner that quote the story.
+
 ## Groups
 
 A group has **two memberships, and both matter**:
@@ -340,6 +354,8 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Slow-mode interval and when each member last sent a message | **Yes** | The server enforces slow mode |
 | That a message was sent without sound | **Yes** | The server marks the push silent |
 | Scheduled messages, sticker collections | **No** | Kept on the sender's device; a scheduled message is encrypted and sent when due |
+| Story posts | **Ciphertext only** | An MLS group per person; deleted by the server after a day |
+| Who is in someone's story audience, who viewed a story (receipts shared), story settings | **Yes** | The server routes posts, enforces who may be in an audience and relays views to the owner; it does not tell viewers about each other |
 | Disappearing-message timer and each message's expiry time | **Yes** | The server deletes expired ciphertext itself |
 | Who blocked whom | **Yes** | The server is what withholds delivery and presence |
 | Privacy settings (presence visibility, group-add policy, receipts, typing) | **Yes** | The server enforces them |

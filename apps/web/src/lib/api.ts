@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, StorySettings, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Group permissions an admin changes. `slowModeSec`: one of SLOW_MODE_OPTIONS, or null for off. */
 export interface GroupPermissions {
@@ -234,6 +234,13 @@ export const api = {
     listBlocked: (): Promise<BlockedUserDTO[]> => get<{ blocked: BlockedUserDTO[] }>('/api/chat/blocks').then((r) => r.blocked),
     block: (userId: string): Promise<{ ok: boolean }> => post('/api/chat/blocks', { userId }),
     unblock: (userId: string): Promise<{ ok: boolean }> => del(`/api/chat/blocks/${encodeURIComponent(userId)}`),
+
+    /** My story conversation (made the first time). */
+    storyChannel: (): Promise<{ conversationId: string; created: boolean }> => post('/api/chat/stories'),
+    addStoryViewer: (userId: string): Promise<{ conversationId: string; userId: string }> => post('/api/chat/stories/viewers', { userId }),
+    removeStoryViewer: (userId: string): Promise<{ ok: boolean }> => del(`/api/chat/stories/viewers/${encodeURIComponent(userId)}`),
+    getStorySettings: (): Promise<StorySettings> => get<{ settings: StorySettings }>('/api/chat/stories/settings').then((r) => r.settings),
+    setStorySettings: (s: StorySettings): Promise<StorySettings> => put<{ settings: StorySettings }>('/api/chat/stories/settings', s).then((r) => r.settings),
 
     getFolders: (): Promise<ChatFolder[]> => get<{ folders: ChatFolder[] }>('/api/chat/folders').then((r) => r.folders),
     setFolders: (folders: ChatFolder[]): Promise<ChatFolder[]> => put<{ folders: ChatFolder[] }>('/api/chat/folders', { folders }).then((r) => r.folders),

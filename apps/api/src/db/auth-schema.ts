@@ -34,6 +34,8 @@ export const user = pgTable('user', {
    * knows. Stored as one validated document, read and replaced whole.
    */
   chatFolders: jsonb('chat_folders').notNull().default([]),
+  /** Who sees this person's stories (see StorySettings): 'contacts' | 'except' | 'only', and the list for the last two. */
+  storySettings: jsonb('story_settings').notNull().default({ audience: 'contacts', list: [] }),
   role: text('role').notNull().default('user'),
   status: text('status').notNull().default('active'), // 'active' | 'suspended'
   mustChangePassword: boolean('must_change_password').notNull().default(false), // legacy/no-op under Logto

@@ -1007,6 +1007,35 @@ as ADR-0041 left them (the TURN relay is parked: the hosting provider's firewall
 was sent silently. Scheduled messages are not sent while no tab of that browser is open.
 **Status:** Accepted.
 
+## ADR-0044 — Stories (2026-11-26) · Accepted
+
+**Context:** WhatsApp (Status), Telegram and Signal all have stories: posts that last a day, seen by a chosen audience,
+answered privately.
+**Decision:**
+- **One story conversation per person** (`kind = 'story'`, `createdBy` = owner, `message_ttl` fixed at a day, so the
+  existing expiry sweeper deletes posts). Its members are the audience; it is an MLS group like any other, so each post
+  is encrypted once for everyone. Only the owner posts (the gateway refuses others with `refused: admins_only`); posts
+  never push.
+- **Audience**: the owner's client builds it from their story settings (`user.story_settings`, migration `0019`:
+  everyone I saved / all but some / only some) and keeps the MLS group in step — adds through the usual KeyPackage +
+  Welcome + commit, removals as an MLS commit first. The server lets someone in only when they are connected to the
+  owner (they saved the owner, share a group, or have an accepted DM) and neither blocked the other, so saving a
+  stranger does not push stories at them.
+- **The audience stays apart in ChatForge**: a viewer's summary lists only the owner, with only the owner's receipts;
+  viewers are not each other's peers (no presence or profile updates between them); a viewer's read receipt goes to the
+  owner only; nobody types in a story.
+- **Views** are read receipts on the story conversation (quiet when the viewer turned receipts off, so they are not
+  listed). **Replies and reactions** go to the DM with the owner (made if needed), quoting the story (`story` in the
+  payload); text stories carry a background index (`bg`).
+- The client keeps story conversations out of the chat list, folders, pickers and unread counts (`state.stories`), but
+  syncs them like every conversation.
+
+**Consequences:** each viewer's device holds the MLS group's member list, so a modified client could list who else
+is in the audience; ChatForge never shows it, and the server does not send it. Posting to an audience of N for the
+first time is N MLS adds. A story started in one browser can only be posted to from there (group state is per device),
+as with groups.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1075,4 +1104,5 @@ against (2026-06-01):
 - [x] **Calls (ADR-0041)** — 1:1 voice and video over WebRTC with screen sharing, signaling sealed with the MLS exporter and relayed without storage, ICE servers only from configuration (coturn REST credentials), call history messages, chat and calls running on every page.
 - [x] **Platform (ADR-0042)** — Saved messages, live-chat export to WhatsApp/Telegram/HTML/Markdown/UniversalChat or the Vault, passphrase-sealed chat backups and restore, Web Push (RFC 8291/8292 on node:crypto, content-free) with a service worker, installable PWA with app badge, profile links; migration `0017`.
 - [x] **ADR-0043 — organising and sending** — chat folders (server-stored document, tabs), slow mode (server-enforced, `refused` frame, client holds and resends), send without sound, send later (device-held, encrypted when due), stickers (device collection, sent encrypted), reply threads (from `replyTo`), outdated-tab notice. Migration `0018`.
-- [ ] Roadmap next: stories/status, multi-device accounts (each device an MLS leaf), group calls (needs an SFU decision), a reachable TURN relay; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **ADR-0044 — stories** — one story conversation per person (24 h, owner-only posting, no pushes), audience from story settings with a server connection check, viewers kept apart (summaries, peers, receipts), views from read receipts, replies to the DM. Migration `0019`.
+- [ ] Roadmap next: multi-device accounts (each device an MLS leaf), group calls (needs an SFU decision), a reachable TURN relay; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

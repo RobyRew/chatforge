@@ -13,7 +13,7 @@ beforeAll(async () => {
   close = opened.close;
   setDb(opened.db);
   await opened.db.insert(user).values(
-    ['ana', 'ben', 'cid', 'dee'].map((n) => ({ id: `u-${n}`, logtoSub: `t:${n}`, email: `${n}@x.test`, name: n, username: n })),
+    ['ana', 'ben', 'cid', 'dee', 'eve'].map((n) => ({ id: `u-${n}`, logtoSub: `t:${n}`, email: `${n}@x.test`, name: n, username: n })),
   );
 }, 30_000);
 
@@ -167,6 +167,35 @@ describe('DrizzleChatRepo on PGlite', () => {
     expect(await repo.removeJoinRequest(id, 'u-dee')).toBe(true);
     await repo.revokeInvites(id);
     expect(await repo.activeInvite(id)).toBeNull();
+  });
+
+  it('keeps story conversations, their audience apart, accepted DMs and story settings in SQL', async () => {
+    const { id, created } = await repo.storyChannel('u-ana');
+    expect(created).toBe(true);
+    expect(await repo.storyChannel('u-ana')).toEqual({ id, created: false });
+    expect(await repo.findStoryChannel('u-ana')).toBe(id);
+    expect(await repo.storyOwner(id)).toBe('u-ana');
+    expect(await repo.conversationKind(id)).toBe('story');
+    expect(await repo.getMessageTtl(id)).toBe(86_400);
+    expect(await repo.addStoryViewer(id, 'u-ana', 'u-ben')).toBe(true);
+    expect(await repo.addStoryViewer(id, 'u-ana', 'u-ben')).toBe(false);
+    expect(await repo.addStoryViewer(id, 'u-ben', 'u-cid')).toBe(false); // not ben's story
+    expect(await repo.addStoryViewer(id, 'u-ana', 'u-cid')).toBe(true);
+    const ben = (await repo.listConversations('u-ben')).find((c) => c.id === id)!;
+    expect(ben.kind).toBe('story');
+    expect(ben.peers.map((p) => p.id)).toEqual(['u-ana']);
+    expect((await repo.listConversations('u-ana')).find((c) => c.id === id)!.peers.map((p) => p.id).sort()).toEqual(['u-ben', 'u-cid']);
+    const benPeers = await repo.conversationPeers('u-ben');
+    expect(benPeers).toContain('u-ana');
+    expect(await repo.removeStoryViewer(id, 'u-ana', 'u-cid')).toBe(true);
+    expect(await repo.isMember(id, 'u-cid')).toBe(false);
+    expect(await repo.getStorySettings('u-ana')).toEqual({ audience: 'contacts', list: [] });
+    await repo.setStorySettings('u-ana', { audience: 'only', list: ['u-ben'] });
+    expect(await repo.getStorySettings('u-ana')).toEqual({ audience: 'only', list: ['u-ben'] });
+    const dm = await repo.createDm('u-ben', 'u-eve', { pendingForB: true });
+    expect(await repo.hasAcceptedDm('u-ben', 'u-eve')).toBe(false);
+    await repo.updateMemberSettings(dm.id, 'u-eve', { accepted: true });
+    expect(await repo.hasAcceptedDm('u-ben', 'u-eve')).toBe(true);
   });
 
   it('keeps slow mode, the last-sent time and chat folders in SQL', async () => {

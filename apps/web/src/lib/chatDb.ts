@@ -77,6 +77,10 @@ export interface MessageBody {
   silent?: boolean;
   /** A sticker: shown large, without a bubble. */
   sticker?: boolean;
+  /** A text story's background (palette index). */
+  bg?: number;
+  /** A reply to one of my stories (or theirs, when I sent it): what the story showed. */
+  story?: { text: string; ts: number };
 }
 
 export type CallStatus = 'ended' | 'missed' | 'declined' | 'busy' | 'failed' | 'cancelled';
@@ -103,6 +107,8 @@ const BODY_KEYS = [
   'call',
   'silent',
   'sticker',
+  'bg',
+  'story',
 ] as const satisfies ReadonlyArray<keyof MessageBody>;
 
 /** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */
@@ -149,7 +155,9 @@ export interface OutboxEntry {
   /** Set when a message gave up after its attempts; it stays until the user retries or deletes it. */
   failed?: boolean;
   /** For `message` entries: what the pending bubble shows after a reload. */
-  ui?: Pick<MessageBody, 'text' | 'replyTo' | 'attachment' | 'forwarded' | 'mentions' | 'poll' | 'location' | 'contact' | 'once' | 'silent' | 'sticker'> & { ts: number };
+  ui?: Pick<MessageBody, 'text' | 'replyTo' | 'attachment' | 'forwarded' | 'mentions' | 'poll' | 'location' | 'contact' | 'once' | 'silent' | 'sticker' | 'bg' | 'story'> & {
+    ts: number;
+  };
   /** Sent without sound (the server marks the recipients' push silent). */
   silent?: boolean;
   /**

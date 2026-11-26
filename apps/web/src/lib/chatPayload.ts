@@ -34,7 +34,20 @@ export interface ContentMeta {
   silent?: true;
   /** A sticker: an image shown large, without a bubble, that the receiver can add to their own stickers. */
   sticker?: true;
+  /** A text story's background: an index into the story palette. */
+  bg?: number;
+  /** A reply (sent in our DM) to one of the receiver's stories: what that story showed. */
+  story?: StoryRef;
 }
+
+/** What a reply to a story quotes: the story's text (or a label for a photo or video) and when it was posted. */
+export interface StoryRef {
+  text: string;
+  ts: number;
+}
+
+/** Number of text-story backgrounds (see STORY_BACKGROUNDS in the UI). */
+export const STORY_BG_COUNT = 8;
 
 export interface PollSpec {
   q: string;
@@ -114,6 +127,8 @@ export interface ContentInput {
   once?: boolean;
   silent?: boolean;
   sticker?: boolean;
+  bg?: number;
+  story?: StoryRef;
 }
 
 const MAX_TEXT = 65_536;
@@ -128,6 +143,8 @@ export function encodeContent(input: ContentInput): string {
     ...(input.once && input.file ? { once: true as const } : {}),
     ...(input.silent ? { silent: true as const } : {}),
     ...(input.sticker && input.file ? { sticker: true as const } : {}),
+    ...(input.bg !== undefined ? { bg: input.bg } : {}),
+    ...(input.story ? { story: { text: input.story.text.slice(0, 200), ts: input.story.ts } } : {}),
   };
   const p: ContentPayload = input.file
     ? { v: 1, t: 'file', file: input.file, text: input.text, ...meta }
@@ -249,7 +266,15 @@ function meta(o: Record<string, unknown>): ContentMeta {
     ...(o['once'] === true ? { once: true as const } : {}),
     ...(o['silent'] === true ? { silent: true as const } : {}),
     ...(o['sticker'] === true ? { sticker: true as const } : {}),
+    ...(typeof o['bg'] === 'number' && Number.isInteger(o['bg']) && o['bg'] >= 0 && o['bg'] < STORY_BG_COUNT ? { bg: o['bg'] } : {}),
+    ...(storyRefOf(o['story']) ? { story: storyRefOf(o['story'])! } : {}),
   };
+}
+
+function storyRefOf(v: unknown): StoryRef | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Record<string, unknown>;
+  return typeof r['text'] === 'string' && num(r['ts']) ? { text: r['text'].slice(0, 200), ts: r['ts'] } : undefined;
 }
 
 /**

@@ -1,7 +1,7 @@
 import { DEFAULT_PRIVACY, type ChatFolder, type ConversationSummary } from '@chatforge/types';
 import { describe, expect, it } from 'vitest';
 import { replyThreads } from '../../features/chat/Replies';
-import { inFolder, slowModeWait, type ChatState, type UiMessage } from '../chatClient';
+import { inFolder, slowModeWait, storyReels, type ChatState, type UiMessage } from '../chatClient';
 import { encodeContent, parsePayload } from '../chatPayload';
 import { quickTimes, whenLabel } from '../../features/chat/Schedule';
 
@@ -38,6 +38,8 @@ const state = (conversations: ConversationSummary[], messages: Record<string, Ui
   privacy: DEFAULT_PRIVACY,
   folders: [],
   scheduled: [],
+  stories: [],
+  storySettings: { audience: 'contacts', list: [] },
 });
 const folder = (extra: Partial<ChatFolder>): ChatFolder => ({ id: 'f', name: 'F', include: [], exclude: [], ...extra });
 
@@ -127,5 +129,31 @@ describe('send later', () => {
     expect(new Set(quickTimes(sunday).map((o) => o.at)).size).toBe(quickTimes(sunday).length);
     expect(whenLabel(noon + 3_600_000, noon)).toMatch(/^Today /);
     expect(whenLabel(noon + 86_400_000, noon)).toMatch(/^Tomorrow /);
+  });
+});
+
+describe('stories', () => {
+  const story = (id: string, owner: string): ConversationSummary => conv(id, { kind: 'story', createdBy: owner, peers: [{ id: owner, email: `${owner}@x` }] });
+  it('lists my reel first, then unseen ones, and leaves out expired posts and empty reels of others', () => {
+    const now = 10 * 86_400_000;
+    const s = state([], {
+      mine: [msg(1, { mine: true, senderId: 'me', ts: now - 1000 })],
+      a: [msg(1, { ts: now - 90_000_000 })], // older than a day
+      b: [msg(1, { ts: now - 5000 }), msg(2, { ts: now - 4000 })],
+      c: [msg(1, { ts: now - 3000 })],
+    });
+    s.stories = [story('a', 'ua'), story('b', 'ub'), story('c', 'uc'), story('mine', 'me')];
+    s.myRead = { c: 1 };
+    const reels = storyReels(s, 'me', now);
+    expect(reels.map((r) => r.conversation.id)).toEqual(['mine', 'b', 'c']);
+    expect(reels.map((r) => r.unseen)).toEqual([false, true, false]);
+    expect(reels[1]!.items.map((m) => m.seq)).toEqual([1, 2]);
+  });
+
+  it('carries a story background and a story reference in payloads, and drops bad ones', () => {
+    expect(parsePayload(encodeContent({ text: 'hi', bg: 3 }))).toMatchObject({ bg: 3 });
+    expect(parsePayload(JSON.stringify({ v: 1, t: 'msg', text: 'x', bg: 99, ts: 1 }))).not.toHaveProperty('bg');
+    expect(parsePayload(encodeContent({ text: 'nice', story: { text: 'Beach day', ts: 5 } }))).toMatchObject({ story: { text: 'Beach day', ts: 5 } });
+    expect(parsePayload(JSON.stringify({ v: 1, t: 'msg', text: 'x', story: { text: 3 }, ts: 1 }))).not.toHaveProperty('story');
   });
 });

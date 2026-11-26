@@ -1,7 +1,11 @@
 import {
   ChatFoldersSchema,
   DEFAULT_PRIVACY,
+  DEFAULT_STORY_SETTINGS,
   MAX_GROUP_MEMBERS,
+  MAX_STORY_VIEWERS,
+  STORY_TTL_SECONDS,
+  StorySettingsSchema,
   type BlockedUserDTO,
   type ChatFolder,
   type ChatMessageDTO,
@@ -14,6 +18,7 @@ import {
   type ReportDTO,
   type ReportEvidence,
   type ReportReason,
+  type StorySettings,
   type WelcomeDTO,
 } from '@chatforge/types';
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notInArray, sql } from 'drizzle-orm';
@@ -123,6 +128,20 @@ export interface ChatRepo {
   /** When this member last sent a message (slow mode), or null. */
   lastSentAt(conversationId: string, userId: string): Promise<number | null>;
   touchLastSent(conversationId: string, userId: string, at: number): Promise<void>;
+  // ── Stories: one conversation of kind `story` per person, its members the audience ──
+  /** My story conversation, made the first time (owner = me, every message lives a day). */
+  storyChannel(ownerId: string): Promise<{ id: string; created: boolean }>;
+  /** For a story conversation, its owner; null for any other conversation. */
+  storyOwner(conversationId: string): Promise<string | null>;
+  /** The owner's story conversation, if they have one. */
+  findStoryChannel(ownerId: string): Promise<string | null>;
+  /** Let someone see the owner's stories; false if the conversation is not the owner's story or it is full. */
+  addStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean>;
+  removeStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean>;
+  /** Both accepted a DM between them. */
+  hasAcceptedDm(a: string, b: string): Promise<boolean>;
+  getStorySettings(userId: string): Promise<StorySettings>;
+  setStorySettings(userId: string, settings: StorySettings): Promise<void>;
   // ── Chat folders (one document per user) ──
   getFolders(userId: string): Promise<ChatFolder[]>;
   setFolders(userId: string, folders: ChatFolder[]): Promise<void>;
@@ -192,7 +211,7 @@ export interface ChatRepo {
   hasContact(ownerId: string, contactId: string): Promise<boolean>;
   /** Whether two people are both members of some group. */
   sharesGroup(a: string, b: string): Promise<boolean>;
-  conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null>;
+  conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | 'story' | null>;
   /** The user's Saved messages conversation (only them in it), created on first use. */
   selfConversation(userId: string): Promise<{ id: string; created: boolean }>;
   /** False while this member has not accepted the conversation (a message request). */
@@ -339,7 +358,7 @@ export class DrizzleChatRepo implements ChatRepo {
         createdAt: row.createdAt.getTime(),
         reads: Object.fromEntries(peers.map((p) => [p.id, p.receipt])),
         delivered: Object.fromEntries(peers.map((p) => [p.id, p.delivered])),
-        kind: row.kind === 'group' ? 'group' : row.kind === 'self' ? 'self' : 'dm',
+        kind: row.kind === 'group' ? 'group' : row.kind === 'self' ? 'self' : row.kind === 'story' ? 'story' : 'dm',
         title: row.title,
         createdBy: row.createdBy,
         messageTtl: row.messageTtl,
@@ -373,7 +392,7 @@ export class DrizzleChatRepo implements ChatRepo {
           : {}),
       };
     });
-    return sortByActivity(out);
+    return sortByActivity(storyView(out, userId));
   }
 
   async createGroup(creator: string, title: string, memberIds: string[], opts: { broadcast?: boolean; description?: string | null } = {}): Promise<{ id: string }> {
@@ -587,16 +606,30 @@ export class DrizzleChatRepo implements ChatRepo {
   async conversationPeers(userId: string): Promise<string[]> {
     // Only conversations this user accepted: a message request they have not answered shares nothing of theirs.
     const mine = await this.db
-      .select({ c: chatMembers.conversationId })
+      .select({ c: chatMembers.conversationId, kind: chatConversations.kind, owner: chatConversations.createdBy })
       .from(chatMembers)
+      .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
       .where(and(eq(chatMembers.userId, userId), eq(chatMembers.accepted, true)));
-    const ids = mine.map((r) => r.c);
-    if (!ids.length) return [];
+    // In someone else's story, the only peer is its owner: viewers are not peers of each other.
+    const peers = new Set<string>(mine.filter((r) => r.kind === 'story' && r.owner && r.owner !== userId).map((r) => r.owner!));
+    const ids = mine.filter((r) => r.kind !== 'story' || r.owner === userId).map((r) => r.c);
+    if (ids.length) {
+      const rows = await this.db
+        .select({ u: chatMembers.userId })
+        .from(chatMembers)
+        .where(and(inArray(chatMembers.conversationId, ids), ne(chatMembers.userId, userId)));
+      for (const r of rows) peers.add(r.u);
+    }
+    return [...peers];
+  }
+
+  async storyOwner(conversationId: string): Promise<string | null> {
     const rows = await this.db
-      .select({ u: chatMembers.userId })
-      .from(chatMembers)
-      .where(and(inArray(chatMembers.conversationId, ids), ne(chatMembers.userId, userId)));
-    return [...new Set(rows.map((r) => r.u))];
+      .select({ kind: chatConversations.kind, owner: chatConversations.createdBy })
+      .from(chatConversations)
+      .where(eq(chatConversations.id, conversationId))
+      .limit(1);
+    return rows[0]?.kind === 'story' ? (rows[0].owner ?? null) : null;
   }
 
   async isMember(conversationId: string, userId: string): Promise<boolean> {
@@ -852,10 +885,67 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows[0]?.a ?? false;
   }
 
-  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null> {
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | 'story' | null> {
     const rows = await this.db.select({ kind: chatConversations.kind }).from(chatConversations).where(eq(chatConversations.id, conversationId)).limit(1);
     const k = rows[0]?.kind;
-    return k === 'group' || k === 'dm' || k === 'self' ? k : null;
+    return k === 'group' || k === 'dm' || k === 'self' || k === 'story' ? k : null;
+  }
+
+  async findStoryChannel(ownerId: string): Promise<string | null> {
+    const rows = await this.db
+      .select({ id: chatConversations.id })
+      .from(chatConversations)
+      .where(and(eq(chatConversations.kind, 'story'), eq(chatConversations.createdBy, ownerId)))
+      .limit(1);
+    return rows[0]?.id ?? null;
+  }
+
+  async storyChannel(ownerId: string): Promise<{ id: string; created: boolean }> {
+    const existing = await this.findStoryChannel(ownerId);
+    if (existing) return { id: existing, created: false };
+    const inserted = await this.db
+      .insert(chatConversations)
+      .values({ kind: 'story', createdBy: ownerId, messageTtl: STORY_TTL_SECONDS })
+      .returning({ id: chatConversations.id });
+    const id = inserted[0]!.id;
+    await this.db.insert(chatMembers).values({ conversationId: id, userId: ownerId, role: 'owner' });
+    return { id, created: true };
+  }
+
+  async addStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean> {
+    if (viewerId === ownerId || (await this.findStoryChannel(ownerId)) !== conversationId) return false;
+    if ((await this.memberCount(conversationId)) >= MAX_STORY_VIEWERS + 1) return false;
+    const added = await this.db.insert(chatMembers).values({ conversationId, userId: viewerId }).onConflictDoNothing().returning({ userId: chatMembers.userId });
+    return added.length > 0;
+  }
+
+  async removeStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean> {
+    if (viewerId === ownerId || (await this.findStoryChannel(ownerId)) !== conversationId) return false;
+    const removed = await this.db
+      .delete(chatMembers)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, viewerId)))
+      .returning({ userId: chatMembers.userId });
+    return removed.length > 0;
+  }
+
+  async hasAcceptedDm(a: string, b: string): Promise<boolean> {
+    const rows = await this.db.execute<{ n: number }>(sql`
+      select 1 as n from ${chatMembers} m1
+      join ${chatMembers} m2 on m1.conversation_id = m2.conversation_id
+      join ${chatConversations} c on c.id = m1.conversation_id
+      where m1.user_id = ${a} and m2.user_id = ${b} and c.kind = 'dm' and m1.accepted and m2.accepted
+      limit 1`);
+    return rows.rows.length > 0;
+  }
+
+  async getStorySettings(userId: string): Promise<StorySettings> {
+    const rows = await this.db.select({ s: user.storySettings }).from(user).where(eq(user.id, userId)).limit(1);
+    const parsed = StorySettingsSchema.safeParse(rows[0]?.s);
+    return parsed.success ? parsed.data : { ...DEFAULT_STORY_SETTINGS };
+  }
+
+  async setStorySettings(userId: string, settings: StorySettings): Promise<void> {
+    await this.db.update(user).set({ storySettings: settings }).where(eq(user.id, userId));
   }
 
   async selfConversation(userId: string): Promise<{ id: string; created: boolean }> {
@@ -1025,6 +1115,19 @@ export function inviteCode(): string {
 }
 
 /** Most recent activity first: the newest message, or the creation time of a conversation with none yet. */
+/**
+ * In someone else's story the audience never learns about each other: a viewer's summary lists only the owner, with
+ * only the owner's receipts. The owner sees every viewer (for "viewed by").
+ */
+export function storyView(list: ConversationSummary[], userId: string): ConversationSummary[] {
+  return list.map((c) => {
+    if (c.kind !== 'story' || !c.createdBy || c.createdBy === userId) return c;
+    const owner = c.createdBy;
+    const only = (r: Record<string, number>): Record<string, number> => (owner in r ? { [owner]: r[owner]! } : {});
+    return { ...c, peers: c.peers.filter((p) => p.id === owner), reads: only(c.reads), delivered: only(c.delivered) };
+  });
+}
+
 export function sortByActivity(list: ConversationSummary[]): ConversationSummary[] {
   return list.sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt));
 }

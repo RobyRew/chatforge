@@ -1,4 +1,4 @@
-import { ChatFoldersSchema, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
+import { ChatFoldersSchema, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, StorySettingsSchema, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
 import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
@@ -282,7 +282,9 @@ chatModule.put('/conversations/:id/ttl', requirePermission('chat:use'), async (c
   if (seconds !== null && !(typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 30 && seconds <= 31_536_000)) {
     return c.json({ error: 'seconds must be null or a whole number from 30 to 31536000' }, 400);
   }
-  if ((await repo.conversationKind(id)) === 'group' && !canManage(await repo.memberRole(id, me.id))) {
+  const kind = await repo.conversationKind(id);
+  if (kind === 'story') return c.json({ error: 'stories always disappear after a day' }, 400);
+  if (kind === 'group' && !canManage(await repo.memberRole(id, me.id))) {
     return c.json({ error: 'only group admins can change disappearing messages' }, 403);
   }
   await repo.setMessageTtl(id, seconds);
@@ -520,6 +522,65 @@ chatModule.delete('/blocks/:userId', requirePermission('chat:use'), async (c) =>
   const shared = (await repo.listConversations(me.id)).filter((conv) => conv.peers.some((p) => p.id === target));
   for (const conv of shared) broadcastTo(target, { t: 'conversation', conversationId: conv.id });
   return c.json({ ok: true });
+});
+
+// ── Stories ──────────────────────────────────────────────────────────────────
+
+/**
+ * Who may be in someone's story audience: people connected to them — who saved them, share a group with them or have
+ * an accepted DM with them — and never across a block. Saving someone is one-sided, so the owner having saved a
+ * stranger is not enough: a stranger's stories cannot be pushed at anyone.
+ */
+async function canSeeStories(viewerId: string, ownerId: string): Promise<boolean> {
+  const repo = getChatRepo();
+  if ((await repo.isBlocked(ownerId, viewerId)) || (await repo.isBlocked(viewerId, ownerId))) return false;
+  return (await repo.hasContact(viewerId, ownerId)) || (await repo.sharesGroup(viewerId, ownerId)) || (await repo.hasAcceptedDm(viewerId, ownerId));
+}
+
+/** My story conversation (made the first time). Only I post in it; its members are my audience. */
+chatModule.post('/stories', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const res = await getChatRepo().storyChannel(me.id);
+  return c.json({ conversationId: res.id, created: res.created }, res.created ? 201 : 200);
+});
+
+/** Let someone see my stories. My client adds them to the MLS group after this succeeds. */
+chatModule.post('/stories/viewers', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => ({}))) as { userId?: unknown };
+  if (typeof body.userId !== 'string' || !body.userId) return c.json({ error: 'userId required' }, 400);
+  const repo = getChatRepo();
+  const channel = await repo.findStoryChannel(me.id);
+  if (!channel) return c.json({ error: 'no stories yet' }, 404);
+  if (!(await canSeeStories(body.userId, me.id))) return c.json({ error: 'only people connected to you can see your stories' }, 403);
+  if (!(await repo.addStoryViewer(channel, me.id, body.userId))) return c.json({ error: 'already in your audience, or it is full' }, 409);
+  await notifyConversationChanged(channel);
+  return c.json({ conversationId: channel, userId: body.userId }, 201);
+});
+
+/** Stop someone seeing my stories. My client removes them from the MLS group first (that is what revokes access). */
+chatModule.delete('/stories/viewers/:userId', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const repo = getChatRepo();
+  const channel = await repo.findStoryChannel(me.id);
+  const userId = c.req.param('userId');
+  if (!channel || !(await repo.removeStoryViewer(channel, me.id, userId))) return c.json({ error: 'not in your audience' }, 404);
+  await notifyConversationChanged(channel, [userId]);
+  return c.json({ ok: true });
+});
+
+chatModule.get('/stories/settings', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  return c.json({ settings: await getChatRepo().getStorySettings(me.id) });
+});
+
+chatModule.put('/stories/settings', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const parsed = StorySettingsSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'invalid story settings' }, 400);
+  const settings = { audience: parsed.data.audience, list: [...new Set(parsed.data.list)] };
+  await getChatRepo().setStorySettings(me.id, settings);
+  return c.json({ settings });
 });
 
 // ── Chat folders ─────────────────────────────────────────────────────────────

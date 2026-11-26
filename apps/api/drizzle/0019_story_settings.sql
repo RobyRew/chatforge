@@ -1,0 +1,1 @@
+ALTER TABLE "user" ADD COLUMN "story_settings" jsonb DEFAULT '{"audience":"contacts","list":[]}'::jsonb NOT NULL;

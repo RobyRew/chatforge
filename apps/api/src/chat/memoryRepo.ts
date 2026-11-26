@@ -1,8 +1,12 @@
 import {
   DEFAULT_PRIVACY,
+  DEFAULT_STORY_SETTINGS,
   MAX_GROUP_MEMBERS,
+  MAX_STORY_VIEWERS,
+  STORY_TTL_SECONDS,
   type BlockedUserDTO,
   type ChatFolder,
+  type StorySettings,
   type ChatMessageDTO,
   type ContactDTO,
   type ConversationPeer,
@@ -18,6 +22,7 @@ import {
   canManage,
   inviteCode,
   sortByActivity,
+  storyView,
   type ChatRepo,
   type GroupInfoPatch,
   type GroupMeta,
@@ -42,7 +47,7 @@ export class MemoryChatRepo implements ChatRepo {
     {
       id: string;
       members: string[];
-      kind: 'dm' | 'group' | 'self';
+      kind: 'dm' | 'group' | 'self' | 'story';
       title?: string;
       createdBy?: string;
       createdAt: number;
@@ -58,6 +63,7 @@ export class MemoryChatRepo implements ChatRepo {
   >();
   private lastSent = new Map<string, number>(); // `${conv}:${user}` -> ms
   private folders = new Map<string, ChatFolder[]>();
+  private storySettings = new Map<string, StorySettings>();
   private roles = new Map<string, GroupRole>(); // `${conv}:${user}` for groups
   private invites = new Map<string, { conversationId: string; revoked: boolean }>();
   private joinRequests = new Map<string, Map<string, number>>(); // conv -> user -> at
@@ -154,7 +160,7 @@ export class MemoryChatRepo implements ChatRepo {
         });
       }
     }
-    return sortByActivity(out);
+    return sortByActivity(storyView(out, userId));
   }
 
   async memberIds(conversationId: string): Promise<string[]> {
@@ -164,9 +170,20 @@ export class MemoryChatRepo implements ChatRepo {
   async conversationPeers(userId: string): Promise<string[]> {
     const peers = new Set<string>();
     for (const conv of this.convs.values()) {
-      if (conv.members.includes(userId) && this.view(conv.id, userId).accepted) for (const m of conv.members) if (m !== userId) peers.add(m);
+      if (!conv.members.includes(userId) || !this.view(conv.id, userId).accepted) continue;
+      // In someone else's story, the only peer is its owner.
+      if (conv.kind === 'story' && conv.createdBy !== userId) {
+        if (conv.createdBy) peers.add(conv.createdBy);
+        continue;
+      }
+      for (const m of conv.members) if (m !== userId) peers.add(m);
     }
     return [...peers];
+  }
+
+  async storyOwner(conversationId: string): Promise<string | null> {
+    const c = this.convs.get(conversationId);
+    return c?.kind === 'story' ? (c.createdBy ?? null) : null;
   }
 
   async memberMutedUntil(conversationId: string, userId: string): Promise<number | null> {
@@ -462,8 +479,54 @@ export class MemoryChatRepo implements ChatRepo {
     return false;
   }
 
-  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | null> {
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | 'self' | 'story' | null> {
     return this.convs.get(conversationId)?.kind ?? null;
+  }
+
+  async findStoryChannel(ownerId: string): Promise<string | null> {
+    for (const c of this.convs.values()) if (c.kind === 'story' && c.createdBy === ownerId) return c.id;
+    return null;
+  }
+
+  async storyChannel(ownerId: string): Promise<{ id: string; created: boolean }> {
+    const existing = await this.findStoryChannel(ownerId);
+    if (existing) return { id: existing, created: false };
+    const id = crypto.randomUUID();
+    this.convs.set(id, { id, members: [ownerId], kind: 'story', createdBy: ownerId, createdAt: Date.now(), ttl: STORY_TTL_SECONDS });
+    this.roles.set(this.key(id, ownerId), 'owner');
+    this.msgs.set(id, []);
+    this.seq.set(id, 0);
+    return { id, created: true };
+  }
+
+  async addStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean> {
+    const c = this.convs.get(conversationId);
+    if (!c || c.kind !== 'story' || c.createdBy !== ownerId || viewerId === ownerId) return false;
+    if (c.members.includes(viewerId) || c.members.length >= MAX_STORY_VIEWERS + 1) return false;
+    c.members.push(viewerId);
+    return true;
+  }
+
+  async removeStoryViewer(conversationId: string, ownerId: string, viewerId: string): Promise<boolean> {
+    const c = this.convs.get(conversationId);
+    if (!c || c.kind !== 'story' || c.createdBy !== ownerId || viewerId === ownerId || !c.members.includes(viewerId)) return false;
+    c.members = c.members.filter((m) => m !== viewerId);
+    return true;
+  }
+
+  async hasAcceptedDm(a: string, b: string): Promise<boolean> {
+    for (const c of this.convs.values()) {
+      if (c.kind === 'dm' && c.members.includes(a) && c.members.includes(b) && this.view(c.id, a).accepted && this.view(c.id, b).accepted) return true;
+    }
+    return false;
+  }
+
+  async getStorySettings(userId: string): Promise<StorySettings> {
+    return structuredClone(this.storySettings.get(userId) ?? DEFAULT_STORY_SETTINGS);
+  }
+
+  async setStorySettings(userId: string, settings: StorySettings): Promise<void> {
+    this.storySettings.set(userId, structuredClone(settings));
   }
 
   async selfConversation(userId: string): Promise<{ id: string; created: boolean }> {

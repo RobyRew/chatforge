@@ -1,4 +1,4 @@
-import { DEFAULT_PRIVACY, type ChatFolder, type ChatMessageDTO, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
+import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
 import { ApiError, api, type GroupPermissions } from './api';
 import { attachmentUrl, encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
@@ -107,6 +107,10 @@ export interface ChatState {
   folders: ChatFolder[];
   /** Messages waiting to be sent later from this browser, soonest first. */
   scheduled: StoredScheduled[];
+  /** Story conversations (mine and those of people who share theirs with me); never in `conversations`. */
+  stories: ConversationSummary[];
+  /** Who sees my stories. */
+  storySettings: StorySettings;
 }
 
 /** A member's role in a group (owner, admin, member); `member` for DMs and anyone unknown. */
@@ -140,6 +144,33 @@ export function slowModeWait(state: ChatState, c: ConversationSummary | undefine
     return Math.max(0, m.ts + sec * 1000 - now);
   }
   return 0;
+}
+
+/** One person's stories that are still up, as the stories bar and viewer show them. */
+export interface StoryReel {
+  conversation: ConversationSummary;
+  ownerId: string;
+  mine: boolean;
+  items: UiMessage[];
+  /** Someone else's, with a story I have not viewed yet. */
+  unseen: boolean;
+  latest: number;
+}
+
+/** Story reels: mine first (even when empty, to post), then unseen ones, then the most recent. */
+export function storyReels(state: ChatState, myId: string | null, now = Date.now()): StoryReel[] {
+  const out: StoryReel[] = [];
+  for (const c of state.stories) {
+    const ownerId = c.createdBy ?? '';
+    const mine = !!myId && ownerId === myId;
+    const items = (state.messages[c.id] ?? []).filter(
+      (m) => !m.service && !m.deleted && !m.failed && (m.text || m.attachment) && (m.expiresAt ?? m.ts + STORY_TTL_SECONDS * 1000) > now,
+    );
+    if (!items.length && !mine) continue;
+    const read = state.myRead[c.id] ?? 0;
+    out.push({ conversation: c, ownerId, mine, items, unseen: !mine && items.some((m) => m.seq !== null && m.seq > read), latest: items.at(-1)?.ts ?? 0 });
+  }
+  return out.sort((a, b) => Number(b.mine) - Number(a.mine) || Number(b.unseen) - Number(a.unseen) || b.latest - a.latest);
 }
 
 /** Whether a conversation belongs in a folder, given the ids of the people I saved. */
@@ -325,6 +356,8 @@ class ChatClient {
     privacy: { ...DEFAULT_PRIVACY },
     folders: [],
     scheduled: [],
+    stories: [],
+    storySettings: { ...DEFAULT_STORY_SETTINGS },
   };
   private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
   private scheduledWatch = false;
@@ -404,10 +437,14 @@ class ChatClient {
         });
       }
       this.outdatedOff ??= onChatDbOutdated(() => this.emit({ error: 'ChatForge was updated in another tab. Reload this page to keep chatting.' }));
-      for (const c of this.state.conversations) {
+      for (const c of this.allConversations()) {
         await this.loadLocal(c.id);
         await this.showCached(c.id);
       }
+      void api.chat
+        .getStorySettings()
+        .then((storySettings) => this.emit({ storySettings }))
+        .catch(() => undefined);
       this.expiryTimer ??= setInterval(() => void this.sweepExpired(), 10_000);
       await this.restoreOutbox();
       this.connectWs();
@@ -447,16 +484,26 @@ class ChatClient {
   }
 
   /** Take the server's list and fold its receipts into what this client already heard live (positions only grow). */
-  private applySummaries(conversations: ConversationSummary[]): void {
+  private applySummaries(all: ConversationSummary[]): void {
     const reads = { ...this.state.reads };
     const delivered = { ...this.state.delivered };
     const myRead = { ...this.state.myRead };
-    for (const c of conversations) {
+    for (const c of all) {
       reads[c.id] = mergeMax(reads[c.id], c.reads ?? {});
       delivered[c.id] = mergeMax(delivered[c.id], c.delivered ?? {});
       myRead[c.id] = Math.max(myRead[c.id] ?? 0, c.lastReadSeq ?? 0);
     }
-    this.emit({ conversations, reads, delivered, myRead });
+    // Stories sync like any conversation but are kept out of the chat list, its counts and its pickers.
+    this.emit({ conversations: all.filter((c) => c.kind !== 'story'), stories: all.filter((c) => c.kind === 'story'), reads, delivered, myRead });
+  }
+
+  /** Every conversation this client syncs: chats and stories. */
+  private allConversations(): ConversationSummary[] {
+    return [...this.state.conversations, ...this.state.stories];
+  }
+
+  private convById(id: string): ConversationSummary | undefined {
+    return this.state.conversations.find((c) => c.id === id) ?? this.state.stories.find((c) => c.id === id);
   }
 
   private async refreshConversations(): Promise<void> {
@@ -598,7 +645,7 @@ class ChatClient {
    * reached the server before the socket dropped is settled rather than sent twice.
    */
   private async syncAll(): Promise<void> {
-    const ids = new Set([...this.state.conversations.map((c) => c.id), ...this.outbox.map((e) => e.conversationId)]);
+    const ids = new Set([...this.allConversations().map((c) => c.id), ...this.outbox.map((e) => e.conversationId)]);
     await Promise.all([...ids].map((id) => this.serial(id, () => this.catchUp(id))));
   }
 
@@ -691,7 +738,7 @@ class ChatClient {
   /** Act on one decrypted payload from someone else. Returns the notification it deserves, if any. */
   private async applyInbound(conversationId: string, m: ChatMessageDTO, plaintext: string): Promise<Latest | null> {
     const payload = parsePayload(plaintext);
-    const convNow = this.state.conversations.find((c) => c.id === conversationId);
+    const convNow = this.convById(conversationId);
     // Announcement mode: content from a plain member is dropped here too (the server only checks a client-set flag).
     if (isContent(payload) && convNow?.group?.onlyAdminsSend && roleOf(convNow, m.senderId, this.myId) === 'member') return null;
     if (isContent(payload)) {
@@ -708,11 +755,14 @@ class ChatClient {
         ...(payload.once && payload.t === 'file' ? { once: true } : {}),
         ...(payload.silent ? { silent: true } : {}),
         ...(payload.sticker && payload.t === 'file' && payload.file.mime.startsWith('image/') ? { sticker: true } : {}),
+        ...(payload.bg !== undefined ? { bg: payload.bg } : {}),
+        ...(payload.story ? { story: payload.story } : {}),
         ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
       });
       await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
       this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine: false });
-      const conv = this.state.conversations.find((c) => c.id === conversationId);
+      const conv = this.convById(conversationId);
+      if (conv?.kind === 'story') return null; // stories never notify
       const peer = conv?.peers.find((p) => p.id === m.senderId);
       const who = peer?.name || peer?.email || 'Someone';
       // @all counts only from an admin, as Discord's @everyone does.
@@ -893,6 +943,82 @@ class ChatClient {
     if (p.slowModeSec !== undefined) await this.groupEvent(conversationId, 'slow', undefined, String(p.slowModeSec ?? 0));
   }
 
+  // ── stories ──
+
+  /** My story conversation, made (with its one-member MLS group) the first time. */
+  private async myStoryChannel(): Promise<string> {
+    const mine = this.state.stories.find((c) => c.createdBy === this.myId);
+    if (mine && (await chatWorker.hasGroup(mine.id)).has) return mine.id;
+    const { conversationId, created } = await api.chat.storyChannel();
+    if (!(await chatWorker.hasGroup(conversationId)).has) {
+      // A channel made in another browser has its group state there: this one cannot post to it.
+      if (!created && mine && (mine.peers.length > 0 || (this.state.messages[conversationId]?.length ?? 0) > 0)) {
+        throw new Error('Your stories were started in another browser. Post from there, or restore a backup of it here.');
+      }
+      await chatWorker.createGroup(conversationId);
+    }
+    await this.refreshConversations();
+    return conversationId;
+  }
+
+  /**
+   * Make the audience match my story settings: people I saved (all, all but some, or only some). Someone the server
+   * will not let in (not connected to me) is skipped; a removal is an MLS commit first, which is what revokes access.
+   */
+  async syncStoryAudience(): Promise<void> {
+    const id = await this.myStoryChannel();
+    const contacts = await api.chat.listContacts().catch(() => []);
+    const s = this.state.storySettings;
+    const saved = contacts.map((c) => c.id);
+    const want = new Set(s.audience === 'only' ? s.list.filter((x) => saved.includes(x)) : s.audience === 'except' ? saved.filter((x) => !s.list.includes(x)) : saved);
+    const conv = this.state.stories.find((c) => c.id === id);
+    const have = new Set((conv?.peers ?? []).map((p) => p.id));
+    for (const userId of have) {
+      if (want.has(userId)) continue;
+      const { commit } = await chatWorker.removeMember(id, userId).catch(() => ({ commit: null }));
+      if (commit) await this.sendCommit(id, commit);
+      await api.chat.removeStoryViewer(userId).catch(() => undefined);
+    }
+    for (const userId of want) {
+      if (have.has(userId)) continue;
+      try {
+        await api.chat.addStoryViewer(userId);
+      } catch {
+        continue; // not connected to me, or blocked: they cannot be in the audience
+      }
+      try {
+        await this.mlsAddMember(id, userId);
+      } catch {
+        await api.chat.removeStoryViewer(userId).catch(() => undefined); // no keys yet: try again next time
+      }
+    }
+    await this.refreshConversations();
+  }
+
+  async setStorySettings(settings: StorySettings): Promise<void> {
+    this.emit({ storySettings: await api.chat.setStorySettings(settings) });
+    if (this.state.stories.some((c) => c.createdBy === this.myId)) await this.syncStoryAudience();
+  }
+
+  /** Post a story: text on a coloured background, or a photo or video with a caption. Up for a day. */
+  async postStory(input: { text: string; bg: number } | { file: File; caption: string }): Promise<void> {
+    await this.syncStoryAudience();
+    const id = await this.myStoryChannel();
+    if ('file' in input) await this.sendAttachment(id, input.file, { caption: input.caption });
+    else await this.sendContent(id, { text: input.text.trim(), bg: input.bg });
+  }
+
+  /** Answer someone's story in our DM (made if needed), quoting what the story showed. */
+  async replyToStory(ownerId: string, story: UiMessage, text: string): Promise<string> {
+    const body = text.trim();
+    const { conversationId } = await api.chat.createDm({ userId: ownerId });
+    await this.ensureGroup(conversationId, { userId: ownerId }, 'They');
+    await this.refreshConversations();
+    await this.serial(conversationId, () => this.catchUp(conversationId));
+    await this.sendContent(conversationId, { text: body, story: { text: excerpt(story, 120) || 'Story', ts: story.ts } });
+    return conversationId;
+  }
+
   // ── send later ──
 
   private async loadScheduled(): Promise<void> {
@@ -1068,7 +1194,7 @@ class ChatClient {
   }
 
   /** Ensure we hold MLS group state: join a pending Welcome if there is one, otherwise initiate. */
-  private async ensureGroup(conversationId: string, target: { email?: string; username?: string }, label: string): Promise<void> {
+  private async ensureGroup(conversationId: string, target: { userId?: string; email?: string; username?: string }, label: string): Promise<void> {
     if ((await chatWorker.hasGroup(conversationId)).has) return;
     await this.processWelcomes();
     if ((await chatWorker.hasGroup(conversationId)).has) return;
@@ -1133,6 +1259,8 @@ class ChatClient {
       ...(input.once && input.file ? { once: true } : {}),
       ...(input.silent ? { silent: true } : {}),
       ...(input.sticker && input.file ? { sticker: true } : {}),
+      ...(input.bg !== undefined ? { bg: input.bg } : {}),
+      ...(input.story ? { story: input.story } : {}),
     };
     if (!existingId) this.addMessage(conversationId, { ...ui, id: clientId, conversationId, senderId: this.me.id, seq: null, pending: true, mine: true });
     try {
@@ -1888,7 +2016,7 @@ class ChatClient {
     const ws = new WebSocket(`${proto}://${location.host}/ws`);
     this.ws = ws;
     ws.onopen = () => {
-      for (const c of this.state.conversations) this.wsSend({ t: 'sub', conversationId: c.id });
+      for (const c of this.allConversations()) this.wsSend({ t: 'sub', conversationId: c.id });
       this.awaySent = false;
       this.reportActive(document.hidden);
       // What arrived while the socket was down — and whether my last frames got through — is only in the
@@ -1938,7 +2066,7 @@ class ChatClient {
       case 'message': {
         // A conversation someone else just started: creating a DM sends no 'conversation' frame, so the
         // list would show it only after a reload.
-        if (!this.state.conversations.some((c) => c.id === f.conversationId)) void this.refreshConversations().catch(() => undefined);
+        if (!this.convById(f.conversationId)) void this.refreshConversations().catch(() => undefined);
         // The sender stopped typing: their message is here.
         this.clearTyping(f.conversationId, f.senderId);
         const m: ChatMessageDTO = { id: f.id, conversationId: f.conversationId, senderId: f.senderId, seq: f.seq, ciphertext: f.ciphertext, createdAt: f.createdAt, ...(f.expiresAt ? { expiresAt: f.expiresAt } : {}) };

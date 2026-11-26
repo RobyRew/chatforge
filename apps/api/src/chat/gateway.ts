@@ -85,6 +85,16 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
     }
   };
 
+  /**
+   * Who hears a member's receipts: the other members — except in a story, where a viewer's go to its owner only (the
+   * audience never learns about each other) and the owner's go nowhere.
+   */
+  const receiptTargets = async (conversationId: string, uid: string): Promise<string[]> => {
+    const owner = await repo.storyOwner(conversationId);
+    if (owner) return owner === uid ? [] : [owner];
+    return (await repo.memberIds(conversationId)).filter((m) => m !== uid);
+  };
+
   /** Push a presence change of `subject` to every peer allowed to see it. */
   const sharePresence = async (subject: string, frame: ServerFrame): Promise<void> => {
     for (const peer of await repo.conversationPeers(subject)) if (await canSeePresence(subject, peer)) sendTo(peer, frame);
@@ -231,15 +241,21 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               // its peers showed them as offline until they next connected, went away or came back.
               // Clients subscribe to every conversation on connect and after each refresh, so
               // answering here also covers a conversation created after this socket opened.
-              for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m === uid) continue;
+              // In a story, a viewer hears only about its owner (and the owner about nobody new).
+              for (const m of await receiptTargets(frame.conversationId, uid)) {
                 // Hidden presence reads as plain "offline" with no last seen; so does that of someone who has not
                 // accepted this conversation yet (a request I sent them).
                 const visible = (await repo.memberAccepted(frame.conversationId, m)) && (await canSeePresence(m, uid));
                 send(ws, visible ? await presenceOf(m) : { t: 'presence', userId: m, online: false, state: 'offline' });
               }
             } else if (frame.t === 'send') {
-              const dm = (await repo.conversationKind(frame.conversationId)) === 'dm';
+              const kind = await repo.conversationKind(frame.conversationId);
+              const dm = kind === 'dm';
+              // A story conversation: only its owner posts; the audience only reads.
+              if (kind === 'story' && (await repo.memberRole(frame.conversationId, uid)) !== 'owner') {
+                send(ws, { t: 'refused', conversationId: frame.conversationId, clientId: frame.clientId, reason: 'admins_only' });
+                return;
+              }
               // Announcement mode: plain members may send control frames (reactions, votes), not messages. The flag
               // is the client's word; receiving clients drop content from non-admins in such a group as well.
               // Slow mode: a plain member's next message waits out the group's interval from their previous one.
@@ -292,7 +308,8 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq, ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}) });
               // Members with no connection open get a content-free push (not for control frames, muted chats, blocks
               // or a request they have not accepted).
-              if (!frame.control) void pushToOffline(frame.conversationId, uid, dm, !!frame.silent);
+              // Stories never notify, as in WhatsApp and Signal.
+              if (!frame.control && kind !== 'story') void pushToOffline(frame.conversationId, uid, dm, !!frame.silent);
               // Record which blobs this message carries so deleting it can reclaim them. The repo
               // only links the sender's own, unattached, same-conversation blobs, so naming
               // someone else's id here achieves nothing.
@@ -316,6 +333,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               // Not from someone who turned typing indicators off or has not accepted the conversation, and not to
               // people they blocked.
               if (!(await repo.getPrivacy(uid)).typingIndicators || !(await repo.memberAccepted(frame.conversationId, uid))) return;
+              if (await repo.storyOwner(frame.conversationId)) return; // nobody types in a story
               for (const m of await repo.memberIds(frame.conversationId)) {
                 if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, { t: 'typing', conversationId: frame.conversationId, userId: uid });
               }
@@ -328,13 +346,13 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               // only when the receipt is shared.
               sendTo(uid, read, ws);
               if (share) {
-                for (const m of await repo.memberIds(frame.conversationId)) if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, read);
+                for (const m of await receiptTargets(frame.conversationId, uid)) if (!(await repo.isBlocked(uid, m))) sendTo(m, read);
               }
             } else if (frame.t === 'recv') {
               if (!(await repo.memberAccepted(frame.conversationId, uid))) return;
               await repo.setDelivered(frame.conversationId, uid, frame.seq);
-              for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, { t: 'recv', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
+              for (const m of await receiptTargets(frame.conversationId, uid)) {
+                if (!(await repo.isBlocked(uid, m))) sendTo(m, { t: 'recv', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
               }
             }
           } catch (e) {

@@ -9,6 +9,7 @@ import { Icon } from '../../ui/Icon';
 import { ContactsSection } from './ContactsSection';
 import { badgeCount, ConversationList, folderRows, type ListFilter, type ListView } from './ConversationList';
 import { FoldersSheet } from './Folders';
+import { StoriesBar, StoryComposer, StoryViewer } from './Stories';
 import { NewChat } from './NewChat';
 import { StarredSheet } from './StarredSheet';
 import { Thread } from './Thread';
@@ -66,6 +67,8 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<ListFilter>('all');
   const [foldersOpen, setFoldersOpen] = useState(false);
+  const [storyAt, setStoryAt] = useState<number | null>(null);
+  const [composingStory, setComposingStory] = useState(false);
   const contactIds = useMemo(() => new Set(contacts.map((c) => c.id)), [contacts]);
   // A deleted folder's tab falls back to All.
   useEffect(() => {
@@ -172,6 +175,7 @@ function ChatApp({ me }: { me: Me }): ReactNode {
               />
             </div>
           )}
+          {tab === 'chats' && !query && view === 'main' && <StoriesBar state={state} myName={me.name || me.email} onOpen={setStoryAt} onCompose={() => setComposingStory(true)} />}
           {tab === 'chats' && state.conversations.length > 0 && !query && view === 'main' && (
             <div className="cf-chips" role="group" aria-label="Show">
               {(
@@ -262,6 +266,8 @@ function ChatApp({ me }: { me: Me }): ReactNode {
 
       {starredOpen && <StarredSheet state={state} onOpen={openAt} onClose={() => setStarredOpen(false)} />}
       {foldersOpen && <FoldersSheet state={state} onClose={() => setFoldersOpen(false)} />}
+      {storyAt !== null && <StoryViewer state={state} start={storyAt} onClose={() => setStoryAt(null)} onOpenChat={openConversation} />}
+      {composingStory && <StoryComposer state={state} onClose={() => setComposingStory(false)} />}
 
       {creating && (
         <NewChat

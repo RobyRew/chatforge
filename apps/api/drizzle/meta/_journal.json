@@ -134,6 +134,13 @@
       "when": 1795728632674,
       "tag": "0018_folders_slow_mode",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1795730661765,
+      "tag": "0019_story_settings",
+      "breakpoints": true
     }
   ]
 }

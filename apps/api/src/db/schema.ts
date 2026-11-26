@@ -43,7 +43,7 @@ export const conversions = pgTable('conversions', {
 
 export const chatConversations = pgTable('chat_conversations', {
   id: uuid('id').defaultRandom().primaryKey(),
-  kind: text('kind').notNull().default('dm'), // 'dm' | 'group' | 'self' (Saved messages: only its owner)
+  kind: text('kind').notNull().default('dm'), // 'dm' | 'group' | 'self' (Saved messages: only its owner) | 'story' (one person's stories)
   /** Groups only — DMs are labelled from the peer's profile. */
   title: text('title'),
   /** Groups only: the one member allowed to add or remove others. */

@@ -132,8 +132,11 @@ export interface ConversationSummary {
   reads: Record<string, number>;
   /** Per other member: the highest `seq` their device has received. */
   delivered: Record<string, number>;
-  /** `self`: Saved messages, a conversation with only me in it. */
-  kind: 'dm' | 'group' | 'self';
+  /**
+   * `self`: Saved messages, a conversation with only me in it. `story`: one person's stories — only its owner
+   * (`createdBy`) posts, everything in it disappears after a day, and the other members are the audience.
+   */
+  kind: 'dm' | 'group' | 'self' | 'story';
   /** Groups only; DMs are labelled from the peer's profile. */
   title?: string | null;
   /** Groups only: the member allowed to add/remove others. */
@@ -171,6 +174,25 @@ export interface GroupInfo {
 }
 
 export const MAX_GROUP_MEMBERS = 200;
+
+/** How long a story stays up. */
+export const STORY_TTL_SECONDS = 86_400;
+/** At most this many people see one person's stories. */
+export const MAX_STORY_VIEWERS = 200;
+
+/**
+ * Who sees my stories: everyone I saved, everyone I saved except `list`, or only `list`. The owner's client builds
+ * the audience from this; the server only lets in people who are connected to the owner.
+ */
+export interface StorySettings {
+  audience: 'contacts' | 'except' | 'only';
+  list: string[];
+}
+export const DEFAULT_STORY_SETTINGS: StorySettings = { audience: 'contacts', list: [] };
+export const StorySettingsSchema = z.object({
+  audience: z.enum(['contacts', 'except', 'only']),
+  list: z.array(z.string().min(1).max(128)).max(MAX_STORY_VIEWERS),
+});
 
 /** Allowed slow-mode intervals, in seconds. */
 export const SLOW_MODE_OPTIONS = [10, 30, 60, 300, 900, 3600] as const;

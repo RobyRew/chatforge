@@ -84,6 +84,14 @@ export function Bubble({
               Forwarded
             </p>
           )}
+          {m.story && !m.deleted && (
+            <p className="cf-bubble__story">
+              <span className="cf-bubble__replywho">
+                <Icon name="clock" size={12} /> {m.mine ? 'You replied to their story' : 'Replied to your story'}
+              </span>
+              <span className="cf-bubble__replytext">{m.story.text.slice(0, 120)}</span>
+            </p>
+          )}
           {m.replyTo && !m.deleted && (
             <button type="button" className="cf-bubble__reply" onClick={() => onJump(m.replyTo!.seq)} title="Show the original message">
               <span className="cf-bubble__replywho">{replyName ?? 'Reply'}</span>
