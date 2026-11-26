@@ -6,6 +6,7 @@
   "description": "ChatForge backend \u2014 Hono + zod-openapi + Drizzle, RBAC admin, E2E chat relay.",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "dev:local": "tsx watch src/dev/devServer.ts",
     "start": "tsx src/server.ts",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",
@@ -32,6 +33,7 @@
   },
   "devDependencies": {
     "@chatforge/crypto": "*",
+    "@electric-sql/pglite": "^0.6.0",
     "@types/node": "^26.6.6",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",

@@ -56,6 +56,7 @@ npm ci --ignore-scripts                   # installs the committed lockfile, npm
 npm test                                 # run every workspace's tests (turbo)
 npm run dev:web                          # converter UI at http://localhost:4321 (no backend needed)
 npm run dev   --workspace @chatforge/api # API at http://localhost:8787 ( /health, /openapi.json )
+npm run dev:local --workspace @chatforge/api # API on in-process PGlite, seeded people, dev sign-in (no Logto, no Docker)
 docker compose up                        # local web + api + postgres + garage (Mailpit: --profile dev)
 ```
 

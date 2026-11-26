@@ -22,3 +22,12 @@ export function getDb(): DB {
   }
   return cached;
 }
+
+/**
+ * Point every repository at another Drizzle database. The local dev server (src/dev/devServer.ts) and the
+ * repository tests pass a PGlite database here: Postgres compiled to WASM, run in-process, with the same
+ * migrations applied. PGlite's Drizzle type differs from node-postgres's only in its driver generics.
+ */
+export function setDb(db: DB): void {
+  cached = db;
+}

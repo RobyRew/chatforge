@@ -10,6 +10,7 @@ Start here. Each page answers one kind of question.
 | Understand sign-in, sessions and roles | [auth-logto.md](auth-logto.md) |
 | Connect Spotify (or add another integration) | [integrations.md](integrations.md) |
 | Deploy or redeploy to the VPS | [../infra/dokploy/DEPLOY.md](../infra/dokploy/DEPLOY.md) |
+| Run the app locally with several accounts, without Docker or Logto | [development.md](development.md) |
 | Fix something that's broken in production | [operations.md](operations.md) |
 | Know *why* a technical decision was made | [../agents.md](../agents.md) — the ADR log |
 
