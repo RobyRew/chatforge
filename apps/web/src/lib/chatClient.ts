@@ -1,5 +1,5 @@
-import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
-import { ApiError, api, type GroupPermissions } from './api';
+import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type DeviceDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
+import { ApiError, api, getDeviceToken, setDeviceToken, type GroupPermissions } from './api';
 import { attachmentUrl, encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
   allOutbox,
@@ -11,6 +11,9 @@ import {
   getMessages,
   allScheduled,
   claimScheduled,
+  getDeviceRecord,
+  hasGroupState,
+  putDeviceRecord,
   deleteScheduled,
   migrateLegacyChatDb,
   onChatDbOutdated,
@@ -111,6 +114,13 @@ export interface ChatState {
   stories: ConversationSummary[];
   /** Who sees my stories. */
   storySettings: StorySettings;
+  /**
+   * This browser as one of my linked devices (ADR-0045). While `approved` is false it waits for a device I already
+   * use to enter `code`.
+   */
+  device: { id: string; approved: boolean; code?: string; codeExpiresAt?: number } | null;
+  /** Bumped when my device list changes, so Settings refetches it. */
+  devicesVersion: number;
 }
 
 /** A member's role in a group (owner, admin, member); `member` for DMs and anyone unknown. */
@@ -358,6 +368,8 @@ class ChatClient {
     scheduled: [],
     stories: [],
     storySettings: { ...DEFAULT_STORY_SETTINGS },
+    device: null,
+    devicesVersion: 0,
   };
   private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
   private scheduledWatch = false;
@@ -407,7 +419,9 @@ class ChatClient {
         // eslint-disable-next-line no-console
         console.warn('chat: moving local chat data to this account failed', e);
       });
-      await chatWorker.init(me.id);
+      // Linked devices (ADR-0045): this browser is one of my devices, with its own MLS leaves.
+      const device = await this.ensureDevice();
+      await chatWorker.init(me.id, device.id);
       let serverCount = await api.chat.keyPackageCount();
       // KeyPackages on the server whose private halves this browser does not hold cannot be joined: a peer
       // claiming one would start a DM nobody can open. That happens after "remove my chats" when the
@@ -420,8 +434,10 @@ class ChatClient {
       const need = Math.max(0, KEY_PACKAGE_TARGET - serverCount);
       if (need > 0) {
         const { published } = await chatWorker.generateKeyPackages(need);
-        if (published.length) await api.chat.publishKeyPackages('web', published);
+        if (published.length) await api.chat.publishKeyPackages(published);
       }
+      // A new device has published its keys (so it can be added the moment it is approved); now it waits.
+      if (!device.approved) await this.waitForApproval();
       await this.processWelcomes();
       await this.refreshConversations();
       const [privacy, blocked] = await Promise.all([api.chat.getPrivacy().catch(() => null), api.chat.listBlocked().catch(() => null)]);
@@ -451,6 +467,7 @@ class ChatClient {
       this.installAway();
       await this.syncAll();
       this.emit({ ready: true });
+      void this.syncMyDevices().catch(() => undefined);
     } catch (e) {
       this.emit({ ready: true, error: e instanceof Error ? e.message : String(e) });
     }
@@ -474,6 +491,10 @@ class ChatClient {
     // who claimed one would start a DM nobody can join. If this fails, the next start anywhere withdraws
     // and republishes them (it finds no bundles to match).
     await api.chat.withdrawKeyPackages().catch(() => 0);
+    // And this browser stops being one of my devices; my other devices take its leaves out of every conversation.
+    const deviceId = this.state.device?.id;
+    if (deviceId) await api.chat.removeDevice(deviceId).catch(() => undefined);
+    setDeviceToken(null);
     // This account's records still in the shared pre-ADR-0034 database go too, with every bundle there.
     const conversations = await api.chat.listConversations().catch(() => [] as ConversationSummary[]);
     await purgeLegacyChatDb(
@@ -647,6 +668,22 @@ class ChatClient {
   private async syncAll(): Promise<void> {
     const ids = new Set([...this.allConversations().map((c) => c.id), ...this.outbox.map((e) => e.conversationId)]);
     await Promise.all([...ids].map((id) => this.serial(id, () => this.catchUp(id))));
+    await this.settleFromRecent();
+  }
+
+  /**
+   * Frames still queued that the server already stored (their `delivered` was lost and the cursor had moved past them
+   * before this reload): found in the newest history and settled, so they are not sent twice.
+   */
+  private async settleFromRecent(): Promise<void> {
+    const convs = [...new Set(this.outbox.filter((e) => !e.failed).map((e) => e.conversationId))];
+    for (const id of convs) {
+      const recent = await api.chat.listMessages(id, { limit: 50 }).catch(() => [] as ChatMessageDTO[]);
+      for (const entry of this.outbox.filter((e) => e.conversationId === id)) {
+        const stored = recent.find((m) => m.senderId === this.me?.id && m.ciphertext === entry.ciphertext);
+        if (stored) await this.settle(entry, stored.seq, stored.expiresAt);
+      }
+    }
   }
 
   /**
@@ -699,7 +736,9 @@ class ChatClient {
     latest?: { value?: Latest },
     holding = false,
   ): Promise<'decrypted' | 'own' | 'skipped' | 'failed'> {
-    if (m.senderId === this.me?.id) {
+    // My own send from this device (or from before linked devices, when only one could exist). From another of my
+    // devices it is decrypted like anyone's: that device is a separate MLS leaf.
+    if (m.senderId === this.me?.id && (!m.senderDevice || m.senderDevice === this.state.device?.id)) {
       // My own send. Still in the outbox means its `delivered` never arrived (the socket dropped first):
       // this copy on the server is the confirmation, so settle it instead of sending it again.
       const entry = m.ciphertext ? this.outbox.find((e) => e.conversationId === conversationId && e.ciphertext === m.ciphertext) : undefined;
@@ -760,7 +799,9 @@ class ChatClient {
         ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
       });
       await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
-      this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine: false });
+      const mine = m.senderId === this.me?.id; // sent from another of my devices
+      this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine });
+      if (mine) return null;
       const conv = this.convById(conversationId);
       if (conv?.kind === 'story') return null; // stories never notify
       const peer = conv?.peers.find((p) => p.id === m.senderId);
@@ -839,7 +880,10 @@ class ChatClient {
    */
   async openSaved(): Promise<string> {
     const { conversationId } = await api.chat.openSelf();
-    if (!(await chatWorker.hasGroup(conversationId)).has) await chatWorker.createGroup(conversationId);
+    if (!(await chatWorker.hasGroup(conversationId)).has) {
+      await chatWorker.createGroup(conversationId);
+      await this.mlsAddDevices(conversationId, [{ userId: this.me!.id }], { commit: false }).catch(() => 0); // my other devices
+    }
     await this.refreshConversations();
     await this.showCached(conversationId);
     return conversationId;
@@ -872,43 +916,60 @@ class ChatClient {
     if (!title.trim()) return null;
     const { conversationId, memberIds } = await api.chat.createGroup(title.trim(), cleaned, opts);
     await chatWorker.createGroup(conversationId);
-    for (const userId of memberIds) {
-      await this.mlsAddMember(conversationId, userId);
-    }
+    // Every member's devices and my own other ones, in one commit (nobody else is in the group yet to need it).
+    if (this.me) await this.mlsAddDevices(conversationId, [...memberIds.map((userId) => ({ userId })), { userId: this.me.id }], { commit: false });
     await this.refreshConversations();
     return conversationId;
   }
 
-  /** Claim the peer's KeyPackage, add them to the MLS group, relay the Welcome + commit. */
+  /** Add a person to the MLS group: every device they use (ADR-0045), in one commit. */
   private async mlsAddMember(conversationId: string, userId: string): Promise<void> {
-    let claim: { userId: string; keyPackage: string };
-    try {
-      claim = await api.chat.claimKeyPackage({ userId });
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
-        throw new Error(`That person hasn't opened Chat yet (no encryption keys published). Ask them to open the Chat page once, then try again.`);
-      }
-      throw e;
-    }
-    const { welcome, commit } = await chatWorker.addMember(conversationId, claim.keyPackage);
-    // The worker has already stored the new epoch. Existing members need the commit (the new member gets
-    // the state from the Welcome instead), so it is queued before anything else can run: a message
-    // encrypted after it queues behind it, and it reaches the existing members even if relaying the
-    // Welcome fails below — then only the new member is left out, and removing and re-adding them recovers.
-    this.sendCommit(conversationId, commit).catch(() => undefined); // nobody waits on an add commit
-    for (let attempt = 1; ; attempt++) {
+    await this.mlsAddDevices(conversationId, [{ userId }], { commit: true });
+  }
+
+  /**
+   * Claim a KeyPackage for each device of these people (for me: my other devices, or the listed ones), add them all in
+   * one commit and relay the one Welcome to each device. `commit: false` when nobody else is in the group yet (a group
+   * just created) — the joiners get the state from the Welcome. Resolves to how many devices were added.
+   */
+  private async mlsAddDevices(conversationId: string, targets: Array<{ userId: string; deviceIds?: string[] }>, opts: { commit: boolean }): Promise<number> {
+    const claims: Array<{ userId: string; deviceId: string | null; keyPackage: string }> = [];
+    for (const t of targets) {
       try {
-        await api.chat.relayWelcome(conversationId, claim.userId, welcome);
-        return;
+        const res = await api.chat.claimDevices({ userId: t.userId }, t.deviceIds);
+        for (const p of res.packages) claims.push({ userId: res.userId, deviceId: p.deviceId, keyPackage: p.keyPackage });
       } catch (e) {
-        if (attempt === 3) {
-          throw new Error(
-            `The invitation couldn't be delivered to that person (${e instanceof Error ? e.message : String(e)}). Remove them from the group and add them again.`,
-          );
+        // My own other devices may have no keys yet; they are added when they do. Anyone else must have some.
+        if (t.userId === this.me?.id) continue;
+        if (e instanceof ApiError && e.status === 409) {
+          throw new Error(`That person hasn't opened Chat yet (no encryption keys published). Ask them to open the Chat page once, then try again.`);
         }
-        await new Promise((r) => setTimeout(r, attempt * 1500));
+        throw e;
       }
     }
+    if (!claims.length) return 0;
+    const { welcome, commit } = await chatWorker.addMembers(
+      conversationId,
+      claims.map((c) => c.keyPackage),
+    );
+    // The worker has already stored the new epoch. Existing members need the commit (the new devices get the state
+    // from the Welcome instead), so it is queued before anything else can run: a message encrypted after it queues
+    // behind it, and it reaches the existing members even if relaying a Welcome fails below.
+    if (opts.commit) this.sendCommit(conversationId, commit).catch(() => undefined); // nobody waits on an add commit
+    for (const c of claims) {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await api.chat.relayWelcome(conversationId, c.userId, welcome, c.deviceId);
+          break;
+        } catch (e) {
+          if (attempt === 3) {
+            throw new Error(`The invitation couldn't be delivered (${e instanceof Error ? e.message : String(e)}). Remove them from the group and add them again.`);
+          }
+          await new Promise((r) => setTimeout(r, attempt * 1500));
+        }
+      }
+    }
+    return claims.length;
   }
 
   /** Add someone to an existing group (owner or admin — the server enforces it). */
@@ -943,6 +1004,138 @@ class ChatClient {
     if (p.slowModeSec !== undefined) await this.groupEvent(conversationId, 'slow', undefined, String(p.slowModeSec ?? 0));
   }
 
+  // ── linked devices ──
+
+  /** This browser's device for the account: the stored one if the server still knows it, else a newly registered one. */
+  private async ensureDevice(): Promise<{ id: string; approved: boolean }> {
+    const rec = await getDeviceRecord().catch(() => null);
+    if (rec) {
+      setDeviceToken(`${rec.id}.${rec.secret}`);
+      const mine = (await api.chat.listDevices()).find((d) => d.current);
+      if (mine) {
+        if (mine.approved && rec.code) await putDeviceRecord({ id: rec.id, secret: rec.secret });
+        this.emit({ device: { id: rec.id, approved: mine.approved, ...(!mine.approved && rec.code ? { code: rec.code, codeExpiresAt: rec.codeExpiresAt ?? 0 } : {}) } });
+        return { id: rec.id, approved: mine.approved };
+      }
+      // Removed from another device (or never finished): this browser starts over as a new device.
+      setDeviceToken(null);
+      await putDeviceRecord(null);
+    }
+    const res = await api.chat.registerDevice({ hasConversations: await hasGroupState().catch(() => false) });
+    if (!res.secret) throw new Error('The server did not set this browser up as a device.');
+    await putDeviceRecord({ id: res.device.id, secret: res.secret, ...(res.code ? { code: res.code, codeExpiresAt: res.codeExpiresAt ?? 0 } : {}) });
+    setDeviceToken(`${res.device.id}.${res.secret}`);
+    this.emit({ device: { id: res.device.id, approved: res.device.approved, ...(res.code ? { code: res.code, codeExpiresAt: res.codeExpiresAt } : {}) } });
+    return { id: res.device.id, approved: res.device.approved };
+  }
+
+  /** Wait until a device I already use approves this one (it shows `state.device.code`); checks every few seconds. */
+  private async waitForApproval(): Promise<void> {
+    for (;;) {
+      if (this.stopped) throw new Error('stopped');
+      await new Promise((r) => setTimeout(r, 3000));
+      const mine = (await api.chat.listDevices().catch(() => [])).find((d) => d.current);
+      if (mine?.approved) {
+        const rec = await getDeviceRecord().catch(() => null);
+        if (rec) await putDeviceRecord({ id: rec.id, secret: rec.secret });
+        this.emit({ device: { id: mine.id, approved: true } });
+        return;
+      }
+      if (!mine) {
+        // Its code expired and was replaced, or it was removed: register again for a fresh code. The new device id is
+        // a new MLS identity, so the worker takes it before making the new KeyPackages.
+        setDeviceToken(null);
+        await putDeviceRecord(null);
+        const fresh = await this.ensureDevice();
+        if (this.me) await chatWorker.init(this.me.id, fresh.id);
+        const { published } = await chatWorker.generateKeyPackages(KEY_PACKAGE_TARGET);
+        if (published.length) await api.chat.publishKeyPackages(published);
+      }
+    }
+  }
+
+  /**
+   * Keep my devices in step in every conversation this device has: add an approved device of mine that is missing
+   * (one of my devices takes the server's lock first, so two never commit at once), and remove the leaves of my
+   * devices that were removed. Runs at start, when a device is approved here, and when my devices change.
+   */
+  async syncMyDevices(): Promise<void> {
+    const me = this.me;
+    const current = this.state.device;
+    if (!me || !current?.approved) return;
+    const devices = await api.chat.listDevices().catch(() => null);
+    if (!devices) return;
+    const approved = devices.filter((d) => d.approved);
+    const legacyApproved = approved.some((d) => d.legacy);
+    const iAmLegacy = !!devices.find((d) => d.current)?.legacy;
+    for (const c of this.allConversations()) {
+      if (!(await chatWorker.hasGroup(c.id).catch(() => ({ has: false }))).has) continue;
+      const ids = new Set((await chatWorker.memberIdentities(c.id)).identities);
+      const missing = approved.filter((d) => d.id !== current.id && !ids.has(`${me.id}/${d.id}`) && !(d.legacy && ids.has(me.id)));
+      const gone = [...ids].filter(
+        (id) => (id.startsWith(`${me.id}/`) && id !== `${me.id}/${current.id}` && !approved.some((d) => id === `${me.id}/${d.id}`)) || (id === me.id && !legacyApproved && !iAmLegacy),
+      );
+      if (!missing.length && !gone.length) continue;
+      // eslint-disable-next-line no-console
+      console.info('chat: devices in step', c.id, { missing: missing.map((d) => d.id), gone });
+      await this.serial(c.id, async () => {
+        if (gone.length) {
+          const { commit } = await chatWorker.removeIdentities(c.id, gone);
+          // Queued, not awaited: its confirmation may need this conversation's chain, which this task holds.
+          if (commit) this.sendCommit(c.id, commit).catch(() => undefined);
+        }
+        const take: string[] = [];
+        for (const d of missing) {
+          try {
+            await api.chat.lockDeviceAdd(c.id, d.id);
+            take.push(d.id);
+          } catch {
+            /* another of my devices is adding it (or did) */
+          }
+        }
+        if (!take.length) return;
+        try {
+          const added = await this.mlsAddDevices(c.id, [{ userId: me.id, deviceIds: take }], { commit: true });
+          if (!added) throw new Error('no keys yet');
+        } catch {
+          for (const id of take) await api.chat.releaseDeviceAdd(c.id, id).catch(() => undefined);
+        }
+      });
+    }
+  }
+
+  /** My devices, for Settings. */
+  listDevices(): Promise<DeviceDTO[]> {
+    return api.chat.listDevices();
+  }
+
+  async renameDeviceName(deviceId: string, name: string): Promise<void> {
+    await api.chat.renameDevice(deviceId, name);
+  }
+
+  /** Approve a waiting device by the code it shows, then add it to every conversation this device has. */
+  async approveDevice(code: string): Promise<void> {
+    await api.chat.approveDevice(code);
+    await this.syncMyDevices();
+  }
+
+  /**
+   * Remove one of my devices: the server stops it at once, and its leaves leave every conversation this device has (an
+   * MLS commit each), which is what stops it reading what comes next. Removing this device signs it out of chat.
+   */
+  async removeDevice(deviceId: string): Promise<void> {
+    await api.chat.removeDevice(deviceId);
+    if (deviceId === this.state.device?.id) return;
+    await this.syncMyDevices();
+  }
+
+  /** A fresh link code for this waiting device (the old one expired). */
+  async renewLinkCode(): Promise<void> {
+    const id = this.state.device?.id;
+    if (!id || this.state.device?.approved) return;
+    await api.chat.removeDevice(id).catch(() => undefined); // waitForApproval notices and registers again
+  }
+
   // ── stories ──
 
   /** My story conversation, made (with its one-member MLS group) the first time. */
@@ -956,6 +1149,7 @@ class ChatClient {
         throw new Error('Your stories were started in another browser. Post from there, or restore a backup of it here.');
       }
       await chatWorker.createGroup(conversationId);
+      if (this.me) await this.mlsAddDevices(conversationId, [{ userId: this.me.id }], { commit: false }).catch(() => 0); // my other devices
     }
     await this.refreshConversations();
     return conversationId;
@@ -1198,17 +1392,24 @@ class ChatClient {
     if ((await chatWorker.hasGroup(conversationId)).has) return;
     await this.processWelcomes();
     if ((await chatWorker.hasGroup(conversationId)).has) return;
-    let claim: { userId: string; keyPackage: string };
+    // Every device of theirs and my own other devices join in one commit, from one Welcome (ADR-0045).
+    let peer: { userId: string; packages: Array<{ deviceId: string | null; keyPackage: string }> };
     try {
-      claim = await api.chat.claimKeyPackage(target);
+      peer = await api.chat.claimDevices(target);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         throw new Error(`${label} hasn't opened Chat yet (no encryption keys published). Ask them to open the Chat page once, then try again.`);
       }
       throw e;
     }
-    const { welcome } = await chatWorker.startDm(conversationId, claim.keyPackage);
-    await api.chat.relayWelcome(conversationId, claim.userId, welcome);
+    const mine = this.me ? await api.chat.claimDevices({ userId: this.me.id }).catch(() => ({ userId: this.me!.id, packages: [] })) : null;
+    const claims = [...peer.packages.map((p) => ({ ...p, userId: peer.userId })), ...(mine ? mine.packages.map((p) => ({ ...p, userId: mine.userId })) : [])];
+    await chatWorker.createGroup(conversationId);
+    const { welcome } = await chatWorker.addMembers(
+      conversationId,
+      claims.map((c) => c.keyPackage),
+    );
+    for (const c of claims) await api.chat.relayWelcome(conversationId, c.userId, welcome, c.deviceId);
   }
 
   // ── outgoing content ──
@@ -1932,7 +2133,14 @@ class ChatClient {
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) gone = true;
         else throw e;
       }
-    }).then(() => {
+    }).then(async () => {
+      // The catch-up reads only after this device's cursor; a frame stored before the cursor moved past it is
+      // settled from the newest history instead (it must never be sent twice: a commit sent twice splits the group).
+      if (this.outbox.includes(entry) && !gone) {
+        const recent = await api.chat.listMessages(entry.conversationId, { limit: 50 }).catch(() => [] as ChatMessageDTO[]);
+        const stored = recent.find((m) => m.senderId === this.me?.id && m.ciphertext === entry.ciphertext);
+        if (stored) await this.settle(entry, stored.seq, stored.expiresAt);
+      }
       if (this.inFlight?.clientId === clientId) this.inFlight = null;
       if (!this.outbox.includes(entry)) {
         this.pump(); // the catch-up found it on the server and settled it
@@ -2013,7 +2221,8 @@ class ChatClient {
   private connectWs(): void {
     if (this.stopped) return;
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    const token = getDeviceToken();
+    const ws = token ? new WebSocket(`${proto}://${location.host}/ws`, [`cf-device.${token}`]) : new WebSocket(`${proto}://${location.host}/ws`);
     this.ws = ws;
     ws.onopen = () => {
       for (const c of this.allConversations()) this.wsSend({ t: 'sub', conversationId: c.id });
@@ -2034,9 +2243,16 @@ class ChatClient {
         // ignore non-JSON frames
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (this.ws !== ws) return; // an old socket, or forgetDevice closed it
       this.synced = false;
+      if (e.code === 4401) {
+        // This browser was removed from my devices (or its device is unknown): it holds no live keys any more. Stop
+        // reconnecting; opening Chat again sets it up as a new device to link.
+        this.stopped = true;
+        this.emit({ error: 'This browser was removed from your devices. Reload to link it again.' });
+        return;
+      }
       if (this.inFlight) {
         // Its fate is unknown; the catch-up after reconnecting settles or resends it.
         if (this.inFlight.timer) clearTimeout(this.inFlight.timer);
@@ -2069,7 +2285,16 @@ class ChatClient {
         if (!this.convById(f.conversationId)) void this.refreshConversations().catch(() => undefined);
         // The sender stopped typing: their message is here.
         this.clearTyping(f.conversationId, f.senderId);
-        const m: ChatMessageDTO = { id: f.id, conversationId: f.conversationId, senderId: f.senderId, seq: f.seq, ciphertext: f.ciphertext, createdAt: f.createdAt, ...(f.expiresAt ? { expiresAt: f.expiresAt } : {}) };
+        const m: ChatMessageDTO = {
+          id: f.id,
+          conversationId: f.conversationId,
+          senderId: f.senderId,
+          ...(f.senderDevice ? { senderDevice: f.senderDevice } : {}),
+          seq: f.seq,
+          ciphertext: f.ciphertext,
+          createdAt: f.createdAt,
+          ...(f.expiresAt ? { expiresAt: f.expiresAt } : {}),
+        };
         void this.serial(f.conversationId, async () => {
           const cursor = (await getCursor(f.conversationId)) ?? 0;
           if (m.seq <= cursor) return; // a catch-up already processed it
@@ -2109,6 +2334,11 @@ class ChatClient {
         break;
       case 'folders':
         void this.loadFolders();
+        break;
+      case 'devices':
+        // A device of mine was approved (here or elsewhere), renamed or removed.
+        this.emit({ devicesVersion: this.state.devicesVersion + 1 });
+        void this.syncMyDevices();
         break;
       case 'deleted': {
         // Drop the cached plaintext too — otherwise "delete for everyone" would only hide it.

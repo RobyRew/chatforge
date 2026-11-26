@@ -237,6 +237,19 @@ video).
 - **Reply threads** come from the `replyTo` each reply carries: replies to replies belong to the first message,
   which shows "N replies" and opens the thread in a sheet.
 
+## Linked devices
+
+- Every browser an account chats in is a device (`chat_devices`) with its own MLS keys: its leaves carry the identity
+  `<user id>/<device id>` (the first device's leaves in older conversations carry the bare user id). Requests prove the
+  device with `x-cf-device: <id>.<secret>`; the WebSocket with the subprotocol `cf-device.<id>.<secret>`.
+- The first device is approved when it registers; a later one shows an 8-digit code that a device already approved
+  enters (Settings → Chat → Devices). Until then it can publish KeyPackages but receives nothing.
+- Adding a person to a conversation adds all their approved devices in one commit, with one Welcome relayed to each.
+  Only my own devices add my new device to existing conversations, taking a per-conversation lock first.
+- Each message records the device that sent it; my other devices decrypt it and show it as mine.
+- Removing a device revokes it on the server (sockets closed, no history, no KeyPackages) and my other device removes
+  its leaves from every conversation. A new device starts empty.
+
 ## Stories
 
 - Each person has one conversation of kind `story` (`POST /api/chat/stories`), an MLS group whose members are their
@@ -355,6 +368,7 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | That a message was sent without sound | **Yes** | The server marks the push silent |
 | Scheduled messages, sticker collections | **No** | Kept on the sender's device; a scheduled message is encrypted and sent when due |
 | Story posts | **Ciphertext only** | An MLS group per person; deleted by the server after a day |
+| My devices (name from the browser, when added, last active) and which device sent each message | **Yes** | The server authenticates devices, routes Welcomes to them and lets my other devices skip only their own sends |
 | Who is in someone's story audience, who viewed a story (receipts shared), story settings | **Yes** | The server routes posts, enforces who may be in an audience and relays views to the owner; it does not tell viewers about each other |
 | Disappearing-message timer and each message's expiry time | **Yes** | The server deletes expired ciphertext itself |
 | Who blocked whom | **Yes** | The server is what withholds delivery and presence |

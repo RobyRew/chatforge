@@ -9,6 +9,7 @@ import { Icon } from '../../ui/Icon';
 import { ContactsSection } from './ContactsSection';
 import { badgeCount, ConversationList, folderRows, type ListFilter, type ListView } from './ConversationList';
 import { FoldersSheet } from './Folders';
+import { LinkDeviceScreen } from './LinkDevice';
 import { StoriesBar, StoryComposer, StoryViewer } from './Stories';
 import { NewChat } from './NewChat';
 import { StarredSheet } from './StarredSheet';
@@ -121,6 +122,7 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   };
   const back = (): void => setFocus('list');
 
+  if (state.device && !state.device.approved) return <LinkDeviceScreen state={state} />;
   return (
     <div className="cf-chat-host">
       <div className="cf-chat" data-focus={focus}>

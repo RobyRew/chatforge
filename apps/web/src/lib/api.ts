@@ -3,6 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
+import { DEVICE_HEADER, type DeviceDTO } from '@chatforge/types';
 import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, StorySettings, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Group permissions an admin changes. `slowModeSec`: one of SLOW_MODE_OPTIONS, or null for off. */
@@ -37,11 +38,22 @@ async function toError(res: Response): Promise<ApiError> {
   return new ApiError(message, res.status);
 }
 
+/** This browser's linked-device token (`<id>.<secret>`, ADR-0045), sent with every chat request once known. */
+let deviceToken: string | null = null;
+export function setDeviceToken(token: string | null): void {
+  deviceToken = token;
+}
+export function getDeviceToken(): string | null {
+  return deviceToken;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...((init?.headers as Record<string, string> | undefined) ?? {}) };
+  if (deviceToken && path.startsWith('/api/chat')) headers[DEVICE_HEADER] = deviceToken;
   const res = await fetch(`${BASE}${path}`, {
     credentials: 'include',
-    headers: init?.body ? { 'Content-Type': 'application/json' } : undefined,
     ...init,
+    headers,
   });
   if (!res.ok) throw await toError(res);
   return (await res.json()) as T;
@@ -186,10 +198,24 @@ export const api = {
     keyPackageCount: (): Promise<number> => get<{ count: number }>('/api/chat/keypackages').then((r) => r.count),
     /** Withdraw my unclaimed KeyPackages (their private halves are about to be deleted with this browser's data). */
     withdrawKeyPackages: (): Promise<number> => del<{ withdrawn: number }>('/api/chat/keypackages').then((r) => r.withdrawn),
-    publishKeyPackages: (deviceId: string, keyPackages: string[]): Promise<{ published: number }> =>
-      post('/api/chat/keypackages', { deviceId, keyPackages }),
+    publishKeyPackages: (keyPackages: string[]): Promise<{ published: number }> => post('/api/chat/keypackages', { keyPackages }),
     claimKeyPackage: (target: { userId?: string; email?: string; username?: string }): Promise<{ userId: string; keyPackage: string }> =>
       post('/api/chat/keypackages/claim', target),
+    /** One KeyPackage per device of a person (`deviceId` null: someone who has no devices yet). */
+    claimDevices: (
+      target: { userId?: string; email?: string; username?: string },
+      deviceIds?: string[],
+    ): Promise<{ userId: string; packages: Array<{ deviceId: string | null; keyPackage: string }> }> =>
+      post('/api/chat/keypackages/claim-devices', { ...target, ...(deviceIds ? { deviceIds } : {}) }),
+
+    registerDevice: (input: { name?: string; hasConversations?: boolean }): Promise<{ device: { id: string; approved: boolean; name?: string }; secret?: string; code?: string; codeExpiresAt?: number }> =>
+      post('/api/chat/devices', input),
+    listDevices: (): Promise<DeviceDTO[]> => get<{ devices: DeviceDTO[] }>('/api/chat/devices').then((r) => r.devices),
+    approveDevice: (code: string): Promise<{ deviceId: string }> => post('/api/chat/devices/approve', { code }),
+    renameDevice: (deviceId: string, name: string): Promise<{ ok: boolean }> => patch(`/api/chat/devices/${deviceId}`, { name }),
+    removeDevice: (deviceId: string): Promise<{ ok: boolean }> => del(`/api/chat/devices/${deviceId}`),
+    lockDeviceAdd: (conversationId: string, deviceId: string): Promise<{ ok: boolean }> => post(`/api/chat/conversations/${conversationId}/device-adds/${deviceId}`),
+    releaseDeviceAdd: (conversationId: string, deviceId: string): Promise<{ ok: boolean }> => del(`/api/chat/conversations/${conversationId}/device-adds/${deviceId}`),
 
     createGroup: (title: string, members: string[], opts: { broadcast?: boolean; description?: string } = {}): Promise<{ conversationId: string; memberIds: string[] }> =>
       post('/api/chat/groups', { title, members, ...opts }),
@@ -213,8 +239,8 @@ export const api = {
       del(`/api/chat/conversations/${conversationId}/members/${userId}`),
 
     listWelcomes: (): Promise<WelcomeDTO[]> => get<{ welcomes: WelcomeDTO[] }>('/api/chat/welcomes').then((r) => r.welcomes),
-    relayWelcome: (conversationId: string, recipientId: string, welcome: string): Promise<{ id: string }> =>
-      post('/api/chat/welcomes', { conversationId, recipientId, welcome }),
+    relayWelcome: (conversationId: string, recipientId: string, welcome: string, recipientDeviceId?: string | null): Promise<{ id: string }> =>
+      post('/api/chat/welcomes', { conversationId, recipientId, welcome, ...(recipientDeviceId ? { recipientDeviceId } : {}) }),
     ackWelcome: (id: string): Promise<{ ok: boolean }> => del(`/api/chat/welcomes/${id}`),
 
     listContacts: (): Promise<ContactDTO[]> => get<{ contacts: ContactDTO[] }>('/api/chat/contacts').then((r) => r.contacts),

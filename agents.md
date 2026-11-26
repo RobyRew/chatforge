@@ -1036,6 +1036,43 @@ first time is N MLS adds. A story started in one browser can only be posted to f
 as with groups.
 **Status:** Accepted.
 
+## ADR-0045 — Linked devices (2026-11-26) · Accepted
+
+**Context:** every reference app lets one account use several devices. Here group state lived in one browser per
+account (ADR-0034); a second browser published KeyPackages into the same pool, so a new conversation reached only
+whichever device's package was claimed, and its start withdrew the first browser's packages.
+**Decision:**
+- **Each browser is a device** (`chat_devices`, migration `0020`) with its own MLS leaves: credential identity
+  `<user id>/<device id>` (the account's first device keeps the bare user id in conversations from before; the server
+  flags it `legacy`). A device proves itself with a secret (`x-cf-device: <id>.<secret>`; WebSocket subprotocol
+  `cf-device.<id>.<secret>`), stored as a SHA-256 hash. The first device is approved on registration; a later one waits
+  until a device already approved enters the 8-digit code it shows (10 minutes, five wrong codes per 10 minutes). A
+  stolen session alone cannot add a device that receives anything.
+- **Adding a person adds every approved device of theirs** in one commit with one Welcome
+  (`MlsProvider.addMembers`), relayed to each device (`mls_welcomes.recipient_device_id`); new conversations also take
+  my own other devices. `POST /keypackages/claim-devices` hands out one KeyPackage per approved device (the older single
+  package for someone with no devices yet).
+- **Only my own devices add my new device** to existing conversations, never other members (so the server cannot
+  slip a device in through them): the approving device does it at once, any of my devices repairs a gap at start, and
+  a server lock per conversation and device (`chat_device_adds`) keeps two of mine from committing at the same epoch.
+- **Messages carry the sending device** (`chat_messages.sender_device_id`, `senderDevice` on the wire): my other devices
+  decrypt what I send (a separate leaf) and show it as mine; only this device's own sends are skipped.
+- **Removing a device** revokes it on the server (its sockets close with 4401, it can no longer fetch history, publish
+  KeyPackages or connect) and my remaining device removes its leaves from every conversation in one commit each
+  (`MlsProvider.removeMembers`), which is what stops it decrypting anything new. Removing a person removes all their
+  leaves. Signing out with "remove my chats" removes the device too.
+- **Safety numbers** cover all of a person's devices (their signature keys, sorted and joined); for a single device the
+  number is unchanged, so existing verifications stand.
+- A new device starts empty (as in Signal): messages from before it was linked stay on the devices that have them.
+
+**Consequences:** the server knows each account's devices (names from the user agent, when added, last seen) and which
+device sent each message. Concurrent commits from different members can still split a group (an existing limit of the
+group design: the server does not enforce epoch order). Restoring a backup moves a device to another browser rather
+than adding one. Fixed while testing: a send whose `delivered` was lost after the cursor had moved past it was resent
+(a resent commit splits the group) — queued frames are now settled from the newest history before any resend, and the
+device sync no longer waits on its own commit while holding the conversation's queue.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1105,4 +1142,5 @@ against (2026-06-01):
 - [x] **Platform (ADR-0042)** — Saved messages, live-chat export to WhatsApp/Telegram/HTML/Markdown/UniversalChat or the Vault, passphrase-sealed chat backups and restore, Web Push (RFC 8291/8292 on node:crypto, content-free) with a service worker, installable PWA with app badge, profile links; migration `0017`.
 - [x] **ADR-0043 — organising and sending** — chat folders (server-stored document, tabs), slow mode (server-enforced, `refused` frame, client holds and resends), send without sound, send later (device-held, encrypted when due), stickers (device collection, sent encrypted), reply threads (from `replyTo`), outdated-tab notice. Migration `0018`.
 - [x] **ADR-0044 — stories** — one story conversation per person (24 h, owner-only posting, no pushes), audience from story settings with a server connection check, viewers kept apart (summaries, peers, receipts), views from read receipts, replies to the DM. Migration `0019`.
-- [ ] Roadmap next: multi-device accounts (each device an MLS leaf), group calls (needs an SFU decision), a reachable TURN relay; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **ADR-0045 — linked devices** — a device per browser with its own MLS leaves, approval by code from an existing device, every device added in one commit, sender device on messages, removal revokes and removes leaves, safety numbers over all devices. Migration `0020`.
+- [ ] Roadmap next: group calls (needs an SFU decision), a reachable TURN relay; server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

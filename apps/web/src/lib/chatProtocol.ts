@@ -4,7 +4,7 @@
  * the worker (and the worker's IndexedDB). Public artifacts cross as base64.
  */
 export type ChatWorkerRequest =
-  | { id: string; type: 'init'; userId: string }
+  | { id: string; type: 'init'; userId: string; deviceId?: string | null }
   | { id: string; type: 'generateKeyPackages'; count: number }
   | { id: string; type: 'bundleCount' }
   | { id: string; type: 'startDm'; conversationId: string; peerKeyPackage: string }
@@ -16,6 +16,12 @@ export type ChatWorkerRequest =
   | { id: string; type: 'createGroup'; conversationId: string }
   | { id: string; type: 'addMember'; conversationId: string; peerKeyPackage: string }
   | { id: string; type: 'removeMember'; conversationId: string; peerId: string }
+  /** Add several leaves (every device of a person) in one commit; one Welcome for all of them. */
+  | { id: string; type: 'addMembers'; conversationId: string; keyPackages: string[] }
+  /** Remove the leaves with these exact identities (a removed device) in one commit. */
+  | { id: string; type: 'removeIdentities'; conversationId: string; identities: string[] }
+  /** The MLS identities in the group (`<user id>` or `<user id>/<device id>`). */
+  | { id: string; type: 'memberIdentities'; conversationId: string }
   | { id: string; type: 'sealSignal'; conversationId: string; plaintext: string }
   | { id: string; type: 'openSignal'; conversationId: string; sealed: string };
 

@@ -34,7 +34,7 @@ export const chatWorker = {
     for (const p of pending.values()) p.reject(new Error('chat worker stopped'));
     pending.clear();
   },
-  init: (userId: string): Promise<unknown> => call({ id: rid(), type: 'init', userId }),
+  init: (userId: string, deviceId?: string | null): Promise<unknown> => call({ id: rid(), type: 'init', userId, deviceId: deviceId ?? null }),
   generateKeyPackages: (count: number): Promise<{ published: string[] }> => call({ id: rid(), type: 'generateKeyPackages', count }),
   bundleCount: (): Promise<{ count: number }> => call({ id: rid(), type: 'bundleCount' }),
   startDm: (conversationId: string, peerKeyPackage: string): Promise<{ welcome: string }> =>
@@ -53,6 +53,11 @@ export const chatWorker = {
     call({ id: rid(), type: 'addMember', conversationId, peerKeyPackage }),
   removeMember: (conversationId: string, peerId: string): Promise<{ commit: string | null }> =>
     call({ id: rid(), type: 'removeMember', conversationId, peerId }),
+  addMembers: (conversationId: string, keyPackages: string[]): Promise<{ welcome: string; commit: string }> =>
+    call({ id: rid(), type: 'addMembers', conversationId, keyPackages }),
+  removeIdentities: (conversationId: string, identities: string[]): Promise<{ commit: string | null }> =>
+    call({ id: rid(), type: 'removeIdentities', conversationId, identities }),
+  memberIdentities: (conversationId: string): Promise<{ identities: string[] }> => call({ id: rid(), type: 'memberIdentities', conversationId }),
   /** Seal call signaling with a key exported from the group's current epoch (the message ratchet is untouched). */
   sealSignal: (conversationId: string, plaintext: string): Promise<{ sealed: string }> => call({ id: rid(), type: 'sealSignal', conversationId, plaintext }),
   openSignal: (conversationId: string, sealed: string): Promise<{ plaintext: string }> => call({ id: rid(), type: 'openSignal', conversationId, sealed }),

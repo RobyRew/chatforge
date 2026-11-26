@@ -211,6 +211,9 @@ chatModule.get('/conversations/:id/messages', requirePermission('chat:use'), asy
   const me = c.get('user')!;
   const id = c.req.param('id');
   if (!(await getChatRepo().isMember(id, me.id))) return c.json({ error: 'forbidden' }, 403);
+  // Once the account has linked devices, history goes only to an approved one: a removed browser keeps its session
+  // cookie, and must not keep fetching what its old keys could still decrypt.
+  if (!(await thisDevice(c, me.id))?.approved && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'this browser is not one of your devices' }, 403);
   // `afterSeq` pages forward from a client's cursor (oldest first); `beforeSeq` pages back. Both were
   // passed through Number() unchecked before, and `limit` had no ceiling.
   const afterSeq = seqParam(c.req.query('afterSeq'));

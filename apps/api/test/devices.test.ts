@@ -184,6 +184,10 @@ describe('devices on the socket', () => {
     expect((await rest(`/api/chat/devices/${a2.id}`, 'DELETE', undefined, A, a1.token)).status).toBe(200);
     expect(await two.waitClosed()).toBe(4401);
     expect((await json<{ devices: DeviceDTO[] }>(await rest('/api/chat/devices', 'GET', undefined, A, a1.token))).devices.map((d) => d.id)).not.toContain(a2.id);
+    // History goes only to an approved device once the account has devices.
+    expect((await rest(`/api/chat/conversations/${conversationId}/messages`, 'GET', undefined, A, a2.token)).status).toBe(403);
+    expect((await rest(`/api/chat/conversations/${conversationId}/messages`, 'GET', undefined, A)).status).toBe(403);
+    expect((await rest(`/api/chat/conversations/${conversationId}/messages`, 'GET', undefined, A, a1.token)).status).toBe(200);
     // The removed device no longer counts as a device at all.
     expect(await json(await rest('/api/chat/devices', 'GET', undefined, A, a2.token))).toMatchObject({ devices: expect.not.arrayContaining([expect.objectContaining({ current: true })]) });
     one.close();

@@ -141,6 +141,50 @@ describe('groups (P6): add + remove with real commits', () => {
   });
 });
 
+describe('linked devices: several leaves per person (ADR-0045)', () => {
+  it('adds every device of a person in one commit with one Welcome, so each device reads, and my own other device reads what I send', async () => {
+    const mls = await createMlsProvider();
+    const aLaptop = await mls.generateKeyPackage(enc('alice/laptop'));
+    const aPhone = await mls.generateKeyPackage(enc('alice/phone'));
+    const bLaptop = await mls.generateKeyPackage(enc('bob/laptop'));
+    const bPhone = await mls.generateKeyPackage(enc('bob/phone'));
+    let laptop = await mls.createGroup(enc('dm-devices'), aLaptop);
+    const add = await mls.addMembers(laptop, [aPhone.publicPackage, bLaptop.publicPackage, bPhone.publicPackage]);
+    laptop = add.groupState;
+    let phone = await mls.joinGroup(add.welcome, aPhone);
+    let bob1 = await mls.joinGroup(add.welcome, bLaptop);
+    let bob2 = await mls.joinGroup(add.welcome, bPhone);
+    expect((await mls.groupMembers(laptop)).map((m) => dec(m.identity)).sort()).toEqual(['alice/laptop', 'alice/phone', 'bob/laptop', 'bob/phone']);
+
+    const out = await mls.encrypt(laptop, enc('from my laptop'));
+    laptop = out.groupState;
+    for (const [name, state] of [
+      ['phone', phone],
+      ['bob1', bob1],
+      ['bob2', bob2],
+    ] as const) {
+      const r = await mls.decrypt(state, out.ciphertext);
+      if (r.type !== 'application') throw new Error(`${name}: expected an application message`);
+      expect(dec(r.plaintext)).toBe('from my laptop');
+      if (name === 'phone') phone = r.groupState;
+      else if (name === 'bob1') bob1 = r.groupState;
+      else bob2 = r.groupState;
+    }
+
+    // Removing one device (Bob's phone) in one commit: the rest read on, it cannot.
+    const leaf = (await mls.groupMembers(laptop)).find((m) => dec(m.identity) === 'bob/phone')!.leafIndex;
+    const rm = await mls.removeMembers(laptop, [leaf]);
+    laptop = rm.groupState;
+    phone = (await mls.decrypt(phone, rm.commit)).groupState;
+    bob1 = (await mls.decrypt(bob1, rm.commit)).groupState;
+    const after = await mls.encrypt(laptop, enc('after the removal'));
+    const r1 = await mls.decrypt(bob1, after.ciphertext);
+    expect(r1.type === 'application' && dec(r1.plaintext)).toBe('after the removal');
+    await expect(mls.decrypt(bob2, after.ciphertext)).rejects.toThrow();
+    expect((await mls.groupMembers(laptop)).map((m) => dec(m.identity))).not.toContain('bob/phone');
+  });
+});
+
 describe('exporter secret (call signaling)', () => {
   it('is the same for both members of a DM, differs by label, and does not move the message ratchet', async () => {
     const mls = await createMlsProvider();

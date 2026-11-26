@@ -93,6 +93,11 @@ export interface MlsProvider {
   createGroup(groupId: Uint8Array, self: KeyPackageBundle): Promise<Uint8Array>;
   /** Add a member to an existing group (commit an Add proposal). */
   addMember(groupState: Uint8Array, peerKeyPackage: Uint8Array): Promise<AddResult>;
+  /**
+   * Add several leaves in one commit (every device of a person, say). One Welcome serves all of them: relay the same
+   * bytes to each new device.
+   */
+  addMembers(groupState: Uint8Array, keyPackages: Uint8Array[]): Promise<AddResult>;
   /** Convenience: create a group and add one peer in a single step (the 1:1 DM path). */
   startDm(groupId: Uint8Array, self: KeyPackageBundle, peerKeyPackage: Uint8Array): Promise<DmInvite>;
   /** Join a group from a relayed Welcome. Returns the serialized group state. */
@@ -113,6 +118,8 @@ export interface MlsProvider {
    * comes next. Dropping them from the server's member list alone would not.
    */
   removeMember(groupState: Uint8Array, leafIndex: number): Promise<RemoveResult>;
+  /** Remove several leaves (every device of a person, or one removed device) in one commit. */
+  removeMembers(groupState: Uint8Array, leafIndexes: number[]): Promise<RemoveResult>;
   /**
    * A secret every current member derives identically (RFC 9420 §8.5, MLS-Exporter) for `label`, and the epoch it
    * belongs to. It changes with each commit and reveals nothing about message keys. Used to seal call signaling,
@@ -251,6 +258,29 @@ class TsMlsProvider implements MlsProvider {
       welcome: encodeMlsMessage({ welcome: res.welcome, wireformat: 'mls_welcome', version: 'mls10' }),
       commit: encodeMlsMessage(res.commit),
     };
+  }
+
+  async addMembers(groupState: Uint8Array, keyPackages: Uint8Array[]): Promise<AddResult> {
+    if (!keyPackages.length) throw new Error('addMembers needs at least one KeyPackage');
+    const state = deserializeState(groupState);
+    const proposals: Proposal[] = keyPackages.map((kp) => ({ proposalType: 'add', add: { keyPackage: decodeKeyPackage(kp) } }));
+    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: proposals, ratchetTreeExtension: true });
+    res.consumed.forEach(zeroOutUint8Array);
+    if (!res.welcome) throw new Error('Add commit produced no Welcome');
+    return {
+      groupState: serializeState(res.newState),
+      welcome: encodeMlsMessage({ welcome: res.welcome, wireformat: 'mls_welcome', version: 'mls10' }),
+      commit: encodeMlsMessage(res.commit),
+    };
+  }
+
+  async removeMembers(groupState: Uint8Array, leafIndexes: number[]): Promise<RemoveResult> {
+    if (!leafIndexes.length) throw new Error('removeMembers needs at least one leaf');
+    const state = deserializeState(groupState);
+    const proposals: Proposal[] = leafIndexes.map((removed) => ({ proposalType: 'remove', remove: { removed } }));
+    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: proposals, ratchetTreeExtension: true });
+    res.consumed.forEach(zeroOutUint8Array);
+    return { groupState: serializeState(res.newState), commit: encodeMlsMessage(res.commit) };
   }
 
   async startDm(groupId: Uint8Array, self: KeyPackageBundle, peerKeyPackage: Uint8Array): Promise<DmInvite> {

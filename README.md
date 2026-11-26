@@ -28,6 +28,7 @@ See [`agents.md`](./agents.md) for the architecture decision log — the source 
     blocking, message requests, privacy settings, reports to moderators.
   - Slow mode in groups, send without sound, send later, stickers (your own, kept on the device), reply threads.
   - Stories that last a day, for an audience you choose, with views and private replies.
+  - Several devices per account: each browser has its own keys and is linked with a code from one you already use.
   - 1:1 voice and video calls with screen sharing (WebRTC; signaling sealed with an MLS-exported key).
   - Web Push with no content, an installable PWA, encrypted chat backups to move browsers, export of a live chat
     to WhatsApp / Telegram / HTML / Markdown / UniversalChat or the Vault, safety-number verification.
@@ -59,8 +60,8 @@ it is skipped in ordinary unit runs. `npm run dev:local -w @chatforge/api` runs 
 or Logto ([docs/development.md](docs/development.md)).
 
 ## Not yet (next iteration)
-Several devices per account · group calls (needs an SFU) · a reachable TURN relay for calls across networks ·
-api-client codegen from OpenAPI · native apps.
+Group calls (needs an SFU) · a reachable TURN relay for calls across networks · api-client codegen from OpenAPI ·
+native apps.
 (Running status lives at the bottom of [`agents.md`](./agents.md).)
 
 ## Layout

@@ -13,6 +13,10 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 let provider: MlsProvider | null = null;
 let userId = '';
+/** This device's MLS identity: `<user id>/<device id>`, or the bare user id for a device from before linked devices. */
+let identity = '';
+/** The person an MLS identity belongs to. */
+const userOf = (id: string): string => id.split('/')[0] ?? id;
 
 function toB64(u: Uint8Array): string {
   let s = '';
@@ -48,13 +52,15 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
   switch (req.type) {
     case 'init': {
       userId = req.userId;
+      // A linked device's leaves carry `<user id>/<device id>` (ADR-0045); before, the bare user id.
+      identity = req.deviceId ? `${req.userId}/${req.deviceId}` : req.userId;
       setChatDbUser(userId); // this account's database, never another account's (ADR-0034)
       return {};
     }
     case 'generateKeyPackages': {
       const published: string[] = [];
       for (let i = 0; i < req.count; i++) {
-        const kp = await m.generateKeyPackage(enc.encode(userId));
+        const kp = await m.generateKeyPackage(enc.encode(identity));
         await addBundle({ pub: kp.publicPackage, priv: kp.privatePackage });
         published.push(toB64(kp.publicPackage));
       }
@@ -65,7 +71,7 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       return { count: (await allBundles()).length };
     }
     case 'startDm': {
-      const self = await m.generateKeyPackage(enc.encode(userId));
+      const self = await m.generateKeyPackage(enc.encode(identity));
       const invite = await m.startDm(enc.encode(req.conversationId), self, fromB64(req.peerKeyPackage));
       await putGroup(req.conversationId, invite.groupState);
       return { welcome: toB64(invite.welcome) };
@@ -96,8 +102,8 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       return { ciphertext: toB64(out.ciphertext) };
     }
     case 'createGroup': {
-      // A group starts as a one-member MLS group; members are added one at a time below.
-      const self = await m.generateKeyPackage(enc.encode(userId));
+      // A group starts as a one-member MLS group; members are added after.
+      const self = await m.generateKeyPackage(enc.encode(identity));
       const state = await m.createGroup(enc.encode(req.conversationId), self);
       await putGroup(req.conversationId, state);
       return {};
@@ -112,14 +118,36 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       return { welcome: toB64(res.welcome), commit: toB64(res.commit) };
     }
     case 'removeMember': {
+      // Every leaf of the person: each of their devices.
       const state = await getGroup(req.conversationId);
       if (!state) throw new Error('no group state for conversation');
-      const target = (await m.groupMembers(state)).find((x) => dec.decode(x.identity) === req.peerId);
-      if (!target) return { commit: null };
-      const res = await m.removeMember(state, target.leafIndex);
+      const leaves = (await m.groupMembers(state)).filter((x) => userOf(dec.decode(x.identity)) === req.peerId).map((x) => x.leafIndex);
+      if (!leaves.length) return { commit: null };
+      const res = await m.removeMembers(state, leaves);
       await putGroup(req.conversationId, res.groupState);
       // Rotating the secrets is what actually revokes their access; relay this to everyone left.
       return { commit: toB64(res.commit) };
+    }
+    case 'addMembers': {
+      const state = await getGroup(req.conversationId);
+      if (!state) throw new Error('no group state for conversation');
+      const res = await m.addMembers(state, req.keyPackages.map(fromB64));
+      await putGroup(req.conversationId, res.groupState);
+      return { welcome: toB64(res.welcome), commit: toB64(res.commit) };
+    }
+    case 'removeIdentities': {
+      const state = await getGroup(req.conversationId);
+      if (!state) return { commit: null };
+      const leaves = (await m.groupMembers(state)).filter((x) => req.identities.includes(dec.decode(x.identity))).map((x) => x.leafIndex);
+      if (!leaves.length) return { commit: null };
+      const res = await m.removeMembers(state, leaves);
+      await putGroup(req.conversationId, res.groupState);
+      return { commit: toB64(res.commit) };
+    }
+    case 'memberIdentities': {
+      const state = await getGroup(req.conversationId);
+      if (!state) return { identities: [] };
+      return { identities: (await m.groupMembers(state)).map((x) => dec.decode(x.identity)) };
     }
     case 'safetyNumber': {
       // Computed here, in the worker, so signature keys never reach the main thread. The number
@@ -127,9 +155,24 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       // messages against — so a substituted key changes it. That is the MITM check.
       const state = await getGroup(req.conversationId);
       if (!state) throw new Error('no group state for conversation');
+      // Over every device of each person: a device added or removed changes the number, as in Signal.
       const members = await m.groupMembers(state);
-      const self = members.find((x) => dec.decode(x.identity) === userId);
-      const peer = members.find((x) => dec.decode(x.identity) === req.peerId);
+      const party = (who: string): { identity: Uint8Array; signatureKey: Uint8Array } | null => {
+        const keys = members
+          .filter((x) => userOf(dec.decode(x.identity)) === who)
+          .map((x) => x.signatureKey)
+          .sort((a, b) => toB64(a).localeCompare(toB64(b)));
+        if (!keys.length) return null;
+        const joined = new Uint8Array(keys.reduce((n, k) => n + k.length, 0));
+        let at = 0;
+        for (const k of keys) {
+          joined.set(k, at);
+          at += k.length;
+        }
+        return { identity: enc.encode(who), signatureKey: joined };
+      };
+      const self = party(userId);
+      const peer = party(req.peerId);
       if (!self || !peer) return { number: null };
       return { number: await safetyNumber(self, peer) };
     }

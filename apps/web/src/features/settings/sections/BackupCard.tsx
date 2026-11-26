@@ -51,13 +51,22 @@ export function BackupCard({ me }: SettingsSectionProps): ReactNode {
     run(async () => {
       if (!file) return;
       const head = await inspectBackup(file);
-      if (!window.confirm(`Replace the chats in this browser with the backup from ${new Date(head.createdAt).toLocaleString()}? Afterwards keep using only this browser for chat: two browsers with the same keys stop decrypting each other's messages.`)) return;
+      if (
+        !window.confirm(
+          `Replace the chats in this browser with the backup from ${new Date(head.createdAt).toLocaleString()}? This browser becomes the device the backup came from: stop using that one for chat, or the two stop decrypting each other's messages. To chat in both, link this browser as a new device instead (Devices, above).`,
+        )
+      )
+        return;
       await restoreBackup(me.id, file, restorePass);
       location.reload();
     });
 
   return (
-    <Card icon="archive" title="Chat backup and transfer" description="Your chat keys and history exist only in this browser. A backup is one encrypted file you keep; restore it to move your chats.">
+    <Card
+      icon="archive"
+      title="Chat backup and transfer"
+      description="Your chat keys and history exist only in this browser. A backup is one encrypted file you keep; restore it to move this device, history included, to another browser."
+    >
       <div className="cf-backup">
         <form
           className="cf-form"

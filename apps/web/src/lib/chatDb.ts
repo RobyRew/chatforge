@@ -233,6 +233,26 @@ export interface StoredScheduled {
   createdAt: number;
 }
 
+/** This browser's linked device for the account (ADR-0045): its id and the secret it proves itself with. */
+export interface StoredDevice {
+  id: string;
+  secret: string;
+  /** While it waits for approval: the code to show (the server hands it out once) and when it expires. */
+  code?: string;
+  codeExpiresAt?: number;
+}
+export async function getDeviceRecord(): Promise<StoredDevice | null> {
+  return ((await tx<unknown>('meta', 'readonly', (s) => s.get('device'))) as StoredDevice | undefined) ?? null;
+}
+export async function putDeviceRecord(d: StoredDevice | null): Promise<void> {
+  if (d) await tx('meta', 'readwrite', (s) => s.put(d, 'device'));
+  else await tx('meta', 'readwrite', (s) => s.delete('device'));
+}
+/** Whether this database already holds MLS group state (conversations from before linked devices, on first upgrade). */
+export async function hasGroupState(): Promise<boolean> {
+  return (await tx<number>('groups', 'readonly', (s) => s.count())) > 0;
+}
+
 export async function allStickers(): Promise<StoredSticker[]> {
   const db = await openDb();
   return (await storeEntries<StoredSticker>(db, 'stickers')).map(([, v]) => v).sort((a, b) => b.addedAt - a.addedAt);
