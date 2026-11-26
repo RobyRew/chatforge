@@ -57,6 +57,23 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
     return { t: 'presence', userId, online: false, state: 'offline', ...(lastSeenAt != null ? { lastSeenAt } : {}) };
   };
 
+  /**
+   * Whether `viewer` may see `subject`'s online state and last seen: never once the subject blocked the viewer, and
+   * otherwise as the subject's privacy setting says (everyone / people the subject saved / nobody).
+   */
+  const canSeePresence = async (subject: string, viewer: string): Promise<boolean> => {
+    if (await repo.isBlocked(subject, viewer)) return false;
+    const { presenceVisibility } = await repo.getPrivacy(subject);
+    if (presenceVisibility === 'everyone') return true;
+    if (presenceVisibility === 'nobody') return false;
+    return repo.hasContact(subject, viewer);
+  };
+
+  /** Push a presence change of `subject` to every peer allowed to see it. */
+  const sharePresence = async (subject: string, frame: ServerFrame): Promise<void> => {
+    for (const peer of await repo.conversationPeers(subject)) if (await canSeePresence(subject, peer)) sendTo(peer, frame);
+  };
+
   const sendTo = (userId: string, frame: ServerFrame, except?: WebSocket): void => {
     const set = registry.get(userId);
     if (!set) return;
@@ -89,7 +106,8 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
   setBroadcaster((userId, frame) => {
     void (async () => {
       try {
-        for (const peer of await repo.conversationPeers(userId)) sendTo(peer, frame);
+        // Profile changes and the like go to conversation peers, except people this user blocked.
+        for (const peer of await repo.conversationPeers(userId)) if (!(await repo.isBlocked(userId, peer))) sendTo(peer, frame);
       } catch {
         /* best-effort */
       }
@@ -143,7 +161,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
       awayState.set(uid, false);
       try {
         await repo.setLastSeen(uid);
-        for (const peer of await repo.conversationPeers(uid)) sendTo(peer, { t: 'presence', userId: uid, online: true, state: 'online' });
+        await sharePresence(uid, { t: 'presence', userId: uid, online: true, state: 'online' });
       } catch {
         /* presence is best-effort — never tear down the socket over it */
       }
@@ -171,7 +189,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
             if (frame.t === 'active') {
               // user-scoped (no conversation) — broadcast online/away to all peers
               awayState.set(uid, frame.away);
-              for (const peer of await repo.conversationPeers(uid)) sendTo(peer, { t: 'presence', userId: uid, online: true, state: frame.away ? 'away' : 'online' });
+              await sharePresence(uid, { t: 'presence', userId: uid, online: true, state: frame.away ? 'away' : 'online' });
               return;
             }
             if (!(await repo.isMember(frame.conversationId, uid))) {
@@ -184,11 +202,26 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               // Clients subscribe to every conversation on connect and after each refresh, so
               // answering here also covers a conversation created after this socket opened.
               for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m !== uid) send(ws, await presenceOf(m));
+                if (m === uid) continue;
+                // Hidden presence reads as plain "offline" with no last seen; so does that of someone who has not
+                // accepted this conversation yet (a request I sent them).
+                const visible = (await repo.memberAccepted(frame.conversationId, m)) && (await canSeePresence(m, uid));
+                send(ws, visible ? await presenceOf(m) : { t: 'presence', userId: m, online: false, state: 'offline' });
               }
             } else if (frame.t === 'send') {
-              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext);
+              const dm = (await repo.conversationKind(frame.conversationId)) === 'dm';
+              // Replying to a message request accepts it.
+              if (!(await repo.memberAccepted(frame.conversationId, uid))) {
+                await repo.updateMemberSettings(frame.conversationId, uid, { accepted: true });
+                sendTo(uid, { t: 'conversation', conversationId: frame.conversationId });
+              }
+              // Disappearing messages: the conversation's timer at the time it is stored.
+              const ttl = await repo.getMessageTtl(frame.conversationId);
+              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl });
               for (const m of await repo.memberIds(frame.conversationId)) {
+                // In a DM, someone who blocked the sender does not get it (and listMessages leaves it out for them);
+                // the sender still sees it stored, as in WhatsApp, so the block is not announced.
+                if (dm && m !== uid && (await repo.isBlocked(m, uid))) continue;
                 sendTo(
                   m,
                   {
@@ -199,11 +232,12 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                     seq: msg.seq,
                     ciphertext: msg.ciphertext,
                     createdAt: msg.createdAt,
+                    ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}),
                   },
                   ws,
                 );
               }
-              send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq });
+              send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq, ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}) });
               // Record which blobs this message carries so deleting it can reclaim them. The repo
               // only links the sender's own, unattached, same-conversation blobs, so naming
               // someone else's id here achieves nothing.
@@ -224,22 +258,28 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                 sendTo(m, { t: 'deleted', conversationId: frame.conversationId, seq: frame.seq, by: uid });
               }
             } else if (frame.t === 'typing') {
+              // Not from someone who turned typing indicators off or has not accepted the conversation, and not to
+              // people they blocked.
+              if (!(await repo.getPrivacy(uid)).typingIndicators || !(await repo.memberAccepted(frame.conversationId, uid))) return;
               for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m !== uid) sendTo(m, { t: 'typing', conversationId: frame.conversationId, userId: uid });
+                if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, { t: 'typing', conversationId: frame.conversationId, userId: uid });
               }
             } else if (frame.t === 'read') {
-              await repo.setLastRead(frame.conversationId, uid, frame.seq, { receipt: !frame.quiet });
+              // The read-receipts setting is enforced here too, not only by the client; so is a request not accepted.
+              const share = !frame.quiet && (await repo.getPrivacy(uid)).readReceipts && (await repo.memberAccepted(frame.conversationId, uid));
+              await repo.setLastRead(frame.conversationId, uid, frame.seq, { receipt: share });
               const read: ServerFrame = { t: 'read', conversationId: frame.conversationId, userId: uid, seq: frame.seq };
               // The account's other tabs and devices always hear it (their unread counts follow); the other members
               // only when the receipt is shared.
               sendTo(uid, read, ws);
-              if (!frame.quiet) {
-                for (const m of await repo.memberIds(frame.conversationId)) if (m !== uid) sendTo(m, read);
+              if (share) {
+                for (const m of await repo.memberIds(frame.conversationId)) if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, read);
               }
             } else if (frame.t === 'recv') {
+              if (!(await repo.memberAccepted(frame.conversationId, uid))) return;
               await repo.setDelivered(frame.conversationId, uid, frame.seq);
               for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m !== uid) sendTo(m, { t: 'recv', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
+                if (m !== uid && !(await repo.isBlocked(uid, m))) sendTo(m, { t: 'recv', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
               }
             }
           } catch (e) {
@@ -258,9 +298,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               await repo.setLastSeen(uid);
               const lastSeenAt = (await repo.getLastSeen(uid)) ?? Date.now();
               awayState.delete(uid);
-              for (const peer of await repo.conversationPeers(uid)) {
-                sendTo(peer, { t: 'presence', userId: uid, online: false, state: 'offline', lastSeenAt });
-              }
+              await sharePresence(uid, { t: 'presence', userId: uid, online: false, state: 'offline', lastSeenAt });
             }
           } catch {
             /* best-effort cleanup */

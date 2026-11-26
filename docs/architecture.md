@@ -148,6 +148,30 @@ permission, because there is no mechanism that could implement one.
 - The web server's `Permissions-Policy` allows microphone, camera, geolocation and screen capture for the app's own
   origin only, and the CSP allows `blob:` media (decrypted audio and video play from blob URLs).
 
+## Chat management and privacy
+
+- **My own view of a conversation** — muted until, archived, pinned (at most 5), marked unread — lives on my
+  `chat_members` row and follows me across devices. Nobody else sees it. A muted chat does not notify, except
+  when it @mentions me, and is left out of the unread total.
+- **Disappearing messages** are a per-conversation timer the server holds (`chat_conversations.message_ttl`; in a
+  DM either person sets it, in a group the owner). Each message is stored with `expires_at`; a sweeper blanks
+  expired ones every minute like a delete for everyone, reclaims their attachments and tells the members. Clients
+  also drop their decrypted copies on time, including on their next start. Changing the timer leaves an encrypted
+  notice in the timeline.
+- **Blocking** is one-directional and silent. In a DM the blocked person's messages are stored (they see one
+  tick) but never relayed to the blocker and left out of the blocker's history requests; the blocked person stops
+  getting the blocker's presence (a plain "offline" right away), profile changes, typing and receipts, and cannot
+  add the blocker to a group. Groups otherwise keep working.
+- **Message requests.** A DM opened by someone the recipient has not saved and shares no group with starts as a
+  request (`chat_members.accepted = false`). Until the recipient accepts or replies, the gateway shares none of
+  their receipts, typing or presence with the sender. Accepting re-shares the positions held back.
+- **Privacy settings** (`user.presence_visibility`, `group_add_policy`, `read_receipts`, `typing_indicators`) are
+  enforced by the gateway and the routes, not only by the client: hidden presence reads as "offline" with no last
+  seen; read receipts off records the read for the reader's own unread count only.
+- **Reports** go to `chat_reports` with only what the reporter's device decrypted and chose to attach (their last
+  few messages from that person). Reviewers holding `reports:review` (moderators, admins) see them in the admin
+  console and resolve or dismiss them; that is audited.
+
 ## Groups
 
 A group has **two memberships, and both matter**:
@@ -219,6 +243,11 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |
 | Presence / typing / read and delivery receipts | **Yes** | Routing signals; receipts are stored as per-member positions (how far each member has received and read) |
 | Edits, pins, mentions, forwards | **No** | They are encrypted control frames or payload fields; the server sees another ciphertext row |
+| Mute, archive, pin, marked unread, message-request state | **Yes** | Per-member settings that must follow the account across devices |
+| Disappearing-message timer and each message's expiry time | **Yes** | The server deletes expired ciphertext itself |
+| Who blocked whom | **Yes** | The server is what withholds delivery and presence |
+| Privacy settings (presence visibility, group-add policy, receipts, typing) | **Yes** | The server enforces them |
+| Reports, including the messages a reporter attached | **Yes — plaintext** | A reporter chooses to disclose those messages to the moderators; nothing else from the chat is available to them |
 | Saved contacts and their nicknames | **Yes — plaintext** | Needed to sync the list across devices. One-sided: the contact is never told and cannot see it. A nickname is the owner's private label, shown to nobody else, but readable by the server like a display name. ADR-0030 |
 
 **Metadata is not protected.** ChatForge protects content, not the social graph. If that distinction

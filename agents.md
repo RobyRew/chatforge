@@ -825,6 +825,53 @@ recording and location sharing were exercised only up to their permission errors
 (waveform downsampling, payload parsing) have unit tests.
 **Status:** Accepted.
 
+## ADR-0039 — Chat management and privacy: settings, disappearing messages, blocks, requests, reports (2026-11-26) · Accepted
+
+**Context:** the management and safety features WhatsApp, Signal and Telegram share were missing: mute, archive,
+pinned chats, mark unread, chat filters, disappearing messages, blocking, message requests, privacy settings and
+reporting to moderators.
+**Decision:**
+- **Per-member settings on `chat_members`** (migration `0015`: `muted_until`, `archived_at`, `pinned_at`,
+  `marked_unread`, `accepted`), changed through `PATCH /api/chat/conversations/:id/settings`. Server-side so they
+  follow the account across devices. At most 5 pinned chats (409 beyond). Reading clears "marked unread". Muting
+  "for good" stores 9999-01-01. Archived chats stay archived when a message arrives (Telegram's behaviour).
+- **Disappearing messages are enforced by the server**: `chat_conversations.message_ttl` (30 s – 1 year; the UI
+  offers 5 min, 1 h, 8 h, 1 day, 1 week, 4 weeks), `chat_messages.expires_at` set when stored, and a sweeper
+  (`chat/expiry.ts`, every minute; 15 s on the dev server) that blanks expired rows like a delete for everyone,
+  reclaims their blobs and sends `deleted` to the members. The expiry rides on `message` and `delivered` frames, so
+  clients drop their decrypted copy on time and at start. A client-only timer would leave the ciphertext on the
+  server forever; this one does not. The change itself is announced with an encrypted `timer` control frame
+  (a timeline notice). In a DM either person sets it; in a group the owner.
+- **Blocking (`chat_blocks`) is one-directional and silent.** In a DM the blocked person's messages are stored and
+  acknowledged (one tick, as in WhatsApp) but not relayed to the blocker, and `listMessages` leaves them out for
+  the blocker (`viewerId`). Messages sent while blocked are not delivered after an unblock either: the blocker's
+  cursor has passed them. The blocked person stops getting the blocker's presence (a plain "offline" is pushed at
+  once), profile frames, typing and receipts, and cannot add the blocker to a group. Groups are otherwise
+  unaffected. Blocking by raw id is limited to people one shares a conversation with or saved.
+- **Message requests**: a DM opened by someone the recipient has not saved and shares no group with is created
+  with `accepted = false` on the recipient's row. Until they accept (or reply, which accepts) the gateway sends none
+  of their typing, receipts or presence, and `conversationPeers` leaves the request out of where their presence and
+  profile flow. Accepting notifies both sides and the client re-sends the positions held back. The client lists
+  requests separately with Accept / Block / Delete.
+- **Privacy settings on `user`** (`presence_visibility` everyone/contacts/nobody, `group_add_policy`
+  everyone/contacts, `read_receipts`, `typing_indicators`), enforced by the gateway and routes; "contacts" means
+  people the user saved. Hidden presence answers `sub` with offline and no last seen. Read receipts off is enforced
+  server-side as a quiet read whatever the client sends; the per-device localStorage switch of ADR-0037 is removed.
+- **Reports (`chat_reports`)** carry the reason, optional text and up to 20 messages the reporter's device decrypted
+  and chose to attach, plus an optional block. New permission `reports:review` (admins, moderators); the admin
+  console's Reports tab resolves or dismisses, audited as `report:resolved|dismissed`. Suspending the account stays
+  in Users.
+- **Client**: filter chips (All, Unread, Personal, Groups), an Archived entry and a Message requests entry, row
+  menus (pin, mute 8 h / 1 week / always, mark read/unread, archive, clear chat locally, delete chat = clear +
+  archive), a chat ⋯ menu with disappearing messages, block and report, request and blocked banners, and Settings →
+  Privacy with the controls and the blocked list.
+
+**Consequences:** the server learns more metadata: each member's settings, who blocked whom, privacy choices, the
+timer and expiry times, and any messages a reporter attaches. The "what the server can see" table lists each. A DM
+from a stranger shares no receipts or presence until answered; tests that relied on immediate presence in a fresh
+DM now accept it first.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -888,4 +935,5 @@ against (2026-06-01):
 - [x] **Converter bump requires chat-converter's tests (ADR-0035)** — `infra/ci/converter-tests-passed.sh` refuses a tag unless chat-converter's CI `test` job passed on its commit (waiting up to 10 minutes for a run still going); the lockfile must resolve that commit; a refused tag fails the bump run and moves nothing.
 - [x] **Messaging core (ADR-0037)** — local dev server on PGlite + SQL tests (found and fixed `createDm` returning a shared group); edits with history, formatting, forwarding, pins with timeline notices, stars, local search (per chat and global), @mentions with suggestions, per-member delivery and read positions (migration `0014`), unread badges + "New messages" divider + tab-title count, drafts, any-emoji reactions; web unit tests.
 - [x] **Media and cards (ADR-0038)** — voice notes with waveform and speed, inline video/audio, a photo/video viewer, shared media/files/voice/links per chat, photo downscaling with blurred previews, view once, polls and quizzes, static and live location without map tiles, contact cards; `Permissions-Policy` and CSP `media-src` fixed for them.
-- [ ] Roadmap next: chat management and privacy (mute, archive, disappearing messages, block/report), group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **Chat management and privacy (ADR-0039)** — mute/archive/pin/mark unread per member, chat filters, server-enforced disappearing messages with an expiry sweeper, silent one-way blocking, message requests, privacy settings (presence visibility, group-add policy, read receipts, typing), reports with attached evidence and an admin Reports tab (`reports:review`); migration `0015`.
+- [ ] Roadmap next: group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

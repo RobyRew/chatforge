@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react';
-import { chatClient, type UiMessage } from '../../lib/chatClient';
+import { chatClient, ttlLabel, type UiMessage } from '../../lib/chatClient';
 import { Icon } from '../../ui/Icon';
 import { hueOf } from './Avatar';
 import { ContactCard, LocationCard, PollCard } from './Cards';
@@ -161,10 +161,20 @@ export function Bubble({
   );
 }
 
-/** A centred line in the timeline for something that happened (a pin), not something someone wrote. */
+/** A centred line in the timeline for something that happened (a pin, a timer change), not something someone wrote. */
 export function ServiceRow({ m, actor, onJump }: { m: UiMessage; actor: string; onJump: (seq: number) => void }): ReactNode {
   const n = m.service;
   if (!n) return null;
+  if (n.kind === 'timer') {
+    return (
+      <div className="cf-service" id={m.seq !== null ? `msg-${m.conversationId}-${m.seq}` : undefined}>
+        <span>
+          <Icon name="timer" size={13} />
+          {n.seconds ? `${actor} set messages to disappear after ${ttlLabel(n.seconds)}` : `${actor} turned off disappearing messages`}
+        </span>
+      </div>
+    );
+  }
   return (
     <div className="cf-service" id={m.seq !== null ? `msg-${m.conversationId}-${m.seq}` : undefined}>
       <span>

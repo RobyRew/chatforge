@@ -31,7 +31,7 @@ export interface StoredBundle {
 }
 
 /** A timeline notice: something that happened in the conversation rather than a message someone wrote. */
-export type ServiceNotice = { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string };
+export type ServiceNotice = { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string } | { kind: 'timer'; seconds: number | null };
 
 /**
  * What a message carries, shared by the local cache (`StoredMessage`) and the UI (`UiMessage` in chatClient), so a
@@ -63,6 +63,8 @@ export interface MessageBody {
   viewed?: { kind: 'photo' | 'video' | 'file' };
   /** On the sending side: who opened a view-once message. */
   openedBy?: string[];
+  /** Disappearing messages: when this device removes it (the server blanks it then too). */
+  expiresAt?: number;
 }
 
 const BODY_KEYS = [
@@ -83,6 +85,7 @@ const BODY_KEYS = [
   'once',
   'viewed',
   'openedBy',
+  'expiresAt',
 ] as const satisfies ReadonlyArray<keyof MessageBody>;
 
 /** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */

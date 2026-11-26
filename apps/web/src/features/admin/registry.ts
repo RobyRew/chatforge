@@ -1,6 +1,7 @@
 import type { ComponentType } from 'react';
 import { AuditSection } from './sections/AuditSection';
 import { FlagsSection } from './sections/FlagsSection';
+import { ReportsSection } from './sections/ReportsSection';
 import { RolesSection } from './sections/RolesSection';
 import { UsersSection } from './sections/UsersSection';
 import type { AdminSectionProps } from './types';
@@ -21,5 +22,6 @@ export const ADMIN_SECTIONS: AdminSection[] = [
   { id: 'users', label: 'Users', permission: 'users:read', Component: UsersSection },
   { id: 'roles', label: 'Roles', permission: 'roles:manage', Component: RolesSection },
   { id: 'flags', label: 'Feature flags', permission: 'flags:write', Component: FlagsSection },
+  { id: 'reports', label: 'Reports', permission: 'reports:review', Component: ReportsSection },
   { id: 'audit', label: 'Audit log', permission: 'audit:read', Component: AuditSection },
 ];

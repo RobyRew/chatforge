@@ -1,7 +1,18 @@
-import type { ChatMessageDTO, ContactDTO, ConversationSummary, WelcomeDTO } from '@chatforge/types';
-import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, sql } from 'drizzle-orm';
+import {
+  DEFAULT_PRIVACY,
+  type BlockedUserDTO,
+  type ChatMessageDTO,
+  type ContactDTO,
+  type ConversationSummary,
+  type PrivacySettings,
+  type ReportDTO,
+  type ReportEvidence,
+  type ReportReason,
+  type WelcomeDTO,
+} from '@chatforge/types';
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, lte, ne, notInArray, sql } from 'drizzle-orm';
 import { getDb } from '../db';
-import { chatContacts, chatConversations, chatMembers, chatMessages, keyPackages, mlsWelcomes, user, userPresence } from '../db/schema';
+import { chatBlocks, chatContacts, chatConversations, chatMembers, chatMessages, chatReports, keyPackages, mlsWelcomes, user, userPresence } from '../db/schema';
 
 /**
  * Persistence boundary for chat. Bodies are opaque base64 `ciphertext` — the server never reads
@@ -17,10 +28,33 @@ export interface ListMessagesOptions {
   afterSeq?: number;
   beforeSeq?: number;
   limit?: number;
+  /** Who is asking: in a DM, messages from people they blocked are left out (they were never delivered to them). */
+  viewerId?: string;
 }
 
+/** A change to one member's own view of a conversation; absent fields stay as they are. */
+export interface MemberSettingsPatch {
+  mutedUntil?: number | null;
+  archived?: boolean;
+  pinned?: boolean;
+  markedUnread?: boolean;
+  accepted?: boolean;
+}
+
+export interface NewReport {
+  reporterId: string;
+  reportedUserId: string | null;
+  conversationId: string | null;
+  reason: ReportReason;
+  details: string | null;
+  evidence: ReportEvidence[];
+}
+
+const PEER_FIELDS = { id: user.id, email: user.email, name: user.name, username: user.username, image: user.image, statusEmoji: user.statusEmoji, statusText: user.statusText };
+
 export interface ChatRepo {
-  createDm(a: string, b: string): Promise<{ id: string; created: boolean }>;
+  /** Open (or find) the DM between `a` and `b`. With `pendingForB`, a new DM is a message request on b's side. */
+  createDm(a: string, b: string, opts?: { pendingForB?: boolean }): Promise<{ id: string; created: boolean }>;
   /** Create a group conversation. `creator` becomes its owner — the only one who may add/remove. */
   createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }>;
   /** Add a member. Owner-only; returns false if the caller isn't the owner or they're already in. */
@@ -34,7 +68,8 @@ export interface ChatRepo {
   /** Directory lookup — resolving a handle to a user id. Behind the seam so routes stay testable. */
   findUserIdByEmail(email: string): Promise<string | undefined>;
   findUserIdByUsername(username: string): Promise<string | undefined>;
-  appendMessage(conversationId: string, senderId: string, ciphertext: string): Promise<ChatMessageDTO>;
+  /** Store a message. With `ttl` (seconds) it expires that long after now (disappearing messages). */
+  appendMessage(conversationId: string, senderId: string, ciphertext: string, opts?: { ttl?: number | null }): Promise<ChatMessageDTO>;
   listMessages(conversationId: string, opts?: ListMessagesOptions): Promise<ChatMessageDTO[]>;
   /**
    * Move a member's read position forward to `seq` (never back). With `receipt` the shared receipt position moves
@@ -75,6 +110,34 @@ export interface ChatRepo {
   saveContact(ownerId: string, contactId: string, nickname: string | null | undefined): Promise<void>;
   /** Remove a saved contact; false if the owner had not saved them. */
   removeContact(ownerId: string, contactId: string): Promise<boolean>;
+  /** Whether `ownerId` saved `contactId`. */
+  hasContact(ownerId: string, contactId: string): Promise<boolean>;
+  /** Whether two people are both members of some group. */
+  sharesGroup(a: string, b: string): Promise<boolean>;
+  conversationKind(conversationId: string): Promise<'dm' | 'group' | null>;
+  /** False while this member has not accepted the conversation (a message request). */
+  memberAccepted(conversationId: string, userId: string): Promise<boolean>;
+  // ── Per-member settings, disappearing messages ──
+  /** Change one member's own view of a conversation (mute, archive, pin, unread, accept). False if not a member. */
+  updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean>;
+  /** How many conversations the user has pinned. */
+  countPinned(userId: string): Promise<number>;
+  getMessageTtl(conversationId: string): Promise<number | null>;
+  setMessageTtl(conversationId: string, ttl: number | null): Promise<void>;
+  /** Blank every message whose expiry has passed (like a delete for everyone); returns which ones. */
+  expireMessages(now: Date): Promise<Array<{ conversationId: string; seq: number }>>;
+  // ── Blocking ──
+  block(blockerId: string, blockedId: string): Promise<void>;
+  unblock(blockerId: string, blockedId: string): Promise<boolean>;
+  listBlocked(blockerId: string): Promise<BlockedUserDTO[]>;
+  isBlocked(blockerId: string, blockedId: string): Promise<boolean>;
+  // ── Privacy ──
+  getPrivacy(userId: string): Promise<PrivacySettings>;
+  setPrivacy(userId: string, patch: Partial<PrivacySettings>): Promise<PrivacySettings>;
+  // ── Reports ──
+  createReport(input: NewReport): Promise<{ id: string }>;
+  listReports(status?: 'open' | 'resolved' | 'dismissed'): Promise<ReportDTO[]>;
+  resolveReport(id: string, actorId: string, status: 'resolved' | 'dismissed', note: string | null): Promise<boolean>;
 }
 
 export class DrizzleChatRepo implements ChatRepo {
@@ -82,7 +145,7 @@ export class DrizzleChatRepo implements ChatRepo {
     return getDb();
   }
 
-  async createDm(a: string, b: string): Promise<{ id: string; created: boolean }> {
+  async createDm(a: string, b: string, opts: { pendingForB?: boolean } = {}): Promise<{ id: string; created: boolean }> {
     const mine = await this.db
       .select({ c: chatMembers.conversationId })
       .from(chatMembers)
@@ -102,7 +165,7 @@ export class DrizzleChatRepo implements ChatRepo {
     const id = inserted[0]!.id;
     await this.db.insert(chatMembers).values([
       { conversationId: id, userId: a },
-      { conversationId: id, userId: b },
+      { conversationId: id, userId: b, accepted: !opts.pendingForB },
     ]);
     return { id, created: true };
   }
@@ -116,6 +179,12 @@ export class DrizzleChatRepo implements ChatRepo {
         title: chatConversations.title,
         createdBy: chatConversations.createdBy,
         createdAt: chatConversations.createdAt,
+        messageTtl: chatConversations.messageTtl,
+        mutedUntil: chatMembers.mutedUntil,
+        archivedAt: chatMembers.archivedAt,
+        pinnedAt: chatMembers.pinnedAt,
+        markedUnread: chatMembers.markedUnread,
+        accepted: chatMembers.accepted,
       })
       .from(chatMembers)
       .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
@@ -167,6 +236,14 @@ export class DrizzleChatRepo implements ChatRepo {
         kind: row.kind === 'group' ? 'group' : 'dm',
         title: row.title,
         createdBy: row.createdBy,
+        messageTtl: row.messageTtl,
+        settings: {
+          mutedUntil: row.mutedUntil ? row.mutedUntil.getTime() : null,
+          archived: !!row.archivedAt,
+          pinned: !!row.pinnedAt,
+          markedUnread: row.markedUnread,
+          accepted: row.accepted,
+        },
       };
     });
     return sortByActivity(out);
@@ -225,10 +302,11 @@ export class DrizzleChatRepo implements ChatRepo {
   }
 
   async conversationPeers(userId: string): Promise<string[]> {
+    // Only conversations this user accepted: a message request they have not answered shares nothing of theirs.
     const mine = await this.db
       .select({ c: chatMembers.conversationId })
       .from(chatMembers)
-      .where(eq(chatMembers.userId, userId));
+      .where(and(eq(chatMembers.userId, userId), eq(chatMembers.accepted, true)));
     const ids = mine.map((r) => r.c);
     if (!ids.length) return [];
     const rows = await this.db
@@ -257,25 +335,32 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows[0]?.id;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string): Promise<ChatMessageDTO> {
+  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
     return this.db.transaction(async (tx) => {
       const agg = await tx
         .select({ max: sql<number>`coalesce(max(${chatMessages.seq}), 0)` })
         .from(chatMessages)
         .where(eq(chatMessages.conversationId, conversationId));
       const seq = (agg[0]?.max ?? 0) + 1;
-      const rows = await tx.insert(chatMessages).values({ conversationId, senderId, seq, ciphertext }).returning();
+      const expiresAt = opts.ttl ? new Date(Date.now() + opts.ttl * 1000) : null;
+      const rows = await tx.insert(chatMessages).values({ conversationId, senderId, seq, ciphertext, expiresAt }).returning();
       const r = rows[0]!;
-      return { id: r.id, conversationId, senderId, seq, ciphertext, createdAt: r.createdAt.getTime() };
+      return { id: r.id, conversationId, senderId, seq, ciphertext, createdAt: r.createdAt.getTime(), ...(r.expiresAt ? { expiresAt: r.expiresAt.getTime() } : {}) };
     });
   }
 
   async listMessages(conversationId: string, opts: ListMessagesOptions = {}): Promise<ChatMessageDTO[]> {
     const limit = opts.limit ?? 50;
+    // In a DM, what someone the viewer blocked sent is not theirs to receive.
+    let hidden: string[] = [];
+    if (opts.viewerId && (await this.conversationKind(conversationId)) === 'dm') {
+      hidden = (await this.db.select({ id: chatBlocks.blockedId }).from(chatBlocks).where(eq(chatBlocks.blockerId, opts.viewerId))).map((r) => r.id);
+    }
     const cond = and(
       eq(chatMessages.conversationId, conversationId),
       opts.afterSeq != null ? gt(chatMessages.seq, opts.afterSeq) : undefined,
       opts.beforeSeq != null ? lt(chatMessages.seq, opts.beforeSeq) : undefined,
+      hidden.length ? notInArray(chatMessages.senderId, hidden) : undefined,
     );
     // With afterSeq the oldest rows come first, so a client paging forward from its cursor never jumps a
     // gap. Without it, the newest `limit` rows — read newest-first, returned oldest-first like the other.
@@ -292,6 +377,7 @@ export class DrizzleChatRepo implements ChatRepo {
         ciphertext: r.ciphertext,
         createdAt: r.createdAt.getTime(),
         ...(r.deletedAt ? { deletedAt: r.deletedAt.getTime() } : {}),
+        ...(r.expiresAt ? { expiresAt: r.expiresAt.getTime() } : {}),
       }));
   }
 
@@ -301,6 +387,7 @@ export class DrizzleChatRepo implements ChatRepo {
       .set({
         lastReadSeq: sql`greatest(${chatMembers.lastReadSeq}, ${seq})`,
         deliveredSeq: sql`greatest(${chatMembers.deliveredSeq}, ${seq})`,
+        markedUnread: false,
         ...(opts.receipt ? { receiptSeq: sql`greatest(${chatMembers.receiptSeq}, ${seq})` } : {}),
       })
       .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
@@ -433,6 +520,181 @@ export class DrizzleChatRepo implements ChatRepo {
       .where(and(eq(chatContacts.ownerId, ownerId), eq(chatContacts.contactId, contactId)))
       .returning({ contactId: chatContacts.contactId });
     return removed.length > 0;
+  }
+
+  async hasContact(ownerId: string, contactId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ c: chatContacts.contactId })
+      .from(chatContacts)
+      .where(and(eq(chatContacts.ownerId, ownerId), eq(chatContacts.contactId, contactId)))
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  async sharesGroup(a: string, b: string): Promise<boolean> {
+    const rows = await this.db.execute<{ n: number }>(sql`
+      select 1 as n from ${chatMembers} m1
+      join ${chatMembers} m2 on m1.conversation_id = m2.conversation_id
+      join ${chatConversations} c on c.id = m1.conversation_id
+      where m1.user_id = ${a} and m2.user_id = ${b} and c.kind = 'group'
+      limit 1`);
+    return rows.rows.length > 0;
+  }
+
+  async memberAccepted(conversationId: string, userId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ a: chatMembers.accepted })
+      .from(chatMembers)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
+      .limit(1);
+    return rows[0]?.a ?? false;
+  }
+
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | null> {
+    const rows = await this.db.select({ kind: chatConversations.kind }).from(chatConversations).where(eq(chatConversations.id, conversationId)).limit(1);
+    const k = rows[0]?.kind;
+    return k === 'group' ? 'group' : k === 'dm' ? 'dm' : null;
+  }
+
+  async updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean> {
+    const set: Partial<typeof chatMembers.$inferInsert> = {};
+    if (patch.mutedUntil !== undefined) set.mutedUntil = patch.mutedUntil === null ? null : new Date(patch.mutedUntil);
+    if (patch.archived !== undefined) set.archivedAt = patch.archived ? new Date() : null;
+    if (patch.pinned !== undefined) set.pinnedAt = patch.pinned ? new Date() : null;
+    if (patch.markedUnread !== undefined) set.markedUnread = patch.markedUnread;
+    if (patch.accepted !== undefined) set.accepted = patch.accepted;
+    if (!Object.keys(set).length) return this.isMember(conversationId, userId);
+    const rows = await this.db
+      .update(chatMembers)
+      .set(set)
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)))
+      .returning({ u: chatMembers.userId });
+    return rows.length > 0;
+  }
+
+  async countPinned(userId: string): Promise<number> {
+    const agg = await this.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(chatMembers)
+      .where(and(eq(chatMembers.userId, userId), isNotNull(chatMembers.pinnedAt)));
+    return agg[0]?.n ?? 0;
+  }
+
+  async getMessageTtl(conversationId: string): Promise<number | null> {
+    const rows = await this.db.select({ ttl: chatConversations.messageTtl }).from(chatConversations).where(eq(chatConversations.id, conversationId)).limit(1);
+    return rows[0]?.ttl ?? null;
+  }
+
+  async setMessageTtl(conversationId: string, ttl: number | null): Promise<void> {
+    await this.db.update(chatConversations).set({ messageTtl: ttl }).where(eq(chatConversations.id, conversationId));
+  }
+
+  async expireMessages(now: Date): Promise<Array<{ conversationId: string; seq: number }>> {
+    return this.db
+      .update(chatMessages)
+      .set({ ciphertext: '', deletedAt: now })
+      .where(and(isNotNull(chatMessages.expiresAt), lte(chatMessages.expiresAt, now), isNull(chatMessages.deletedAt)))
+      .returning({ conversationId: chatMessages.conversationId, seq: chatMessages.seq });
+  }
+
+  async block(blockerId: string, blockedId: string): Promise<void> {
+    await this.db.insert(chatBlocks).values({ blockerId, blockedId }).onConflictDoNothing();
+  }
+
+  async unblock(blockerId: string, blockedId: string): Promise<boolean> {
+    const rows = await this.db
+      .delete(chatBlocks)
+      .where(and(eq(chatBlocks.blockerId, blockerId), eq(chatBlocks.blockedId, blockedId)))
+      .returning({ b: chatBlocks.blockedId });
+    return rows.length > 0;
+  }
+
+  async listBlocked(blockerId: string): Promise<BlockedUserDTO[]> {
+    const rows = await this.db
+      .select({ ...PEER_FIELDS, blockedAt: chatBlocks.createdAt })
+      .from(chatBlocks)
+      .innerJoin(user, eq(chatBlocks.blockedId, user.id))
+      .where(eq(chatBlocks.blockerId, blockerId))
+      .orderBy(desc(chatBlocks.createdAt));
+    return rows.map((r) => ({ ...r, blockedAt: r.blockedAt.getTime() }));
+  }
+
+  async isBlocked(blockerId: string, blockedId: string): Promise<boolean> {
+    const rows = await this.db
+      .select({ b: chatBlocks.blockedId })
+      .from(chatBlocks)
+      .where(and(eq(chatBlocks.blockerId, blockerId), eq(chatBlocks.blockedId, blockedId)))
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  async getPrivacy(userId: string): Promise<PrivacySettings> {
+    const rows = await this.db
+      .select({ presenceVisibility: user.presenceVisibility, groupAddPolicy: user.groupAddPolicy, readReceipts: user.readReceipts, typingIndicators: user.typingIndicators })
+      .from(user)
+      .where(eq(user.id, userId))
+      .limit(1);
+    const r = rows[0];
+    if (!r) return { ...DEFAULT_PRIVACY };
+    return {
+      presenceVisibility: r.presenceVisibility === 'contacts' || r.presenceVisibility === 'nobody' ? r.presenceVisibility : 'everyone',
+      groupAddPolicy: r.groupAddPolicy === 'contacts' ? 'contacts' : 'everyone',
+      readReceipts: r.readReceipts,
+      typingIndicators: r.typingIndicators,
+    };
+  }
+
+  async setPrivacy(userId: string, patch: Partial<PrivacySettings>): Promise<PrivacySettings> {
+    const set: Partial<typeof user.$inferInsert> = {};
+    if (patch.presenceVisibility) set.presenceVisibility = patch.presenceVisibility;
+    if (patch.groupAddPolicy) set.groupAddPolicy = patch.groupAddPolicy;
+    if (patch.readReceipts !== undefined) set.readReceipts = patch.readReceipts;
+    if (patch.typingIndicators !== undefined) set.typingIndicators = patch.typingIndicators;
+    if (Object.keys(set).length) await this.db.update(user).set(set).where(eq(user.id, userId));
+    return this.getPrivacy(userId);
+  }
+
+  async createReport(input: NewReport): Promise<{ id: string }> {
+    const rows = await this.db
+      .insert(chatReports)
+      .values({ ...input, evidence: input.evidence })
+      .returning({ id: chatReports.id });
+    return { id: rows[0]!.id };
+  }
+
+  async listReports(status?: 'open' | 'resolved' | 'dismissed'): Promise<ReportDTO[]> {
+    const rows = await this.db
+      .select()
+      .from(chatReports)
+      .where(status ? eq(chatReports.status, status) : undefined)
+      .orderBy(desc(chatReports.createdAt))
+      .limit(200);
+    const ids = [...new Set(rows.flatMap((r) => [r.reporterId, ...(r.reportedUserId ? [r.reportedUserId] : [])]))];
+    const people = ids.length ? await this.db.select(PEER_FIELDS).from(user).where(inArray(user.id, ids)) : [];
+    const byId = new Map(people.map((p) => [p.id, p]));
+    return rows.map((r) => ({
+      id: r.id,
+      reporter: byId.get(r.reporterId) ?? { id: r.reporterId, email: '' },
+      reported: r.reportedUserId ? (byId.get(r.reportedUserId) ?? { id: r.reportedUserId, email: '' }) : null,
+      conversationId: r.conversationId,
+      reason: r.reason as ReportReason,
+      details: r.details,
+      evidence: r.evidence ?? [],
+      status: r.status === 'resolved' || r.status === 'dismissed' ? r.status : 'open',
+      resolvedBy: r.resolvedBy,
+      resolvedAt: r.resolvedAt ? r.resolvedAt.getTime() : null,
+      resolutionNote: r.resolutionNote,
+      createdAt: r.createdAt.getTime(),
+    }));
+  }
+
+  async resolveReport(id: string, actorId: string, status: 'resolved' | 'dismissed', note: string | null): Promise<boolean> {
+    const rows = await this.db
+      .update(chatReports)
+      .set({ status, resolvedBy: actorId, resolvedAt: new Date(), resolutionNote: note })
+      .where(eq(chatReports.id, id))
+      .returning({ id: chatReports.id });
+    return rows.length > 0;
   }
 }
 

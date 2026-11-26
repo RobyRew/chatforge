@@ -21,6 +21,14 @@ export const user = pgTable('user', {
   about: text('about'),
   statusEmoji: text('status_emoji'),
   statusText: text('status_text'),
+  /** Who sees this person online and their last seen: 'everyone' | 'contacts' (people they saved) | 'nobody'. */
+  presenceVisibility: text('presence_visibility').notNull().default('everyone'),
+  /** Who may add this person to a group: 'everyone' | 'contacts'. */
+  groupAddPolicy: text('group_add_policy').notNull().default('everyone'),
+  /** Share read receipts (off: reads are recorded for their own unread count only). */
+  readReceipts: boolean('read_receipts').notNull().default(true),
+  /** Send typing indicators. */
+  typingIndicators: boolean('typing_indicators').notNull().default(true),
   role: text('role').notNull().default('user'),
   status: text('status').notNull().default('active'), // 'active' | 'suspended'
   mustChangePassword: boolean('must_change_password').notNull().default(false), // legacy/no-op under Logto

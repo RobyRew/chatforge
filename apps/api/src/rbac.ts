@@ -23,6 +23,7 @@ export const PERMISSIONS = [
   'conversions:read', // read conversion history metadata
   'conversions:write', // save conversion history metadata
   'chat:use', // use the live chat
+  'reports:review', // read and resolve the reports people send about other users
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -57,8 +58,9 @@ const SYSTEM_ROLE_PERMISSIONS: Record<SystemRole, Permission[]> = {
     'conversions:read',
     'conversions:write',
     'chat:use',
+    'reports:review',
   ],
-  moderator: ['users:read', 'audit:read', 'conversions:read', 'chat:use'],
+  moderator: ['users:read', 'audit:read', 'conversions:read', 'chat:use', 'reports:review'],
   user: ['conversions:read', 'conversions:write', 'chat:use'],
 };
 

@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import type { ChatMessageDTO, ContactDTO, ConversationSummary, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatMessageDTO, ContactDTO, ConversationSummary, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Same-origin by default; only set VITE_API_URL when the SPA is served from another host. */
 export const API_BASE: string = import.meta.env.VITE_API_URL ?? '';
@@ -43,6 +43,8 @@ const get = <T>(path: string): Promise<T> => request<T>(path);
 const post = <T>(path: string, body?: unknown): Promise<T> =>
   request<T>(path, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
 const del = <T>(path: string): Promise<T> => request<T>(path, { method: 'DELETE' });
+const patch = <T>(path: string, body: unknown): Promise<T> => request<T>(path, { method: 'PATCH', body: JSON.stringify(body) });
+const put = <T>(path: string, body: unknown): Promise<T> => request<T>(path, { method: 'PUT', body: JSON.stringify(body) });
 
 // ── Shapes (mirror the API DTOs; permissions/roles are dynamic strings) ──
 export type GrantEffect = 'allow' | 'deny';
@@ -151,6 +153,10 @@ export const api = {
 
     listAudit: (limit = 100): Promise<AuditEntry[]> =>
       get<{ audit: AuditEntry[] }>(`/api/admin/audit?limit=${limit}`).then((r) => r.audit),
+
+    listReports: (status?: 'open' | 'resolved' | 'dismissed'): Promise<ReportDTO[]> =>
+      get<{ reports: ReportDTO[] }>(`/api/admin/reports${status ? `?status=${status}` : ''}`).then((r) => r.reports),
+    resolveReport: (id: string, status: 'resolved' | 'dismissed', note?: string): Promise<{ ok: boolean }> => post(`/api/admin/reports/${id}`, { status, ...(note ? { note } : {}) }),
   },
 
   chat: {
@@ -190,6 +196,24 @@ export const api = {
     saveContact: (handle: string, nickname?: string | null): Promise<ContactDTO> =>
       post<{ contact: ContactDTO }>('/api/chat/contacts', nickname === undefined ? { handle } : { handle, nickname }).then((r) => r.contact),
     removeContact: (userId: string): Promise<{ ok: boolean }> => del(`/api/chat/contacts/${encodeURIComponent(userId)}`),
+
+    /** My own view of a conversation. `mutedUntil`: a time in ms, 'forever', or null to unmute. */
+    updateSettings: (
+      conversationId: string,
+      settings: { mutedUntil?: number | 'forever' | null; archived?: boolean; pinned?: boolean; markedUnread?: boolean; accepted?: boolean },
+    ): Promise<{ ok: boolean }> => patch(`/api/chat/conversations/${conversationId}/settings`, settings),
+    /** Disappearing messages for everyone in the conversation (seconds, or null for off). */
+    setTtl: (conversationId: string, seconds: number | null): Promise<{ seconds: number | null }> => put(`/api/chat/conversations/${conversationId}/ttl`, { seconds }),
+
+    listBlocked: (): Promise<BlockedUserDTO[]> => get<{ blocked: BlockedUserDTO[] }>('/api/chat/blocks').then((r) => r.blocked),
+    block: (userId: string): Promise<{ ok: boolean }> => post('/api/chat/blocks', { userId }),
+    unblock: (userId: string): Promise<{ ok: boolean }> => del(`/api/chat/blocks/${encodeURIComponent(userId)}`),
+
+    getPrivacy: (): Promise<PrivacySettings> => get<{ privacy: PrivacySettings }>('/api/chat/privacy').then((r) => r.privacy),
+    setPrivacy: (p: Partial<PrivacySettings>): Promise<PrivacySettings> => patch<{ privacy: PrivacySettings }>('/api/chat/privacy', p).then((r) => r.privacy),
+
+    report: (input: { conversationId?: string; userId?: string; reason: ReportReason; details?: string; evidence?: ReportEvidence[]; block?: boolean }): Promise<{ id: string }> =>
+      post('/api/chat/reports', input),
   },
 
   integrations: (): Promise<Integrations> => get<Integrations>('/api/integrations'),

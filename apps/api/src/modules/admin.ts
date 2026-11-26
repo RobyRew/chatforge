@@ -225,3 +225,25 @@ adminModule.get('/audit', requirePermission('audit:read'), async (c) => {
   const limit = clampInt(c.req.query('limit'), 100, 1, 500);
   return c.json({ audit: await repo().listAudit(limit) });
 });
+
+// ── Reports (moderation) ─────────────────────────────────────────────────────
+// What people reported about other users, with the messages the reporter chose to attach. Resolving one is audited;
+// acting on the account (suspending it) goes through the users routes and their own checks.
+
+adminModule.get('/reports', requirePermission('reports:review'), async (c) => {
+  const status = c.req.query('status');
+  const { getChatRepo } = await import('../chat/repo');
+  const reports = await getChatRepo().listReports(status === 'open' || status === 'resolved' || status === 'dismissed' ? status : undefined);
+  return c.json({ reports });
+});
+
+adminModule.post('/reports/:id', requirePermission('reports:review'), async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { status?: unknown; note?: unknown };
+  if (body.status !== 'resolved' && body.status !== 'dismissed') return c.json({ error: 'status must be resolved or dismissed' }, 400);
+  const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim().slice(0, 1000) : null;
+  const { getChatRepo } = await import('../chat/repo');
+  const id = c.req.param('id');
+  if (!/^[0-9a-f-]{36}$/i.test(id) || !(await getChatRepo().resolveReport(id, actor(c).id, body.status, note))) return c.json({ error: 'not found' }, 404);
+  await repo().log(`report:${body.status}`, actor(c).id, `${id}${note ? `: ${note}` : ''}`);
+  return c.json({ ok: true });
+});

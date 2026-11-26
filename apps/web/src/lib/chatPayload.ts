@@ -76,6 +76,8 @@ export type ControlPayload =
   | { v: 1; t: 'locupd'; targetSeq: number; lat: number; lon: number; acc?: number; stop?: boolean; ts: number }
   /** The receiver opened a view-once photo or video. */
   | { v: 1; t: 'viewed'; targetSeq: number; ts: number }
+  /** The disappearing-message timer changed (the server holds the setting; this frame is the timeline notice). */
+  | { v: 1; t: 'timer'; seconds: number | null; ts: number }
   | { v: 1; t: 'unknown'; ts: number };
 
 export type ChatPayload = ContentPayload | ControlPayload;
@@ -126,6 +128,10 @@ export function encodePollClose(targetSeq: number): string {
 
 export function encodeLocUpdate(targetSeq: number, loc: { lat: number; lon: number; acc?: number }, stop = false): string {
   return JSON.stringify({ v: 1, t: 'locupd', targetSeq, lat: loc.lat, lon: loc.lon, ...(loc.acc !== undefined ? { acc: loc.acc } : {}), ...(stop ? { stop: true } : {}), ts: Date.now() } satisfies ChatPayload);
+}
+
+export function encodeTimer(seconds: number | null): string {
+  return JSON.stringify({ v: 1, t: 'timer', seconds, ts: Date.now() } satisfies ChatPayload);
 }
 
 export function encodeViewed(targetSeq: number): string {
@@ -262,6 +268,11 @@ export function parsePayload(plaintext: string): ChatPayload {
     case 'viewed':
       if (target !== undefined) return { v: 1, t: 'viewed', targetSeq: target, ts };
       break;
+    case 'timer': {
+      const sec = o['seconds'];
+      if (sec === null || (typeof sec === 'number' && Number.isInteger(sec) && sec > 0 && sec <= 31_536_000)) return { v: 1, t: 'timer', seconds: sec as number | null, ts };
+      break;
+    }
     case 'file':
       if (isAttachmentRef(o['file'])) return { v: 1, t: 'file', file: sanitizeAttachment(o['file']), text: text(o['text']) ?? '', ...meta(o) };
       break;
@@ -288,6 +299,6 @@ export function parsePayload(plaintext: string): ChatPayload {
       if (typeof t === 'string') return { v: 1, t: 'unknown', ts };
   }
   // A malformed control frame changes nothing; malformed content shows what text it has.
-  if (t === 'reaction' || t === 'edit' || t === 'pin' || t === 'vote' || t === 'pollclose' || t === 'locupd' || t === 'viewed' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
+  if (t === 'reaction' || t === 'edit' || t === 'pin' || t === 'vote' || t === 'pollclose' || t === 'locupd' || t === 'viewed' || t === 'timer' || typeof o['text'] !== 'string') return { v: 1, t: 'unknown', ts };
   return { v: 1, t: 'msg', text: text(o['text'])!, ts };
 }

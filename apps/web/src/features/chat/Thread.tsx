@@ -1,6 +1,6 @@
 import type { ConversationSummary } from '@chatforge/types';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
 import { isPlayableVideo, isRenderableImage } from '../../lib/attachments';
 import { searchMessages } from '../../lib/chatSearch';
@@ -12,8 +12,10 @@ import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
 import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
 import { Bubble, ServiceRow, type Receipt } from './Bubble';
+import { conversationEntries, ReportSheet, TimerSheet } from './ChatActions';
 import { Composer, type MentionCandidate } from './Composer';
 import { ContextMenu } from './ContextMenu';
+import { Menu, Sheet } from '../../ui/Sheet';
 import { ConversationInfo } from './ConversationInfo';
 import { EmojiPicker } from './EmojiPicker';
 import { ForwardSheet } from './ForwardSheet';
@@ -131,6 +133,10 @@ export function Thread({
   const [toast, setToast] = useState<string | null>(null);
   const [viewer, setViewer] = useState<{ index: number; once?: number } | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [timerOpen, setTimerOpen] = useState(false);
+  const [reporting, setReporting] = useState(false);
+  const moreBtn = useRef<HTMLButtonElement>(null);
   // Where the "New messages" divider sits: fixed when the conversation opens, so it does not move while reading.
   const [unreadFrom, setUnreadFrom] = useState<number | null>(() => firstUnreadSeq(state, convId));
   const [unreadAtOpen, setUnreadAtOpen] = useState(() => unreadCount(state, convId));
@@ -372,6 +378,38 @@ export function Thread({
             ? `Last seen ${new Date(presence.lastSeenAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
             : 'Offline');
   const status = !isGroup && (peer?.statusEmoji || peer?.statusText) ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
+  const isRequest = conversation.settings?.accepted === false;
+  const blocked = !isGroup && !!base && state.blocked.includes(base.id);
+  const canSetTimer = !isGroup || conversation.createdBy === myId;
+  const moreEntries: MenuEntry[] = [
+    { label: 'Search in chat', icon: 'search', onSelect: () => setSearchOpen(true) },
+    { label: 'Chat info and media', icon: 'info', onSelect: () => setInfoOpen(true) },
+    canSetTimer && {
+      label: 'Disappearing messages',
+      icon: 'timer',
+      hint: conversation.messageTtl ? ttlLabel(conversation.messageTtl) : 'Off',
+      onSelect: () => setTimerOpen(true),
+    },
+    'separator',
+    ...conversationEntries(conversation, { unread: unreadCount(state, convId) }),
+    !isGroup && base && 'separator',
+    !isGroup &&
+      base &&
+      (blocked
+        ? { label: 'Unblock', icon: 'block', onSelect: () => void chatClient.unblock(base.id).catch((e: unknown) => chatClient.showError(String(e))) }
+        : {
+            label: 'Block',
+            icon: 'block',
+            danger: true,
+            hint: 'They are not told',
+            onSelect: () => {
+              if (window.confirm(`Block ${title}? Their messages stop reaching you, and they stop seeing your online status, profile changes and receipts. They are not told.`)) {
+                void chatClient.block(base.id).catch((e: unknown) => chatClient.showError(String(e)));
+              }
+            },
+          }),
+    !isGroup && base && { label: 'Report…', icon: 'flag', danger: true, onSelect: () => setReporting(true) },
+  ].filter(Boolean) as MenuEntry[];
 
   const menuEntries: MenuEntry[] =
     menu && menuMsg
@@ -449,10 +487,23 @@ export function Thread({
           <span className="cf-topbar__sub">
             <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
             {status && !typingLine && <span>{status}</span>}
+            {conversation.messageTtl && !typingLine ? (
+              <span className="cf-topbar__timer">
+                <Icon name="timer" size={12} /> {ttlLabel(conversation.messageTtl)}
+              </span>
+            ) : null}
+            {isMuted(conversation) && !typingLine ? (
+              <span className="cf-topbar__timer">
+                <Icon name="bellOff" size={12} /> Muted
+              </span>
+            ) : null}
           </span>
         </button>
         <div className="cf-topbar__actions">
           <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
+          <button ref={moreBtn} type="button" className="cf-iconbtn" aria-label="More" title="More" onClick={() => setMoreOpen(true)}>
+            <Icon name="more" size={18} />
+          </button>
           {isGroup ? (
             <button type="button" className="cf-chipbtn" onClick={() => setShowGroup(true)}>
               <Icon name="users" size={16} />
@@ -590,6 +641,33 @@ export function Thread({
       )}
       </div>
 
+      {isRequest && base ? (
+        <div className="cf-request">
+          <p>
+            <strong>{title}</strong> wants to message you. Until you accept or reply, they see no read receipts, typing or online status from you.
+          </p>
+          <div className="cf-request__actions">
+            <button type="button" className="rw-btn" onClick={() => void chatClient.deleteChat(convId).catch(() => undefined)}>
+              Delete
+            </button>
+            <button type="button" className="rw-btn rw-btn--danger" onClick={() => void chatClient.block(base.id).then(() => chatClient.deleteChat(convId)).catch(() => undefined)}>
+              Block
+            </button>
+            <button type="button" className="rw-btn rw-btn--primary" onClick={() => void chatClient.acceptRequest(convId).catch(() => undefined)}>
+              Accept
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {blocked ? (
+        <div className="cf-blockedbar">
+          <span>You blocked {title}.</span>
+          <button type="button" className="rw-btn rw-btn--sm" onClick={() => void chatClient.unblock(base!.id).catch(() => undefined)}>
+            Unblock
+          </button>
+        </div>
+      ) : (
       <Composer
         conversationId={convId}
         replyTo={replyTo}
@@ -600,6 +678,15 @@ export function Thread({
         onEditLast={editLast}
         members={mentionable}
       />
+      )}
+
+      {moreOpen && (
+        <Sheet label="Chat menu" anchor={moreBtn.current} width={260} onClose={() => setMoreOpen(false)}>
+          <Menu label="Chat menu" entries={moreEntries} onClose={() => setMoreOpen(false)} />
+        </Sheet>
+      )}
+      {timerOpen && <TimerSheet conversation={conversation} onClose={() => setTimerOpen(false)} />}
+      {reporting && base && <ReportSheet conversation={conversation} userId={base.id} userLabel={title} state={state} onClose={() => setReporting(false)} />}
 
       {dragging && (
         <div className="cf-dropveil">

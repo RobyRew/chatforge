@@ -1,5 +1,6 @@
+import { MAX_PINNED_CHATS, REPORT_REASONS, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
-import { getChatRepo } from '../chat/repo';
+import { getChatRepo, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
 
 /** REST surface for chat: create/list DMs + paginated history. Realtime is the WS gateway. */
@@ -32,9 +33,23 @@ chatModule.post('/conversations', requirePermission('chat:use'), async (c) => {
   const peerId = await resolvePeerId(body);
   if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
   if (peerId === me.id) return c.json({ error: 'cannot start a conversation with yourself' }, 400);
-  const dm = await getChatRepo().createDm(me.id, peerId);
+  const repo = getChatRepo();
+  // A DM from someone the other person has not saved and shares no group with arrives as a message request.
+  const pendingForB = !(await repo.hasContact(peerId, me.id)) && !(await repo.sharesGroup(me.id, peerId));
+  const dm = await repo.createDm(me.id, peerId, { pendingForB });
   return c.json({ conversationId: dm.id, created: dm.created });
 });
+
+/**
+ * Whether `actorId` may put `targetId` in a group: not if the target blocked them, and, when the target only accepts
+ * group invites from their contacts, only if the target saved them.
+ */
+async function canAddToGroup(actorId: string, targetId: string): Promise<boolean> {
+  const repo = getChatRepo();
+  if (await repo.isBlocked(targetId, actorId)) return false;
+  const { groupAddPolicy } = await repo.getPrivacy(targetId);
+  return groupAddPolicy === 'everyone' || (await repo.hasContact(targetId, actorId));
+}
 
 // ── Groups (P6) ──────────────────────────────────────────────────────────────
 // Membership is server-authoritative (who may read what), but the *cryptographic* membership is
@@ -57,7 +72,10 @@ chatModule.post('/groups', requirePermission('chat:use'), async (c) => {
     if (typeof entry !== 'string' || !entry.trim()) return c.json({ error: 'invalid member handle' }, 400);
     const id = await resolveHandle(entry);
     if (!id) return c.json({ error: `no such user: ${entry}` }, 404);
-    if (id !== me.id && !ids.includes(id)) ids.push(id);
+    if (id !== me.id && !ids.includes(id)) {
+      if (!(await canAddToGroup(me.id, id))) return c.json({ error: `${entry} only accepts group invitations from their contacts` }, 403);
+      ids.push(id);
+    }
   }
   if (!ids.length) return c.json({ error: 'a group needs someone other than you' }, 400);
 
@@ -73,6 +91,7 @@ chatModule.post('/conversations/:id/members', requirePermission('chat:use'), asy
   if (typeof body.handle !== 'string' || !body.handle.trim()) return c.json({ error: 'handle required' }, 400);
   const userId = await resolveHandle(body.handle);
   if (!userId) return c.json({ error: 'no such user' }, 404);
+  if (!(await canAddToGroup(me.id, userId))) return c.json({ error: 'That person only accepts group invitations from their contacts' }, 403);
   if (!(await getChatRepo().addGroupMember(conversationId, me.id, userId))) {
     return c.json({ error: 'cannot add that member (not the group owner, or already a member)' }, 403);
   }
@@ -173,8 +192,178 @@ chatModule.get('/conversations/:id/messages', requirePermission('chat:use'), asy
     ...(afterSeq !== undefined ? { afterSeq } : {}),
     ...(beforeSeq !== undefined ? { beforeSeq } : {}),
     limit: Math.min(Math.max(limit ?? DEFAULT_PAGE, 1), MAX_PAGE),
+    viewerId: me.id,
   });
   return c.json({ messages });
+});
+
+// ── My own view of a conversation: mute, archive, pin, mark unread, accept a request ─────────────────────────────
+
+/** Muting "until I turn it back on" is stored as this far-future time. */
+const MUTE_FOREVER = Date.UTC(9999, 0, 1);
+
+chatModule.patch('/conversations/:id/settings', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  if (!(await repo.isMember(id, me.id))) return c.json({ error: 'not found' }, 404);
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const patch: MemberSettingsPatch = {};
+  if ('mutedUntil' in body) {
+    const v = body['mutedUntil'];
+    if (v === null) patch.mutedUntil = null;
+    else if (v === 'forever') patch.mutedUntil = MUTE_FOREVER;
+    else if (typeof v === 'number' && Number.isFinite(v) && v > Date.now() && v <= MUTE_FOREVER) patch.mutedUntil = Math.round(v);
+    else return c.json({ error: 'mutedUntil must be a future time in ms, "forever" or null' }, 400);
+  }
+  for (const k of ['archived', 'pinned', 'markedUnread', 'accepted'] as const) {
+    if (k in body) {
+      if (typeof body[k] !== 'boolean') return c.json({ error: `${k} must be a boolean` }, 400);
+      patch[k] = body[k] as boolean;
+    }
+  }
+  if (patch.accepted === false) return c.json({ error: 'a conversation cannot be un-accepted' }, 400);
+  if (patch.pinned) {
+    const current = (await repo.listConversations(me.id)).find((x) => x.id === id);
+    if (!current?.settings?.pinned && (await repo.countPinned(me.id)) >= MAX_PINNED_CHATS) {
+      return c.json({ error: `You can pin up to ${MAX_PINNED_CHATS} chats` }, 409);
+    }
+  }
+  await repo.updateMemberSettings(id, me.id, patch);
+  // The account's other tabs and devices refetch the list. Accepting a request concerns the other member too: their
+  // refetch re-subscribes, and the gateway then answers with my presence, which it was holding back.
+  const { broadcastTo } = await import('../chat/broadcast');
+  for (const m of patch.accepted ? await repo.memberIds(id) : [me.id]) broadcastTo(m, { t: 'conversation', conversationId: id });
+  return c.json({ ok: true });
+});
+
+/**
+ * Disappearing messages for everyone in the conversation: seconds a message lives after it is stored, or null for
+ * off. In a DM either person may change it; in a group, its owner. The server blanks expired messages itself
+ * (chat/expiry.ts), so the timer holds even for a member whose device is offline.
+ */
+chatModule.put('/conversations/:id/ttl', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const id = c.req.param('id');
+  const repo = getChatRepo();
+  if (!(await repo.isMember(id, me.id))) return c.json({ error: 'not found' }, 404);
+  const body = (await c.req.json().catch(() => ({}))) as { seconds?: unknown };
+  const seconds = body.seconds;
+  if (seconds !== null && !(typeof seconds === 'number' && Number.isInteger(seconds) && seconds >= 30 && seconds <= 31_536_000)) {
+    return c.json({ error: 'seconds must be null or a whole number from 30 to 31536000' }, 400);
+  }
+  if ((await repo.conversationKind(id)) === 'group') {
+    const conv = (await repo.listConversations(me.id)).find((x) => x.id === id);
+    if (conv?.createdBy !== me.id) return c.json({ error: 'only the group owner can change disappearing messages' }, 403);
+  }
+  await repo.setMessageTtl(id, seconds);
+  const { broadcastTo } = await import('../chat/broadcast');
+  for (const m of await repo.memberIds(id)) broadcastTo(m, { t: 'conversation', conversationId: id });
+  return c.json({ seconds });
+});
+
+// ── Blocking ─────────────────────────────────────────────────────────────────
+// One-directional and silent: the blocked person is not told. In a DM their messages are stored (they see them as
+// sent) but never delivered to the blocker; they stop seeing the blocker's presence, profile changes, typing and
+// receipts, and cannot add the blocker to groups.
+
+chatModule.get('/blocks', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  return c.json({ blocked: await getChatRepo().listBlocked(me.id) });
+});
+
+chatModule.post('/blocks', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => ({}))) as { userId?: unknown; handle?: unknown };
+  const target = typeof body.userId === 'string' ? body.userId.slice(0, 128) : typeof body.handle === 'string' ? await resolveHandle(body.handle) : undefined;
+  if (!target) return c.json({ error: 'userId or handle required' }, 400);
+  if (target === me.id) return c.json({ error: 'cannot block yourself' }, 400);
+  const repo = getChatRepo();
+  // A raw id must be someone I share a conversation with (message requests included) or saved, so the endpoint cannot
+  // be used to probe which ids exist.
+  if (typeof body.userId === 'string') {
+    const shared = (await repo.listConversations(me.id)).some((conv) => conv.peers.some((p) => p.id === target));
+    if (!shared && !(await repo.hasContact(me.id, target))) return c.json({ error: 'no such user' }, 404);
+  }
+  await repo.block(me.id, target);
+  // They stop seeing my presence now, not only from their next refresh: plain "offline", no last seen.
+  const { broadcastTo } = await import('../chat/broadcast');
+  broadcastTo(target, { t: 'presence', userId: me.id, online: false, state: 'offline' });
+  return c.json({ ok: true }, 201);
+});
+
+chatModule.delete('/blocks/:userId', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const target = c.req.param('userId');
+  const repo = getChatRepo();
+  if (target.length > 128 || !(await repo.unblock(me.id, target))) return c.json({ error: 'not found' }, 404);
+  // Their client refetches and re-subscribes; the gateway then answers with my presence again.
+  const { broadcastTo } = await import('../chat/broadcast');
+  const shared = (await repo.listConversations(me.id)).filter((conv) => conv.peers.some((p) => p.id === target));
+  for (const conv of shared) broadcastTo(target, { t: 'conversation', conversationId: conv.id });
+  return c.json({ ok: true });
+});
+
+// ── Privacy ──────────────────────────────────────────────────────────────────
+
+chatModule.get('/privacy', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  return c.json({ privacy: await getChatRepo().getPrivacy(me.id) });
+});
+
+chatModule.patch('/privacy', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const patch: Partial<PrivacySettings> = {};
+  if ('presenceVisibility' in body) {
+    const v = body['presenceVisibility'];
+    if (v !== 'everyone' && v !== 'contacts' && v !== 'nobody') return c.json({ error: 'presenceVisibility must be everyone, contacts or nobody' }, 400);
+    patch.presenceVisibility = v as PresenceVisibility;
+  }
+  if ('groupAddPolicy' in body) {
+    const v = body['groupAddPolicy'];
+    if (v !== 'everyone' && v !== 'contacts') return c.json({ error: 'groupAddPolicy must be everyone or contacts' }, 400);
+    patch.groupAddPolicy = v;
+  }
+  for (const k of ['readReceipts', 'typingIndicators'] as const) {
+    if (k in body) {
+      if (typeof body[k] !== 'boolean') return c.json({ error: `${k} must be a boolean` }, 400);
+      patch[k] = body[k] as boolean;
+    }
+  }
+  return c.json({ privacy: await getChatRepo().setPrivacy(me.id, patch) });
+});
+
+// ── Reports ──────────────────────────────────────────────────────────────────
+// The server cannot read messages, so a report carries only what the reporter's own device decrypted and chose to
+// attach. Moderators review them in the admin console (`reports:review`).
+
+const MAX_EVIDENCE = 20;
+
+chatModule.post('/reports', requirePermission('chat:use'), async (c) => {
+  const me = c.get('user')!;
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const reason = body['reason'];
+  if (typeof reason !== 'string' || !REPORT_REASONS.includes(reason as ReportReason)) return c.json({ error: `reason must be one of ${REPORT_REASONS.join(', ')}` }, 400);
+  const repo = getChatRepo();
+  const conversationId = typeof body['conversationId'] === 'string' ? body['conversationId'] : null;
+  if (conversationId && !(await repo.isMember(conversationId, me.id))) return c.json({ error: 'not found' }, 404);
+  const reportedUserId = typeof body['userId'] === 'string' ? body['userId'].slice(0, 128) : null;
+  if (reportedUserId && reportedUserId === me.id) return c.json({ error: 'cannot report yourself' }, 400);
+  if (reportedUserId && conversationId && !(await repo.isMember(conversationId, reportedUserId))) return c.json({ error: 'that person is not in this conversation' }, 400);
+  if (!reportedUserId && !conversationId) return c.json({ error: 'userId or conversationId required' }, 400);
+  const raw = Array.isArray(body['evidence']) ? body['evidence'].slice(0, MAX_EVIDENCE) : [];
+  const evidence: ReportEvidence[] = [];
+  for (const e of raw) {
+    const o = e as Record<string, unknown> | null;
+    if (o && typeof o['senderId'] === 'string' && typeof o['text'] === 'string' && typeof o['ts'] === 'number') {
+      evidence.push({ senderId: o['senderId'].slice(0, 128), text: o['text'].slice(0, 4000), ts: o['ts'] });
+    }
+  }
+  const details = typeof body['details'] === 'string' && body['details'].trim() ? body['details'].trim().slice(0, 2000) : null;
+  const { id } = await repo.createReport({ reporterId: me.id, reportedUserId, conversationId, reason: reason as ReportReason, details, evidence });
+  if (body['block'] === true && reportedUserId) await repo.block(me.id, reportedUserId);
+  return c.json({ id }, 201);
 });
 
 // ── CH-3 MLS bootstrap: publish/claim public KeyPackages + relay Welcomes (opaque base64). ──

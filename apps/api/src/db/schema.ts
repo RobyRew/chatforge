@@ -48,6 +48,8 @@ export const chatConversations = pgTable('chat_conversations', {
   title: text('title'),
   /** Groups only: the one member allowed to add or remove others. */
   createdBy: text('created_by').references(() => user.id, { onDelete: 'set null' }),
+  /** Disappearing messages: seconds a message lives after it is stored; null = off. */
+  messageTtl: integer('message_ttl'),
   createdAt: timestamp('created_at').notNull().defaultNow(),
 });
 
@@ -66,6 +68,16 @@ export const chatMembers = pgTable(
     receiptSeq: integer('receipt_seq').notNull().default(0),
     /** The highest `seq` this member's device reported as received (delivery receipts). */
     deliveredSeq: integer('delivered_seq').notNull().default(0),
+    /** This member's own view of the conversation: muted until, archived, pinned to the top, marked unread. */
+    mutedUntil: timestamp('muted_until'),
+    archivedAt: timestamp('archived_at'),
+    pinnedAt: timestamp('pinned_at'),
+    markedUnread: boolean('marked_unread').notNull().default(false),
+    /**
+     * False while a DM from someone this member has not saved (and shares no group with) is a message request: until
+     * they accept or reply, their receipts, typing and presence are not shared with the sender.
+     */
+    accepted: boolean('accepted').notNull().default(true),
     joinedAt: timestamp('joined_at').notNull().defaultNow(),
   },
   (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),
@@ -87,8 +99,53 @@ export const chatMessages = pgTable(
     // Deleting blanks the ciphertext but keeps the row: `seq` is the shared id replies and
     // reactions reference, and removing it would leave dangling references and a hole in the order.
     deletedAt: timestamp('deleted_at'),
+    /** Disappearing messages: when the expiry sweeper blanks it (the conversation's TTL at the time it was stored). */
+    expiresAt: timestamp('expires_at'),
   },
-  (t) => ({ uqSeq: unique('chat_messages_conv_seq').on(t.conversationId, t.seq) }),
+  (t) => ({
+    uqSeq: unique('chat_messages_conv_seq').on(t.conversationId, t.seq),
+    byExpiry: index('chat_messages_expires_idx').on(t.expiresAt),
+  }),
+);
+
+/** One person blocked another. One-directional; the blocked person is not told. */
+export const chatBlocks = pgTable(
+  'chat_blocks',
+  {
+    blockerId: text('blocker_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    blockedId: text('blocked_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (t) => ({ pk: primaryKey({ columns: [t.blockerId, t.blockedId] }) }),
+);
+
+/**
+ * A report to the moderators. The server cannot read messages, so `evidence` holds only what the reporter's own
+ * device decrypted and chose to attach (the messages they selected); it is stored in plaintext for review.
+ */
+export const chatReports = pgTable(
+  'chat_reports',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    reporterId: text('reporter_id')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    reportedUserId: text('reported_user_id').references(() => user.id, { onDelete: 'set null' }),
+    conversationId: uuid('conversation_id').references(() => chatConversations.id, { onDelete: 'set null' }),
+    reason: text('reason').notNull(),
+    details: text('details'),
+    evidence: jsonb('evidence').$type<Array<{ senderId: string; text: string; ts: number }>>(),
+    status: text('status').notNull().default('open'), // 'open' | 'resolved' | 'dismissed'
+    resolvedBy: text('resolved_by'),
+    resolvedAt: timestamp('resolved_at'),
+    resolutionNote: text('resolution_note'),
+    createdAt: timestamp('created_at').notNull().defaultNow(),
+  },
+  (t) => ({ byStatus: index('chat_reports_status_idx').on(t.status, t.createdAt) }),
 );
 
 /**

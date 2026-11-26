@@ -1,12 +1,14 @@
 import type { ConversationSummary } from '@chatforge/types';
-import { useMemo, type ReactNode } from 'react';
-import { excerpt, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { useMemo, useState, type ReactNode } from 'react';
+import { excerpt, isMuted, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import { fold, searchMessages, type SearchHit } from '../../lib/chatSearch';
 import { contactLabel, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
 import { plainText } from '../../lib/markdown';
 import { Icon } from '../../ui/Icon';
 import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
+import { conversationEntries } from './ChatActions';
+import { ContextMenu, useLongPress } from './ContextMenu';
 
 /** "14:05" today, the weekday within a week, otherwise the date. */
 export function shortTime(ts: number): string {
@@ -26,27 +28,38 @@ function lastShown(state: ChatState, id: string): UiMessage | undefined {
 
 function preview(m: UiMessage): ReactNode {
   if (m.deleted) return <em>Message deleted</em>;
-  if (m.service) return <em>{m.service.unpin ? 'Unpinned a message' : 'Pinned a message'}</em>;
+  if (m.service) return <em>{m.service.kind === 'timer' ? (m.service.seconds ? 'Disappearing messages on' : 'Disappearing messages off') : m.service.unpin ? 'Unpinned a message' : 'Pinned a message'}</em>;
   const who = m.mine ? 'You: ' : '';
   if (m.poll || m.location || m.contact || m.once || m.viewed || (m.attachment && !m.text)) return `${who}${excerpt(m, 120)}`;
   return `${who}${plainText(m.text).replace(/\s+/g, ' ')}`;
 }
 
-/** Most recent first: the newest message here (as this device knows it) or the server's activity time. */
+/** Pinned chats first, then most recent first: the newest message here (as this device knows it) or the server's time. */
 export function sortConversations(state: ChatState): ConversationSummary[] {
   const at = (c: ConversationSummary): number => Math.max(lastShown(state, c.id)?.ts ?? 0, c.lastMessageAt ?? c.createdAt ?? 0);
-  return [...state.conversations].sort((a, b) => at(b) - at(a));
+  return [...state.conversations].sort((a, b) => Number(!!b.settings?.pinned) - Number(!!a.settings?.pinned) || at(b) - at(a));
 }
 
-export interface ConversationLabelInfo {
-  label: string;
-  peer: (ConversationSummary['peers'][number] & Record<string, unknown>) | undefined;
+export type ListFilter = 'all' | 'unread' | 'personal' | 'groups';
+/** Which part of the list is shown: the main list, the archive, or message requests. */
+export type ListView = 'main' | 'archived' | 'requests';
+
+const isRequest = (c: ConversationSummary): boolean => c.settings?.accepted === false;
+const isArchived = (c: ConversationSummary): boolean => !!c.settings?.archived && !isRequest(c);
+
+/** Unread for the badge: real unread messages, or 1 when marked unread by hand. */
+export function badgeCount(state: ChatState, c: ConversationSummary): number {
+  const n = unreadCount(state, c.id);
+  return n || (c.settings?.markedUnread ? 1 : 0);
 }
 
 export function ConversationList({
   state,
   activeId,
   query,
+  filter,
+  view,
+  onView,
   onSelect,
   onOpenHit,
   onNew,
@@ -54,12 +67,16 @@ export function ConversationList({
   state: ChatState;
   activeId: string | null;
   query: string;
+  filter: ListFilter;
+  view: ListView;
+  onView: (v: ListView) => void;
   onSelect: (id: string) => void;
   onOpenHit: (hit: SearchHit) => void;
   onNew: () => void;
 }): ReactNode {
   const { contacts } = useContacts();
   const sorted = useMemo(() => sortConversations(state), [state]);
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
 
   const labelOf = (c: ConversationSummary): { label: string; peer: ConversationSummary['peers'][number] | undefined } => {
     const base = c.peers[0];
@@ -69,8 +86,19 @@ export function ConversationList({
   };
 
   const q = fold(query.trim());
-  const rows = q ? sorted.filter((c) => fold(labelOf(c).label).includes(q)) : sorted;
+  const archived = sorted.filter(isArchived);
+  const requests = sorted.filter(isRequest);
+  const pool = q ? sorted : view === 'archived' ? archived : view === 'requests' ? requests : sorted.filter((c) => !isArchived(c) && !isRequest(c));
+  const rows = pool.filter((c) => {
+    if (q) return fold(labelOf(c).label).includes(q);
+    if (view !== 'main') return true;
+    if (filter === 'unread') return badgeCount(state, c) > 0;
+    if (filter === 'groups') return c.kind === 'group';
+    if (filter === 'personal') return c.kind !== 'group';
+    return true;
+  });
   const hits = useMemo(() => (query.trim().length >= 2 ? searchMessages(Object.values(state.messages).flat(), query, 60) : []), [state.messages, query]);
+  const menuConv = menu ? state.conversations.find((c) => c.id === menu.id) : undefined;
 
   if (!state.conversations.length) {
     return (
@@ -86,70 +114,48 @@ export function ConversationList({
 
   return (
     <>
+      {!q && view !== 'main' && (
+        <button type="button" className="cf-listback" onClick={() => onView('main')}>
+          <Icon name="chevronLeft" size={16} />
+          {view === 'archived' ? 'Archived chats' : 'Message requests'}
+        </button>
+      )}
+      {!q && view === 'main' && requests.length > 0 && (
+        <button type="button" className="cf-listentry" onClick={() => onView('requests')}>
+          <span className="cf-tile" aria-hidden="true">
+            <Icon name="userPlus" size={17} />
+          </span>
+          <span>Message requests</span>
+          <span className="cf-badge">{requests.length}</span>
+        </button>
+      )}
+      {!q && view === 'main' && archived.length > 0 && filter === 'all' && (
+        <button type="button" className="cf-listentry" onClick={() => onView('archived')}>
+          <span className="cf-tile" aria-hidden="true">
+            <Icon name="archive" size={17} />
+          </span>
+          <span>Archived</span>
+          <span className="cf-listentry__count">
+            {archived.reduce((n, c) => n + badgeCount(state, c), 0) || archived.length}
+          </span>
+        </button>
+      )}
+      {view === 'requests' && !q && <p className="cf-list-note">People you have not saved, writing to you for the first time. They see no read receipts, typing or online status from you until you accept or reply.</p>}
       {q && <p className="cf-list-head">Chats</p>}
       <ul className="cf-rows">
-        {rows.map((c) => {
-          const isGroup = c.kind === 'group';
-          const { label, peer } = labelOf(c);
-          const kind = peer && !isGroup ? presenceKind(state.presence[peer.id]) : 'offline';
-          const active = c.id === activeId;
-          const last = lastShown(state, c.id);
-          const typists = typingUsers(state, c.id);
-          const unread = unreadCount(state, c.id);
-          const draft = !active ? state.local[c.id]?.draft : undefined;
-          const typingText = typists.length ? (isGroup ? `${typists.length === 1 ? (c.peers.find((p) => p.id === typists[0])?.name ?? 'Someone') : `${typists.length} people`} typing…` : 'typing…') : null;
-          // A group's subtitle is its size; a custom status only makes sense for one person.
-          const status = isGroup ? `${c.peers.length + 1} members` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
-          return (
-            <li key={c.id}>
-              <button type="button" onClick={() => onSelect(c.id)} className={`cf-row${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}`} aria-current={active ? 'true' : undefined}>
-                <span className="cf-row__avatar">
-                  {isGroup ? (
-                    <GroupMark size={40} />
-                  ) : (
-                    <>
-                      <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={40} />
-                      <PresenceDot kind={kind} />
-                    </>
-                  )}
-                </span>
-                <span className="cf-row__main">
-                  <span className="cf-row__top">
-                    <span className="cf-row__title">{label}</span>
-                    {/* The emoji beside the name only when the line below shows a message, not the status itself. */}
-                    {!isGroup && peer?.statusEmoji && (last || typists.length > 0) && (
-                      <span className="cf-row__emoji" title={peer.statusText ?? undefined}>
-                        {peer.statusEmoji}
-                      </span>
-                    )}
-                    {last && <span className="cf-row__time">{shortTime(last.ts)}</span>}
-                  </span>
-                  <span className="cf-row__bottom">
-                    <span className={`cf-row__sub${typingText ? ' is-typing' : ''}`}>
-                      {typingText ??
-                        (draft ? (
-                          <>
-                            <span className="cf-row__draft">Draft: </span>
-                            {plainText(draft).replace(/\s+/g, ' ')}
-                          </>
-                        ) : last ? (
-                          preview(last)
-                        ) : (
-                          (status ?? 'No messages yet')
-                        ))}
-                    </span>
-                    {unread > 0 && (
-                      <span className="cf-badge" aria-label={`${unread} unread`}>
-                        {unread > 99 ? '99+' : unread}
-                      </span>
-                    )}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-        {q && !rows.length && <li className="cf-list-none">No chats match.</li>}
+        {rows.map((c) => (
+          <Row
+            key={c.id}
+            c={c}
+            state={state}
+            active={c.id === activeId}
+            label={labelOf(c).label}
+            peer={labelOf(c).peer}
+            onSelect={onSelect}
+            onMenu={(x, y) => setMenu({ id: c.id, x, y })}
+          />
+        ))}
+        {!rows.length && <li className="cf-list-none">{q ? 'No chats match.' : filter === 'unread' ? 'Nothing unread.' : 'Nothing here.'}</li>}
       </ul>
       {q && (
         <>
@@ -183,6 +189,112 @@ export function ConversationList({
           )}
         </>
       )}
+      {menu && menuConv && (
+        <ContextMenu x={menu.x} y={menu.y} label="Chat actions" onClose={() => setMenu(null)} entries={conversationEntries(menuConv, { unread: badgeCount(state, menuConv) })} />
+      )}
     </>
+  );
+}
+
+function Row({
+  c,
+  state,
+  active,
+  label,
+  peer,
+  onSelect,
+  onMenu,
+}: {
+  c: ConversationSummary;
+  state: ChatState;
+  active: boolean;
+  label: string;
+  peer: ConversationSummary['peers'][number] | undefined;
+  onSelect: (id: string) => void;
+  onMenu: (x: number, y: number) => void;
+}): ReactNode {
+  const press = useLongPress(onMenu);
+  const isGroup = c.kind === 'group';
+  const kind = peer && !isGroup ? presenceKind(state.presence[peer.id]) : 'offline';
+  const last = lastShown(state, c.id);
+  const typists = typingUsers(state, c.id);
+  const unread = badgeCount(state, c);
+  const muted = isMuted(c);
+  const draft = !active ? state.local[c.id]?.draft : undefined;
+  const blocked = !isGroup && !!peer && state.blocked.includes(peer.id);
+  const typingText = typists.length ? (isGroup ? `${typists.length === 1 ? (c.peers.find((p) => p.id === typists[0])?.name ?? 'Someone') : `${typists.length} people`} typing…` : 'typing…') : null;
+  // A group's subtitle is its size; a custom status only makes sense for one person.
+  const status = isGroup ? `${c.peers.length + 1} members` : peer?.statusEmoji || peer?.statusText ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
+  return (
+    <li className="cf-rowwrap">
+      <button
+        type="button"
+        {...press}
+        onClick={() => onSelect(c.id)}
+        className={`cf-row${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}`}
+        aria-current={active ? 'true' : undefined}
+      >
+        <span className="cf-row__avatar">
+          {isGroup ? (
+            <GroupMark size={40} />
+          ) : (
+            <>
+              <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={40} />
+              <PresenceDot kind={kind} />
+            </>
+          )}
+        </span>
+        <span className="cf-row__main">
+          <span className="cf-row__top">
+            <span className="cf-row__title">{label}</span>
+            {/* The emoji beside the name only when the line below shows a message, not the status itself. */}
+            {!isGroup && peer?.statusEmoji && (last || typists.length > 0) && (
+              <span className="cf-row__emoji" title={peer.statusText ?? undefined}>
+                {peer.statusEmoji}
+              </span>
+            )}
+            {c.messageTtl ? <Icon name="timer" size={12} className="cf-row__glyph" /> : null}
+            {muted && <Icon name="bellOff" size={12} className="cf-row__glyph" />}
+            {last && <span className="cf-row__time">{shortTime(last.ts)}</span>}
+          </span>
+          <span className="cf-row__bottom">
+            <span className={`cf-row__sub${typingText ? ' is-typing' : ''}`}>
+              {blocked ? (
+                <em>Blocked</em>
+              ) : (
+                (typingText ??
+                (draft ? (
+                  <>
+                    <span className="cf-row__draft">Draft: </span>
+                    {plainText(draft).replace(/\s+/g, ' ')}
+                  </>
+                ) : last ? (
+                  preview(last)
+                ) : (
+                  (status ?? 'No messages yet')
+                )))
+              )}
+            </span>
+            {c.settings?.pinned && !unread && <Icon name="pin" size={13} className="cf-row__pin" />}
+            {unread > 0 && (
+              <span className={`cf-badge${muted ? ' is-muted' : ''}`} aria-label={`${unread} unread`}>
+                {c.settings?.markedUnread && !unreadCount(state, c.id) ? '' : unread > 99 ? '99+' : unread}
+              </span>
+            )}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        className="cf-row__more"
+        aria-label={`Actions for ${label}`}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          onMenu(r.left - 200, r.bottom + 4);
+        }}
+      >
+        <Icon name="more" size={16} />
+      </button>
+    </li>
   );
 }

@@ -18,6 +18,7 @@ import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { createApp } from '../app';
 import { createChatGateway } from '../chat/gateway';
+import { startExpirySweeper } from '../chat/expiry';
 import { DrizzleChatRepo } from '../chat/repo';
 import { ensureBuiltinRoles } from '../db/bootstrap';
 import { setDb } from '../db/index';
@@ -106,6 +107,8 @@ const server = serve({ fetch: dev.fetch, port: PORT }, (info) => {
   // eslint-disable-next-line no-console
   console.log(`chatforge dev API (PGlite${process.env.DEV_PGLITE_DIR ? `: ${process.env.DEV_PGLITE_DIR}` : ', in memory'}) on http://localhost:${info.port}`);
 });
+
+startExpirySweeper(new DrizzleChatRepo(), 15_000);
 
 createChatGateway({
   server: server as unknown as Server,

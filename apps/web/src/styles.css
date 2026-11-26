@@ -4118,6 +4118,304 @@ body {
     text-align: left;
     cursor: pointer;
   }
+
+  /* ============================================================ chat management and privacy */
+
+  .cf-chips {
+    display: flex;
+    gap: 0.3rem;
+    margin: 0 0.75rem 0.45rem;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .cf-chip {
+    flex: none;
+    padding: 0.25rem 0.7rem;
+    border: 1px solid var(--hair-soft);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink-2);
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .cf-chip:hover {
+    background: var(--rw-fill);
+  }
+  .cf-chip.is-on {
+    border-color: transparent;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .cf-listentry,
+  .cf-listback {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    width: calc(100% - 1rem);
+    margin: 0.1rem 0.5rem;
+    padding: 0.45rem 0.5rem;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.88rem;
+    font-weight: 650;
+    text-align: left;
+    cursor: pointer;
+  }
+  .cf-listentry:hover,
+  .cf-listback:hover {
+    background: var(--rw-fill);
+  }
+  .cf-listentry > span:nth-child(2) {
+    flex: 1;
+  }
+  .cf-listentry__count {
+    color: var(--ink-3);
+    font-size: 0.78rem;
+  }
+  .cf-listback {
+    color: var(--accent);
+  }
+  .cf-list-note {
+    margin: 0.25rem 0.9rem 0.5rem;
+    color: var(--ink-3);
+    font-size: 0.78rem;
+  }
+  .cf-rowwrap {
+    position: relative;
+  }
+  .cf-row__more {
+    position: absolute;
+    top: 50%;
+    right: 0.55rem;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--panel);
+    color: var(--ink-3);
+    opacity: 0;
+    transform: translateY(-50%);
+    cursor: pointer;
+    transition: opacity 0.15s var(--rw-ease);
+  }
+  .cf-rowwrap:hover .cf-row__more,
+  .cf-row__more:focus-visible {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .cf-row__more {
+      display: none;
+    }
+  }
+  .cf-row.is-muted .cf-row__title {
+    color: var(--ink-2);
+  }
+  .cf-badge.is-muted {
+    background: var(--ink-3);
+    color: var(--panel);
+  }
+  .cf-badge:empty {
+    min-width: 10px;
+    width: 10px;
+    height: 10px;
+    padding: 0;
+  }
+  .cf-row__pin {
+    flex: none;
+    color: var(--ink-3);
+    transform: rotate(35deg);
+  }
+  .cf-row__top > .cf-row__glyph {
+    flex: none;
+    color: var(--ink-3);
+  }
+  .cf-topbar__timer {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+  }
+  .cf-request {
+    display: grid;
+    gap: 0.6rem;
+    padding: 0.75rem 0.85rem;
+    border-top: 1px solid var(--hair-soft);
+    background: var(--panel);
+  }
+  .cf-request p {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: 0.86rem;
+  }
+  .cf-request__actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.4rem;
+  }
+  .cf-blockedbar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    padding: 0.85rem;
+    border-top: 1px solid var(--hair-soft);
+    background: var(--panel);
+    color: var(--ink-2);
+    font-size: 0.88rem;
+  }
+  .cf-optlist {
+    display: grid;
+    gap: 2px;
+  }
+  .cf-optlist__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.55rem 0.65rem;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--ink);
+    font: inherit;
+    font-size: 0.9rem;
+    text-align: left;
+    cursor: pointer;
+  }
+  label.cf-optlist__row {
+    justify-content: flex-start;
+  }
+  .cf-optlist__row:hover {
+    background: var(--rw-fill);
+  }
+  .cf-optlist__row.is-on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .cf-form__check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.55rem;
+    font-size: 0.88rem;
+  }
+  .cf-form__check input {
+    margin-top: 0.2rem;
+  }
+  .cf-form__check > span {
+    display: grid;
+  }
+  .cf-form__check small {
+    color: var(--ink-3);
+    font-size: 0.76rem;
+  }
+  .cf-privacy {
+    display: grid;
+    gap: 0.9rem;
+  }
+  .cf-privacy__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem 1rem;
+  }
+  .cf-privacy__row > span:first-child {
+    display: grid;
+    min-width: 12rem;
+    flex: 1;
+  }
+  .cf-privacy__row > .rw-seg {
+    flex: none;
+    max-width: 100%;
+  }
+  .cf-privacy__row small {
+    color: var(--ink-3);
+    font-size: 0.78rem;
+  }
+  .cf-blocklist {
+    display: grid;
+    gap: 0.35rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .cf-blocklist > li {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+  .cf-blocklist__name {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    font-size: 0.9rem;
+  }
+  .cf-blocklist__name small {
+    color: var(--ink-3);
+    font-size: 0.74rem;
+  }
+  .cf-reports {
+    display: grid;
+    gap: 0.75rem;
+    margin: 0.75rem 0 0;
+    padding: 0;
+    list-style: none;
+  }
+  .cf-report {
+    display: grid;
+    gap: 0.5rem;
+    padding: 0.75rem;
+    border: 1px solid var(--hair-soft);
+    border-radius: 12px;
+  }
+  .cf-report__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.88rem;
+  }
+  .cf-report__head small {
+    margin-left: auto;
+    color: var(--ink-3);
+  }
+  .cf-report__details {
+    margin: 0;
+    color: var(--ink-2);
+    font-size: 0.88rem;
+  }
+  .cf-report__evidence {
+    display: grid;
+    gap: 0.3rem;
+    margin: 0;
+    padding: 0.5rem 0.65rem;
+    border-radius: 10px;
+    background: var(--rw-fill);
+    list-style: none;
+    font-size: 0.84rem;
+  }
+  .cf-report__evidence li {
+    display: grid;
+  }
+  .cf-report__evidence small {
+    color: var(--ink-3);
+    font-size: 0.72rem;
+  }
+  .cf-report__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .cf-report__actions .rw-field {
+    flex: 1;
+    min-width: 10rem;
+  }
 }
 
 /* ============================================================ <chat-converter-app> host overrides

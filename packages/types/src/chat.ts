@@ -42,8 +42,8 @@ export type ClientFrame = z.infer<typeof ClientFrameSchema>;
 export type PresenceState = 'online' | 'away' | 'offline';
 
 export type ServerFrame =
-  | { t: 'message'; conversationId: string; id: string; senderId: string; seq: number; ciphertext: string; createdAt: number }
-  | { t: 'delivered'; conversationId: string; clientId: string; seq: number }
+  | { t: 'message'; conversationId: string; id: string; senderId: string; seq: number; ciphertext: string; createdAt: number; expiresAt?: number }
+  | { t: 'delivered'; conversationId: string; clientId: string; seq: number; expiresAt?: number }
   | { t: 'typing'; conversationId: string; userId: string }
   | { t: 'presence'; userId: string; online: boolean; state?: PresenceState; lastSeenAt?: number }
   | { t: 'read'; conversationId: string; userId: string; seq: number }
@@ -98,6 +98,68 @@ export interface ConversationSummary {
   title?: string | null;
   /** Groups only: the member allowed to add/remove others. */
   createdBy?: string | null;
+  /** Disappearing messages: seconds a message lives after it is stored; null = off. */
+  messageTtl?: number | null;
+  /** My own view of this conversation (other members never see it). */
+  settings?: MemberSettings;
+}
+
+export interface MemberSettings {
+  /** Notifications off until this time (ms); a far-future value means "until I turn them back on". */
+  mutedUntil: number | null;
+  archived: boolean;
+  /** Pinned to the top of the list (at most MAX_PINNED_CHATS). */
+  pinned: boolean;
+  markedUnread: boolean;
+  /** False while this DM is a message request I have not accepted. */
+  accepted: boolean;
+}
+
+export const MAX_PINNED_CHATS = 5;
+
+/** Allowed disappearing-message timers, in seconds. */
+export const MESSAGE_TTLS = [300, 3600, 28_800, 86_400, 604_800, 2_419_200] as const;
+
+export type PresenceVisibility = 'everyone' | 'contacts' | 'nobody';
+export type GroupAddPolicy = 'everyone' | 'contacts';
+
+/** Account-wide chat privacy, enforced by the server (receipts and typing also by the client). */
+export interface PrivacySettings {
+  presenceVisibility: PresenceVisibility;
+  groupAddPolicy: GroupAddPolicy;
+  readReceipts: boolean;
+  typingIndicators: boolean;
+}
+
+export const DEFAULT_PRIVACY: PrivacySettings = { presenceVisibility: 'everyone', groupAddPolicy: 'everyone', readReceipts: true, typingIndicators: true };
+
+export interface BlockedUserDTO extends ConversationPeer {
+  blockedAt: number;
+}
+
+export type ReportReason = 'spam' | 'harassment' | 'abuse' | 'impersonation' | 'illegal' | 'other';
+export const REPORT_REASONS: ReportReason[] = ['spam', 'harassment', 'abuse', 'impersonation', 'illegal', 'other'];
+
+/** Messages a reporter's own device decrypted and chose to attach. */
+export interface ReportEvidence {
+  senderId: string;
+  text: string;
+  ts: number;
+}
+
+export interface ReportDTO {
+  id: string;
+  reporter: ConversationPeer;
+  reported: ConversationPeer | null;
+  conversationId: string | null;
+  reason: ReportReason;
+  details: string | null;
+  evidence: ReportEvidence[];
+  status: 'open' | 'resolved' | 'dismissed';
+  resolvedBy: string | null;
+  resolvedAt: number | null;
+  resolutionNote: string | null;
+  createdAt: number;
 }
 
 export interface ChatMessageDTO {
@@ -110,6 +172,8 @@ export interface ChatMessageDTO {
   createdAt: number;
   /** When the sender deleted it for everyone. */
   deletedAt?: number;
+  /** Disappearing messages: when the server blanks it. Clients remove their decrypted copy then too. */
+  expiresAt?: number;
 }
 
 /** A relayed MLS Welcome addressed to a recipient (CH-3). `welcome` is opaque base64 `mls_welcome`. */

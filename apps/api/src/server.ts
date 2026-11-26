@@ -43,6 +43,9 @@ const server = serve({ fetch: app.fetch, port: env.port }, (info) => {
   console.log(`chatforge-api listening on http://localhost:${info.port}`);
 });
 
+// Disappearing messages: blank what expired, every minute (chat/expiry.ts).
+void import('./chat/expiry').then(({ startExpirySweeper }) => startExpirySweeper(new DrizzleChatRepo()));
+
 createChatGateway({
   server: server as unknown as Server,
   repo: new DrizzleChatRepo(),

@@ -88,12 +88,22 @@ function client(userId: string) {
   };
 }
 
+/**
+ * A DM from someone B has not saved is a message request on B's side (ADR-0039): B shares no presence or receipts
+ * until accepting. These tests are about relaying, so B accepts first.
+ */
+async function acceptAsB(conversationId: string): Promise<void> {
+  const res = await rest(`/api/chat/conversations/${conversationId}/settings`, 'PATCH', { accepted: true }, 'user-token');
+  expect(res.status).toBe(200);
+}
+
 describe('chat gateway (in-process, MemoryChatRepo)', () => {
   it('relays messages + delivered + typing + read + presence over a DM', async () => {
     const res = await rest('/api/chat/conversations', 'POST', { userId: B }, 'owner-token');
     expect(res.status).toBe(200);
     const { conversationId } = (await res.json()) as { conversationId: string };
     expect(conversationId).toBeTruthy();
+    await acceptAsB(conversationId);
 
     const a = client(A);
     await a.ready;
@@ -135,6 +145,7 @@ describe('chat gateway (in-process, MemoryChatRepo)', () => {
     const { conversationId } = (await (await rest('/api/chat/conversations', 'POST', { userId: B }, 'owner-token')).json()) as {
       conversationId: string;
     };
+    await acceptAsB(conversationId);
 
     // B is already connected before A arrives, so A never sees a presence *change* for B.
     const b = client(B);
@@ -170,6 +181,7 @@ describe('chat gateway (in-process, MemoryChatRepo)', () => {
     const { conversationId } = (await (await rest('/api/chat/conversations', 'POST', { userId: B }, 'owner-token')).json()) as {
       conversationId: string;
     };
+    await acceptAsB(conversationId);
     const a = client(A);
     const b = client(B);
     await Promise.all([a.ready, b.ready]);

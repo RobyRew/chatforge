@@ -1,4 +1,4 @@
-import type { ChatMessageDTO, ClientFrame, ConversationPeer, ConversationSummary, PresenceState, ServerFrame } from '@chatforge/types';
+import { DEFAULT_PRIVACY, type ChatMessageDTO, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
 import { ApiError, api } from './api';
 import { encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
@@ -30,6 +30,7 @@ import {
   encodePin,
   encodePollClose,
   encodeReaction,
+  encodeTimer,
   encodeViewed,
   encodeVote,
   isContent,
@@ -43,7 +44,6 @@ import { chatWorker } from './chatWorkerClient';
 import { mentionedHandles, plainText } from './markdown';
 import { compressPhoto, formatDuration, mediaExtras } from './media';
 import { notify } from './notifications';
-import { readReceiptsEnabled } from './prefs';
 
 export interface Reaction {
   emoji: string;
@@ -89,6 +89,28 @@ export interface ChatState {
   myRead: Record<string, number>;
   /** Per conversation, what this device keeps for it (pins, draft). */
   local: Record<string, ConvLocal>;
+  /** People I blocked. */
+  blocked: string[];
+  /** My account-wide chat privacy (the server enforces it too). */
+  privacy: PrivacySettings;
+}
+
+/** Whether notifications for a conversation are off right now. */
+export function isMuted(c: ConversationSummary | undefined): boolean {
+  return !!c?.settings?.mutedUntil && c.settings.mutedUntil > Date.now();
+}
+
+/** "5 minutes", "1 day", "4 weeks" — for timer labels and notices. */
+export function ttlLabel(seconds: number): string {
+  const units: Array<[number, string]> = [
+    [604_800, 'week'],
+    [86_400, 'day'],
+    [3600, 'hour'],
+    [60, 'minute'],
+    [1, 'second'],
+  ];
+  for (const [n, name] of units) if (seconds % n === 0 && seconds >= n) return `${seconds / n} ${name}${seconds / n === 1 ? '' : 's'}`;
+  return `${seconds} seconds`;
 }
 
 const KEY_PACKAGE_TARGET = 5;
@@ -229,7 +251,10 @@ class ChatClient {
     delivered: {},
     myRead: {},
     local: {},
+    blocked: [],
+    privacy: { ...DEFAULT_PRIVACY },
   };
+  private expiryTimer: ReturnType<typeof setInterval> | null = null;
 
   subscribe(cb: () => void): () => void {
     this.listeners.add(cb);
@@ -289,10 +314,14 @@ class ChatClient {
       }
       await this.processWelcomes();
       await this.refreshConversations();
+      const [privacy, blocked] = await Promise.all([api.chat.getPrivacy().catch(() => null), api.chat.listBlocked().catch(() => null)]);
+      if (privacy) this.emit({ privacy });
+      if (blocked) this.emit({ blocked: blocked.map((b) => b.id) });
       for (const c of this.state.conversations) {
         await this.loadLocal(c.id);
         await this.showCached(c.id);
       }
+      this.expiryTimer ??= setInterval(() => void this.sweepExpired(), 10_000);
       await this.restoreOutbox();
       this.connectWs();
       this.installAway();
@@ -386,13 +415,32 @@ class ChatClient {
     return { ...pickBody(m), key: `${m.conversationId}:${m.seq}`, conversationId: m.conversationId, seq: m.seq ?? 0, senderId: m.senderId, ts: m.ts };
   }
 
-  /** Render what this device already decrypted. */
+  /** Render what this device already decrypted (expired disappearing messages are deleted instead). */
   private async showCached(conversationId: string): Promise<void> {
+    const now = Date.now();
     const stored = await getMessages(conversationId);
+    for (const m of stored) if (m.expiresAt && m.expiresAt <= now) void dbDeleteMessage(conversationId, m.seq).catch(() => undefined);
     this.setMessages(
       conversationId,
-      stored.map((m) => this.toUi(conversationId, m)).sort(byTime),
+      stored
+        .filter((m) => !m.expiresAt || m.expiresAt > now)
+        .map((m) => this.toUi(conversationId, m))
+        .sort(byTime),
     );
+  }
+
+  /** Disappearing messages: drop every decrypted copy whose time is up, from memory and IndexedDB. */
+  private async sweepExpired(): Promise<void> {
+    const now = Date.now();
+    for (const [conv, list] of Object.entries(this.state.messages)) {
+      const gone = list.filter((m) => m.expiresAt && m.expiresAt <= now);
+      if (!gone.length) continue;
+      this.setMessages(
+        conv,
+        list.filter((m) => !gone.includes(m)),
+      );
+      for (const m of gone) if (m.seq !== null) await dbDeleteMessage(conv, m.seq).catch(() => undefined);
+    }
   }
 
   /** Messages still queued from an earlier visit come back as pending (or not sent) bubbles. */
@@ -493,7 +541,7 @@ class ChatClient {
       // My own send. Still in the outbox means its `delivered` never arrived (the socket dropped first):
       // this copy on the server is the confirmation, so settle it instead of sending it again.
       const entry = m.ciphertext ? this.outbox.find((e) => e.conversationId === conversationId && e.ciphertext === m.ciphertext) : undefined;
-      if (entry) await this.settle(entry, m.seq);
+      if (entry) await this.settle(entry, m.seq, m.expiresAt);
       if (!holding) await setCursor(conversationId, m.seq);
       return 'own';
     }
@@ -539,6 +587,7 @@ class ChatClient {
         ...(payload.fwd ? { forwarded: true } : {}),
         ...(payload.mentions ? { mentions: payload.mentions } : {}),
         ...(payload.once && payload.t === 'file' ? { once: true } : {}),
+        ...(m.expiresAt ? { expiresAt: m.expiresAt } : {}),
       });
       await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
       this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine: false });
@@ -546,6 +595,8 @@ class ChatClient {
       const peer = conv?.peers.find((p) => p.id === m.senderId);
       const who = peer?.name || peer?.email || 'Someone';
       const mentioned = !!this.me && !!payload.mentions?.includes(this.me.id);
+      // A muted conversation stays quiet, except when it mentions me.
+      if (isMuted(conv) && !mentioned) return null;
       const title = conv?.kind === 'group' ? `${who} · ${conv.title ?? 'Group'}` : who;
       return { title: mentioned ? `${who} mentioned you` : title, body: excerpt(body, 200) };
     }
@@ -573,6 +624,9 @@ class ChatClient {
           if (!t.location?.live || t.senderId !== m.senderId || t.location.stopped) return t;
           return { ...t, location: { ...t.location, lat: payload.lat, lon: payload.lon, ...(payload.acc !== undefined ? { acc: payload.acc } : {}), updatedAt: payload.ts, ...(payload.stop ? { stopped: true } : {}) } };
         });
+        break;
+      case 'timer':
+        await this.addNotice(conversationId, m.seq, m.senderId, payload.ts, { kind: 'timer', seconds: payload.seconds });
         break;
       case 'viewed':
         this.updateMessage(conversationId, payload.targetSeq, (t) =>
@@ -1145,14 +1199,99 @@ class ChatClient {
   }
 
   sendTyping(conversationId: string): void {
-    this.wsSend({ t: 'typing', conversationId });
+    if (this.state.privacy.typingIndicators) this.wsSend({ t: 'typing', conversationId });
+  }
+
+  // ── my own view of a conversation, blocking, privacy, reports ──
+
+  /** Mute until a time (ms), for good ('forever'), or unmute (null). */
+  async setMuted(conversationId: string, until: number | 'forever' | null): Promise<void> {
+    await api.chat.updateSettings(conversationId, { mutedUntil: until });
+    await this.refreshConversations();
+  }
+  async setArchived(conversationId: string, archived: boolean): Promise<void> {
+    await api.chat.updateSettings(conversationId, { archived });
+    await this.refreshConversations();
+  }
+  async setPinned(conversationId: string, pinned: boolean): Promise<void> {
+    await api.chat.updateSettings(conversationId, { pinned });
+    await this.refreshConversations();
+  }
+  /** Mark as unread (a reminder for later), or as read up to the newest message. */
+  async setUnread(conversationId: string, unread: boolean): Promise<void> {
+    if (unread) await api.chat.updateSettings(conversationId, { markedUnread: true });
+    else {
+      const last = (this.state.messages[conversationId] ?? []).reduce((n, m) => Math.max(n, m.seq ?? 0), 0);
+      if (last) {
+        this.emit({ myRead: { ...this.state.myRead, [conversationId]: Math.max(0, last - 1) } });
+        this.markRead(conversationId, last);
+      }
+      await api.chat.updateSettings(conversationId, { markedUnread: false });
+    }
+    await this.refreshConversations();
+  }
+  /** Accept a message request: from now on my receipts, typing and presence are shared in it. */
+  async acceptRequest(conversationId: string): Promise<void> {
+    await api.chat.updateSettings(conversationId, { accepted: true });
+    await this.refreshConversations();
+    // The reads and deliveries made while it was a request were kept quiet; share them now.
+    const last = (this.state.messages[conversationId] ?? []).reduce((n, m) => Math.max(n, !m.mine && m.seq ? m.seq : 0), 0);
+    if (last) {
+      this.wsSend({ t: 'recv', conversationId, seq: last });
+      const read = this.state.myRead[conversationId] ?? 0;
+      if (read) this.wsSend({ t: 'read', conversationId, seq: read, ...(this.state.privacy.readReceipts ? {} : { quiet: true }) });
+    }
+  }
+
+  /** Set the disappearing-message timer for everyone (the server applies it) and leave a notice in the timeline. */
+  async setTimer(conversationId: string, seconds: number | null): Promise<void> {
+    await api.chat.setTtl(conversationId, seconds);
+    await this.refreshConversations();
+    await this.sendControl(conversationId, encodeTimer(seconds), 'control', { kind: 'timer', seconds });
+  }
+
+  async block(userId: string): Promise<void> {
+    await api.chat.block(userId);
+    if (!this.state.blocked.includes(userId)) this.emit({ blocked: [...this.state.blocked, userId] });
+  }
+  async unblock(userId: string): Promise<void> {
+    await api.chat.unblock(userId);
+    this.emit({ blocked: this.state.blocked.filter((x) => x !== userId) });
+  }
+
+  async setPrivacy(patch: Partial<PrivacySettings>): Promise<void> {
+    this.emit({ privacy: await api.chat.setPrivacy(patch) });
+  }
+
+  /**
+   * Report someone to the moderators. `evidence` is what this device decrypted and the reporter chose to send: the
+   * server cannot read the conversation, so nothing else reaches the moderators.
+   */
+  async report(input: { conversationId?: string; userId?: string; reason: ReportReason; details?: string; evidence?: ReportEvidence[]; block?: boolean }): Promise<void> {
+    await api.chat.report(input);
+    if (input.block && input.userId && !this.state.blocked.includes(input.userId)) this.emit({ blocked: [...this.state.blocked, input.userId] });
+  }
+
+  /** Remove this conversation's messages from this device only (others keep theirs; the server keeps ciphertext). */
+  async clearChat(conversationId: string): Promise<void> {
+    for (const m of this.state.messages[conversationId] ?? []) if (m.seq !== null) await dbDeleteMessage(conversationId, m.seq).catch(() => undefined);
+    this.setMessages(
+      conversationId,
+      (this.state.messages[conversationId] ?? []).filter((m) => m.seq === null),
+    );
+  }
+
+  /** Clear it here and archive it; a new message brings it back to the list. */
+  async deleteChat(conversationId: string): Promise<void> {
+    await this.clearChat(conversationId);
+    await this.setArchived(conversationId, true);
   }
 
   /** I have read up to `seq`. Shared as a receipt unless read receipts are off on this device. */
   markRead(conversationId: string, seq: number): void {
     if (seq <= 0 || seq <= (this.state.myRead[conversationId] ?? 0)) return;
     this.emit({ myRead: { ...this.state.myRead, [conversationId]: seq } });
-    this.wsSend({ t: 'read', conversationId, seq, ...(readReceiptsEnabled() ? {} : { quiet: true }) });
+    this.wsSend({ t: 'read', conversationId, seq, ...(this.state.privacy.readReceipts ? {} : { quiet: true }) });
   }
 
   /** Delivery receipts go out together, a moment after the messages that earned them. */
@@ -1260,9 +1399,9 @@ class ChatClient {
     });
   }
 
-  private async onDelivered(conversationId: string, clientId: string, seq: number): Promise<void> {
+  private async onDelivered(conversationId: string, clientId: string, seq: number, expiresAt?: number): Promise<void> {
     const entry = this.outbox.find((e) => e.clientId === clientId);
-    if (entry) await this.settle(entry, seq);
+    if (entry) await this.settle(entry, seq, expiresAt);
     // Keep the cursor contiguous through my own messages, so the next message from a peer arrives in order
     // (seq = cursor + 1) and needs no catch-up fetch.
     const cursor = (await getCursor(conversationId)) ?? 0;
@@ -1270,7 +1409,7 @@ class ChatClient {
   }
 
   /** The server stored this frame as `seq`: drop it from the outbox and confirm what it carried. */
-  private async settle(entry: OutboxEntry, seq: number): Promise<void> {
+  private async settle(entry: OutboxEntry, seq: number, expiresAt?: number): Promise<void> {
     const i = this.outbox.indexOf(entry);
     if (i !== -1) this.outbox.splice(i, 1);
     if (this.inFlight?.clientId === entry.clientId) {
@@ -1278,7 +1417,7 @@ class ChatClient {
       this.inFlight = null;
     }
     await deleteOutbox(entry.clientId).catch(() => undefined);
-    if (entry.kind === 'message') this.finalizeSent(entry.conversationId, entry.clientId, seq);
+    if (entry.kind === 'message') this.finalizeSent(entry.conversationId, entry.clientId, seq, expiresAt);
     if (entry.notice && this.me) await this.addNotice(entry.conversationId, seq, this.me.id, entry.createdAt, entry.notice);
     this.waiters.get(entry.clientId)?.resolve();
     this.waiters.delete(entry.clientId);
@@ -1379,7 +1518,7 @@ class ChatClient {
         if (!this.state.conversations.some((c) => c.id === f.conversationId)) void this.refreshConversations().catch(() => undefined);
         // The sender stopped typing: their message is here.
         this.clearTyping(f.conversationId, f.senderId);
-        const m: ChatMessageDTO = { id: f.id, conversationId: f.conversationId, senderId: f.senderId, seq: f.seq, ciphertext: f.ciphertext, createdAt: f.createdAt };
+        const m: ChatMessageDTO = { id: f.id, conversationId: f.conversationId, senderId: f.senderId, seq: f.seq, ciphertext: f.ciphertext, createdAt: f.createdAt, ...(f.expiresAt ? { expiresAt: f.expiresAt } : {}) };
         void this.serial(f.conversationId, async () => {
           const cursor = (await getCursor(f.conversationId)) ?? 0;
           if (m.seq <= cursor) return; // a catch-up already processed it
@@ -1391,7 +1530,7 @@ class ChatClient {
         break;
       }
       case 'delivered':
-        void this.serial(f.conversationId, () => this.onDelivered(f.conversationId, f.clientId, f.seq));
+        void this.serial(f.conversationId, () => this.onDelivered(f.conversationId, f.clientId, f.seq, f.expiresAt));
         break;
       case 'typing':
         this.setTyping(f.conversationId, f.userId);
@@ -1444,12 +1583,12 @@ class ChatClient {
     }
   }
 
-  private finalizeSent(conversationId: string, clientId: string, seq: number): void {
+  private finalizeSent(conversationId: string, clientId: string, seq: number, expiresAt?: number): void {
     const list = this.state.messages[conversationId];
     if (!list) return;
     const idx = list.findIndex((m) => m.id === clientId);
     if (idx === -1) return; // not a tracked message (e.g. a reaction send) — ignore
-    const updated = { ...list[idx]!, seq, pending: false, failed: false };
+    const updated = { ...list[idx]!, seq, pending: false, failed: false, ...(expiresAt ? { expiresAt } : {}) };
     const next = [...list];
     next[idx] = updated;
     this.setMessages(conversationId, next);

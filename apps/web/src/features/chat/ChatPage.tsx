@@ -1,13 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, type Me, type VaultItem } from '../../lib/api';
 import { signIn } from '../../lib/authClient';
-import { chatClient, unreadCount } from '../../lib/chatClient';
+import { chatClient, isMuted } from '../../lib/chatClient';
 import { useContacts } from '../../lib/contacts';
 import { useMe } from '../../lib/useMe';
 import { Banner, IconButton, Loading, Notice, Segmented } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import { ContactsSection } from './ContactsSection';
-import { ConversationList } from './ConversationList';
+import { badgeCount, ConversationList, type ListFilter, type ListView } from './ConversationList';
 import { NewChat } from './NewChat';
 import { StarredSheet } from './StarredSheet';
 import { Thread } from './Thread';
@@ -63,13 +63,15 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   const [creating, setCreating] = useState(false);
   const [vaultItems, setVaultItems] = useState<VaultItem[] | null>(null);
   const [query, setQuery] = useState('');
+  const [filter, setFilter] = useState<ListFilter>('all');
+  const [view, setView] = useState<ListView>('main');
   const [starredOpen, setStarredOpen] = useState(false);
   /** A message to show once its conversation is open (from search or the starred list); `n` re-triggers it. */
   const [jump, setJump] = useState<{ seq: number; n: number } | null>(null);
   const active = state.conversations.find((c) => c.id === activeId) ?? null;
 
-  // The tab title carries the unread total, as messaging apps do.
-  const totalUnread = state.conversations.reduce((n, c) => n + unreadCount(state, c.id), 0);
+  // The tab title carries the unread total, as messaging apps do; muted, archived chats and requests are left out.
+  const totalUnread = state.conversations.reduce((n, c) => (isMuted(c) || c.settings?.archived || c.settings?.accepted === false ? n : n + badgeCount(state, c)), 0);
   useEffect(() => {
     const base = 'ChatForge';
     document.title = totalUnread ? `(${totalUnread > 99 ? '99+' : totalUnread}) ${base}` : base;
@@ -123,6 +125,19 @@ function ChatApp({ me }: { me: Me }): ReactNode {
               <IconButton icon="pencil" label="New conversation" onClick={() => setCreating(true)} />
             </div>
           </header>
+          <div className="cf-pane__tabs">
+            <Segmented<Tab>
+              role="tab"
+              label="Lists"
+              value={tab}
+              onChange={setTab}
+              options={[
+                { value: 'chats', label: 'Chats', count: state.conversations.length },
+                { value: 'contacts', label: 'Contacts', count: contacts.length },
+                { value: 'vault', label: 'Vault', count: vaultItems?.length },
+              ]}
+            />
+          </div>
           {tab === 'chats' && state.conversations.length > 0 && (
             <div className="cf-pane__search" role="search">
               <Icon name="search" size={15} />
@@ -137,19 +152,22 @@ function ChatApp({ me }: { me: Me }): ReactNode {
               />
             </div>
           )}
-          <div className="cf-pane__tabs">
-            <Segmented<Tab>
-              role="tab"
-              label="Lists"
-              value={tab}
-              onChange={setTab}
-              options={[
-                { value: 'chats', label: 'Chats', count: state.conversations.length },
-                { value: 'contacts', label: 'Contacts', count: contacts.length },
-                { value: 'vault', label: 'Vault', count: vaultItems?.length },
-              ]}
-            />
-          </div>
+          {tab === 'chats' && state.conversations.length > 0 && !query && view === 'main' && (
+            <div className="cf-chips" role="group" aria-label="Show">
+              {(
+                [
+                  ['all', 'All'],
+                  ['unread', 'Unread'],
+                  ['personal', 'Personal'],
+                  ['groups', 'Groups'],
+                ] as Array<[ListFilter, string]>
+              ).map(([value, label]) => (
+                <button key={value} type="button" className={`cf-chip${filter === value ? ' is-on' : ''}`} aria-pressed={filter === value} onClick={() => setFilter(value)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
           {state.error && (
             <div className="cf-pane__note">
               <Banner tone="error">{state.error}</Banner>
@@ -161,6 +179,9 @@ function ChatApp({ me }: { me: Me }): ReactNode {
                 state={state}
                 activeId={activeId}
                 query={query}
+                filter={filter}
+                view={view}
+                onView={setView}
                 onSelect={openConversation}
                 onOpenHit={(h) => (h.seq !== null ? openAt(h.conversationId, h.seq) : openConversation(h.conversationId))}
                 onNew={() => setCreating(true)}

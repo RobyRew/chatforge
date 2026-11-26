@@ -1,10 +1,31 @@
-import type { ChatMessageDTO, ContactDTO, ConversationSummary, WelcomeDTO } from '@chatforge/types';
+import {
+  DEFAULT_PRIVACY,
+  type BlockedUserDTO,
+  type ChatMessageDTO,
+  type ContactDTO,
+  type ConversationSummary,
+  type PrivacySettings,
+  type ReportDTO,
+  type WelcomeDTO,
+} from '@chatforge/types';
 import { stores } from '../stores';
-import { sortByActivity, type ChatRepo, type ListMessagesOptions } from './repo';
+import { sortByActivity, type ChatRepo, type ListMessagesOptions, type MemberSettingsPatch, type NewReport } from './repo';
+
+interface MemberView {
+  mutedUntil: number | null;
+  archived: boolean;
+  pinnedAt: number | null;
+  markedUnread: boolean;
+  accepted: boolean;
+}
 
 /** In-memory ChatRepo for tests/dev — lets the WS transport run in-process without Postgres. */
 export class MemoryChatRepo implements ChatRepo {
-  private convs = new Map<string, { id: string; members: string[]; kind: 'dm' | 'group'; title?: string; createdBy?: string; createdAt: number }>();
+  private convs = new Map<string, { id: string; members: string[]; kind: 'dm' | 'group'; title?: string; createdBy?: string; createdAt: number; ttl?: number | null }>();
+  private views = new Map<string, MemberView>(); // `${conv}:${user}`
+  private blocks = new Map<string, Map<string, number>>(); // blocker -> blocked -> at
+  private privacy = new Map<string, PrivacySettings>();
+  private reports: ReportDTO[] = [];
   private lastRead = new Map<string, number>(); // `${conv}:${user}` -> seq
   private receipts = new Map<string, number>(); // `${conv}:${user}` -> shared read seq
   private deliveredTo = new Map<string, number>(); // `${conv}:${user}` -> received seq
@@ -19,7 +40,17 @@ export class MemoryChatRepo implements ChatRepo {
     return `${conversationId}:${userId}`;
   }
 
-  async createDm(a: string, b: string): Promise<{ id: string; created: boolean }> {
+  private view(conversationId: string, userId: string): MemberView {
+    const k = this.key(conversationId, userId);
+    let v = this.views.get(k);
+    if (!v) {
+      v = { mutedUntil: null, archived: false, pinnedAt: null, markedUnread: false, accepted: true };
+      this.views.set(k, v);
+    }
+    return v;
+  }
+
+  async createDm(a: string, b: string, opts: { pendingForB?: boolean } = {}): Promise<{ id: string; created: boolean }> {
     for (const conv of this.convs.values()) {
       if (conv.kind === 'dm' && conv.members.includes(a) && conv.members.includes(b)) {
         return { id: conv.id, created: false };
@@ -29,6 +60,7 @@ export class MemoryChatRepo implements ChatRepo {
     // has to be faithful or it hides real 400s.
     const id = crypto.randomUUID();
     this.convs.set(id, { id, members: [a, b], kind: 'dm', createdAt: Date.now() });
+    if (opts.pendingForB) this.view(id, b).accepted = false;
     this.lastRead.set(this.key(id, a), 0);
     this.lastRead.set(this.key(id, b), 0);
     this.msgs.set(id, []);
@@ -54,6 +86,11 @@ export class MemoryChatRepo implements ChatRepo {
           kind: conv.kind,
           title: conv.title ?? null,
           createdBy: conv.createdBy ?? null,
+          messageTtl: conv.ttl ?? null,
+          settings: (() => {
+            const v = this.view(conv.id, userId);
+            return { mutedUntil: v.mutedUntil, archived: v.archived, pinned: v.pinnedAt !== null, markedUnread: v.markedUnread, accepted: v.accepted };
+          })(),
         });
       }
     }
@@ -67,9 +104,13 @@ export class MemoryChatRepo implements ChatRepo {
   async conversationPeers(userId: string): Promise<string[]> {
     const peers = new Set<string>();
     for (const conv of this.convs.values()) {
-      if (conv.members.includes(userId)) for (const m of conv.members) if (m !== userId) peers.add(m);
+      if (conv.members.includes(userId) && this.view(conv.id, userId).accepted) for (const m of conv.members) if (m !== userId) peers.add(m);
     }
     return [...peers];
+  }
+
+  async memberAccepted(conversationId: string, userId: string): Promise<boolean> {
+    return (await this.isMember(conversationId, userId)) && this.view(conversationId, userId).accepted;
   }
 
   async isMember(conversationId: string, userId: string): Promise<boolean> {
@@ -88,10 +129,11 @@ export class MemoryChatRepo implements ChatRepo {
     return undefined;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string): Promise<ChatMessageDTO> {
+  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null } = {}): Promise<ChatMessageDTO> {
     const seq = (this.seq.get(conversationId) ?? 0) + 1;
     this.seq.set(conversationId, seq);
-    const msg: ChatMessageDTO = { id: `msg_${++this.counter}`, conversationId, senderId, seq, ciphertext, createdAt: Date.now() };
+    const now = Date.now();
+    const msg: ChatMessageDTO = { id: `msg_${++this.counter}`, conversationId, senderId, seq, ciphertext, createdAt: now, ...(opts.ttl ? { expiresAt: now + opts.ttl * 1000 } : {}) };
     const arr = this.msgs.get(conversationId) ?? [];
     arr.push(msg);
     this.msgs.set(conversationId, arr);
@@ -99,8 +141,12 @@ export class MemoryChatRepo implements ChatRepo {
   }
 
   async listMessages(conversationId: string, opts: ListMessagesOptions = {}): Promise<ChatMessageDTO[]> {
-    const { afterSeq, beforeSeq, limit = 50 } = opts;
+    const { afterSeq, beforeSeq, limit = 50, viewerId } = opts;
     let arr = this.msgs.get(conversationId) ?? [];
+    if (viewerId && this.convs.get(conversationId)?.kind === 'dm') {
+      const hidden = this.blocks.get(viewerId);
+      if (hidden?.size) arr = arr.filter((m) => !hidden.has(m.senderId));
+    }
     if (afterSeq != null) arr = arr.filter((m) => m.seq > afterSeq);
     if (beforeSeq != null) arr = arr.filter((m) => m.seq < beforeSeq);
     // Same contract as the Drizzle repo: the oldest page after `afterSeq`, else the newest `limit`.
@@ -110,6 +156,7 @@ export class MemoryChatRepo implements ChatRepo {
   async setLastRead(conversationId: string, userId: string, seq: number, opts: { receipt?: boolean } = {}): Promise<void> {
     const k = this.key(conversationId, userId);
     this.lastRead.set(k, Math.max(this.lastRead.get(k) ?? 0, seq));
+    this.view(conversationId, userId).markedUnread = false;
     this.deliveredTo.set(k, Math.max(this.deliveredTo.get(k) ?? 0, seq));
     if (opts.receipt) this.receipts.set(k, Math.max(this.receipts.get(k) ?? 0, seq));
   }
@@ -222,6 +269,123 @@ export class MemoryChatRepo implements ChatRepo {
 
   async removeContact(ownerId: string, contactId: string): Promise<boolean> {
     return this.contacts.get(ownerId)?.delete(contactId) ?? false;
+  }
+
+  async hasContact(ownerId: string, contactId: string): Promise<boolean> {
+    return this.contacts.get(ownerId)?.has(contactId) ?? false;
+  }
+
+  async sharesGroup(a: string, b: string): Promise<boolean> {
+    for (const c of this.convs.values()) if (c.kind === 'group' && c.members.includes(a) && c.members.includes(b)) return true;
+    return false;
+  }
+
+  async conversationKind(conversationId: string): Promise<'dm' | 'group' | null> {
+    return this.convs.get(conversationId)?.kind ?? null;
+  }
+
+  async updateMemberSettings(conversationId: string, userId: string, patch: MemberSettingsPatch): Promise<boolean> {
+    if (!(await this.isMember(conversationId, userId))) return false;
+    const v = this.view(conversationId, userId);
+    if (patch.mutedUntil !== undefined) v.mutedUntil = patch.mutedUntil;
+    if (patch.archived !== undefined) v.archived = patch.archived;
+    if (patch.pinned !== undefined) v.pinnedAt = patch.pinned ? Date.now() : null;
+    if (patch.markedUnread !== undefined) v.markedUnread = patch.markedUnread;
+    if (patch.accepted !== undefined) v.accepted = patch.accepted;
+    return true;
+  }
+
+  async countPinned(userId: string): Promise<number> {
+    let n = 0;
+    for (const [k, v] of this.views) if (k.endsWith(`:${userId}`) && v.pinnedAt !== null) n += 1;
+    return n;
+  }
+
+  async getMessageTtl(conversationId: string): Promise<number | null> {
+    return this.convs.get(conversationId)?.ttl ?? null;
+  }
+
+  async setMessageTtl(conversationId: string, ttl: number | null): Promise<void> {
+    const c = this.convs.get(conversationId);
+    if (c) c.ttl = ttl;
+  }
+
+  async expireMessages(now: Date): Promise<Array<{ conversationId: string; seq: number }>> {
+    const out: Array<{ conversationId: string; seq: number }> = [];
+    for (const list of this.msgs.values()) {
+      for (const m of list) {
+        if (m.expiresAt !== undefined && m.expiresAt <= now.getTime() && !m.deletedAt) {
+          m.ciphertext = '';
+          m.deletedAt = now.getTime();
+          out.push({ conversationId: m.conversationId, seq: m.seq });
+        }
+      }
+    }
+    return out;
+  }
+
+  async block(blockerId: string, blockedId: string): Promise<void> {
+    let mine = this.blocks.get(blockerId);
+    if (!mine) {
+      mine = new Map();
+      this.blocks.set(blockerId, mine);
+    }
+    if (!mine.has(blockedId)) mine.set(blockedId, Date.now());
+  }
+
+  async unblock(blockerId: string, blockedId: string): Promise<boolean> {
+    return this.blocks.get(blockerId)?.delete(blockedId) ?? false;
+  }
+
+  async listBlocked(blockerId: string): Promise<BlockedUserDTO[]> {
+    return [...(this.blocks.get(blockerId) ?? new Map<string, number>()).entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([id, at]) => ({ id, email: stores.users.get(id)?.email ?? id, blockedAt: at }));
+  }
+
+  async isBlocked(blockerId: string, blockedId: string): Promise<boolean> {
+    return this.blocks.get(blockerId)?.has(blockedId) ?? false;
+  }
+
+  async getPrivacy(userId: string): Promise<PrivacySettings> {
+    return { ...(this.privacy.get(userId) ?? DEFAULT_PRIVACY) };
+  }
+
+  async setPrivacy(userId: string, patch: Partial<PrivacySettings>): Promise<PrivacySettings> {
+    const next = { ...(this.privacy.get(userId) ?? DEFAULT_PRIVACY), ...patch };
+    this.privacy.set(userId, next);
+    return { ...next };
+  }
+
+  async createReport(input: NewReport): Promise<{ id: string }> {
+    const id = crypto.randomUUID();
+    const peer = (uid: string): { id: string; email: string } => ({ id: uid, email: stores.users.get(uid)?.email ?? uid });
+    this.reports.unshift({
+      id,
+      reporter: peer(input.reporterId),
+      reported: input.reportedUserId ? peer(input.reportedUserId) : null,
+      conversationId: input.conversationId,
+      reason: input.reason,
+      details: input.details,
+      evidence: input.evidence,
+      status: 'open',
+      resolvedBy: null,
+      resolvedAt: null,
+      resolutionNote: null,
+      createdAt: Date.now(),
+    });
+    return { id };
+  }
+
+  async listReports(status?: 'open' | 'resolved' | 'dismissed'): Promise<ReportDTO[]> {
+    return this.reports.filter((r) => !status || r.status === status).map((r) => ({ ...r }));
+  }
+
+  async resolveReport(id: string, actorId: string, status: 'resolved' | 'dismissed', note: string | null): Promise<boolean> {
+    const r = this.reports.find((x) => x.id === id);
+    if (!r) return false;
+    Object.assign(r, { status, resolvedBy: actorId, resolvedAt: Date.now(), resolutionNote: note });
+    return true;
   }
 
   async deleteMessage(conversationId: string, seq: number, requesterId: string): Promise<boolean> {

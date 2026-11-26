@@ -13,7 +13,7 @@ beforeAll(async () => {
   close = opened.close;
   setDb(opened.db);
   await opened.db.insert(user).values(
-    ['ana', 'ben', 'cid'].map((n) => ({ id: `u-${n}`, logtoSub: `t:${n}`, email: `${n}@x.test`, name: n, username: n })),
+    ['ana', 'ben', 'cid', 'dee'].map((n) => ({ id: `u-${n}`, logtoSub: `t:${n}`, email: `${n}@x.test`, name: n, username: n })),
   );
 }, 30_000);
 
@@ -67,5 +67,67 @@ describe('DrizzleChatRepo on PGlite', () => {
     const c = (await repo.listConversations('u-cid')).find((x) => x.id === id)!;
     expect(c).toMatchObject({ lastSeq: 0, lastMessageAt: null });
     expect(typeof c.createdAt).toBe('number');
+  });
+
+  it('keeps per-member settings, pins, timers and expiry in SQL', async () => {
+    const { id } = await repo.createDm('u-ana', 'u-ben', {});
+    expect(await repo.updateMemberSettings(id, 'u-ana', { mutedUntil: Date.now() + 60_000, archived: true, pinned: true, markedUnread: true })).toBe(true);
+    expect(await repo.updateMemberSettings(id, 'u-nobody', { archived: true })).toBe(false);
+    const mine = (await repo.listConversations('u-ana')).find((c) => c.id === id)!.settings!;
+    expect(mine).toMatchObject({ archived: true, pinned: true, markedUnread: true, accepted: true });
+    expect(mine.mutedUntil).toBeGreaterThan(Date.now());
+    expect(await repo.countPinned('u-ana')).toBe(1);
+    await repo.setLastRead(id, 'u-ana', 0);
+    expect((await repo.listConversations('u-ana')).find((c) => c.id === id)!.settings!.markedUnread).toBe(false);
+
+    await repo.setMessageTtl(id, 60);
+    expect(await repo.getMessageTtl(id)).toBe(60);
+    const m = await repo.appendMessage(id, 'u-ben', 'dHRs', { ttl: 60 });
+    expect(m.expiresAt! - m.createdAt).toBeGreaterThanOrEqual(59_000);
+    expect(await repo.expireMessages(new Date(Date.now() + 30_000))).toEqual([]);
+    expect(await repo.expireMessages(new Date(Date.now() + 61_000))).toEqual([{ conversationId: id, seq: m.seq }]);
+    expect((await repo.listMessages(id)).at(-1)).toMatchObject({ ciphertext: '' });
+  });
+
+  it('marks a DM from a stranger as a request and knows who shares a group', async () => {
+    const group = await repo.createGroup('u-ana', 'Shared', ['u-cid']);
+    expect(group.id).toBeTruthy();
+    expect(await repo.sharesGroup('u-ana', 'u-cid')).toBe(true);
+    expect(await repo.sharesGroup('u-ben', 'u-dee')).toBe(false);
+    expect(await repo.conversationKind(group.id)).toBe('group');
+
+    const { id } = await repo.createDm('u-ben', 'u-dee', { pendingForB: true });
+    expect(await repo.memberAccepted(id, 'u-dee')).toBe(false);
+    expect(await repo.memberAccepted(id, 'u-ben')).toBe(true);
+    // An unaccepted conversation shares nothing of dee's: ben is not among dee's peers through it.
+    expect(await repo.conversationPeers('u-dee')).not.toContain('u-ben');
+    await repo.updateMemberSettings(id, 'u-dee', { accepted: true });
+    expect(await repo.conversationPeers('u-dee')).toContain('u-ben');
+  });
+
+  it('blocks silently and leaves blocked senders out of a DM for the blocker', async () => {
+    const { id } = await repo.createDm('u-ana', 'u-cid');
+    await repo.appendMessage(id, 'u-cid', 'Zmlyc3Q=');
+    await repo.block('u-ana', 'u-cid');
+    await repo.block('u-ana', 'u-cid'); // twice is once
+    expect(await repo.isBlocked('u-ana', 'u-cid')).toBe(true);
+    expect(await repo.isBlocked('u-cid', 'u-ana')).toBe(false);
+    expect((await repo.listBlocked('u-ana')).map((b) => b.id)).toEqual(['u-cid']);
+    expect(await repo.listMessages(id, { viewerId: 'u-ana' })).toEqual([]);
+    expect(await repo.listMessages(id, { viewerId: 'u-cid' })).toHaveLength(1);
+    expect(await repo.unblock('u-ana', 'u-cid')).toBe(true);
+    expect(await repo.unblock('u-ana', 'u-cid')).toBe(false);
+    expect(await repo.listMessages(id, { viewerId: 'u-ana' })).toHaveLength(1);
+  });
+
+  it('stores privacy settings and reports', async () => {
+    expect(await repo.getPrivacy('u-ben')).toEqual({ presenceVisibility: 'everyone', groupAddPolicy: 'everyone', readReceipts: true, typingIndicators: true });
+    expect(await repo.setPrivacy('u-ben', { presenceVisibility: 'contacts', readReceipts: false })).toMatchObject({ presenceVisibility: 'contacts', readReceipts: false, typingIndicators: true });
+
+    const { id } = await repo.createReport({ reporterId: 'u-ben', reportedUserId: 'u-ana', conversationId: null, reason: 'spam', details: 'x', evidence: [{ senderId: 'u-ana', text: 'buy', ts: 1 }] });
+    const open = await repo.listReports('open');
+    expect(open.find((r) => r.id === id)).toMatchObject({ reason: 'spam', reporter: { id: 'u-ben' }, reported: { id: 'u-ana' }, evidence: [{ text: 'buy' }] });
+    expect(await repo.resolveReport(id, 'u-cid', 'dismissed', 'fine')).toBe(true);
+    expect((await repo.listReports('dismissed')).find((r) => r.id === id)).toMatchObject({ status: 'dismissed', resolvedBy: 'u-cid', resolutionNote: 'fine' });
   });
 });
