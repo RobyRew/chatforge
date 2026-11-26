@@ -36,7 +36,13 @@ export interface ChatRepo {
   findUserIdByUsername(username: string): Promise<string | undefined>;
   appendMessage(conversationId: string, senderId: string, ciphertext: string): Promise<ChatMessageDTO>;
   listMessages(conversationId: string, opts?: ListMessagesOptions): Promise<ChatMessageDTO[]>;
-  setLastRead(conversationId: string, userId: string, seq: number): Promise<void>;
+  /**
+   * Move a member's read position forward to `seq` (never back). With `receipt` the shared receipt position moves
+   * too; without it only their own unread count changes. Reading implies receiving, so delivery moves as well.
+   */
+  setLastRead(conversationId: string, userId: string, seq: number, opts?: { receipt?: boolean }): Promise<void>;
+  /** Move a member's delivery position forward to `seq` (never back). */
+  setDelivered(conversationId: string, userId: string, seq: number): Promise<void>;
   setLastSeen(userId: string): Promise<void>;
   getLastSeen(userId: string): Promise<number | null>;
   // ── CH-3 MLS public artifacts (ciphertext/public-only) ──
@@ -83,10 +89,12 @@ export class DrizzleChatRepo implements ChatRepo {
       .where(eq(chatMembers.userId, a));
     const ids = mine.map((r) => r.c);
     if (ids.length) {
+      // Only a DM counts: two people who share a group still get their own conversation.
       const shared = await this.db
         .select({ c: chatMembers.conversationId })
         .from(chatMembers)
-        .where(and(eq(chatMembers.userId, b), inArray(chatMembers.conversationId, ids)));
+        .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
+        .where(and(eq(chatMembers.userId, b), inArray(chatMembers.conversationId, ids), eq(chatConversations.kind, 'dm')));
       const first = shared[0];
       if (first) return { id: first.c, created: false };
     }
@@ -101,27 +109,67 @@ export class DrizzleChatRepo implements ChatRepo {
 
   async listConversations(userId: string): Promise<ConversationSummary[]> {
     const mine = await this.db
-      .select({ c: chatMembers.conversationId, last: chatMembers.lastReadSeq, kind: chatConversations.kind, title: chatConversations.title, createdBy: chatConversations.createdBy })
+      .select({
+        c: chatMembers.conversationId,
+        last: chatMembers.lastReadSeq,
+        kind: chatConversations.kind,
+        title: chatConversations.title,
+        createdBy: chatConversations.createdBy,
+        createdAt: chatConversations.createdAt,
+      })
       .from(chatMembers)
       .innerJoin(chatConversations, eq(chatMembers.conversationId, chatConversations.id))
       .where(eq(chatMembers.userId, userId));
-    const out: ConversationSummary[] = [];
-    for (const row of mine) {
-      const peers = await this.db
-        .select({ id: user.id, email: user.email, name: user.name, username: user.username, image: user.image, statusEmoji: user.statusEmoji, statusText: user.statusText })
-        .from(chatMembers)
-        .innerJoin(user, eq(chatMembers.userId, user.id))
-        .where(and(eq(chatMembers.conversationId, row.c), ne(chatMembers.userId, userId)));
-      out.push({
+    if (!mine.length) return [];
+    const ids = mine.map((r) => r.c);
+    // Three queries for the whole list (was one per conversation): the other members with their receipts, and the
+    // newest message per conversation.
+    const others = await this.db
+      .select({
+        c: chatMembers.conversationId,
+        receipt: chatMembers.receiptSeq,
+        delivered: chatMembers.deliveredSeq,
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        username: user.username,
+        image: user.image,
+        statusEmoji: user.statusEmoji,
+        statusText: user.statusText,
+      })
+      .from(chatMembers)
+      .innerJoin(user, eq(chatMembers.userId, user.id))
+      .where(and(inArray(chatMembers.conversationId, ids), ne(chatMembers.userId, userId)));
+    const lasts = await this.db
+      .select({
+        c: chatMessages.conversationId,
+        seq: sql<number>`max(${chatMessages.seq})`,
+        // Epoch ms as float8, which both node-postgres and PGlite return as a number. Stored timestamps are read
+        // as UTC, the same convention as Drizzle's own timestamp mapping.
+        at: sql<number>`(extract(epoch from max(${chatMessages.createdAt})) * 1000)::float8`,
+      })
+      .from(chatMessages)
+      .where(inArray(chatMessages.conversationId, ids))
+      .groupBy(chatMessages.conversationId);
+    const lastBy = new Map(lasts.map((l) => [l.c, l]));
+    const out: ConversationSummary[] = mine.map((row) => {
+      const peers = others.filter((o) => o.c === row.c);
+      const last = lastBy.get(row.c);
+      return {
         id: row.c,
-        peers,
+        peers: peers.map(({ id, email, name, username, image, statusEmoji, statusText }) => ({ id, email, name, username, image, statusEmoji, statusText })),
         lastReadSeq: row.last,
+        lastSeq: last ? Number(last.seq) : 0,
+        lastMessageAt: last ? Math.round(Number(last.at)) : null,
+        createdAt: row.createdAt.getTime(),
+        reads: Object.fromEntries(peers.map((p) => [p.id, p.receipt])),
+        delivered: Object.fromEntries(peers.map((p) => [p.id, p.delivered])),
         kind: row.kind === 'group' ? 'group' : 'dm',
         title: row.title,
         createdBy: row.createdBy,
-      });
-    }
-    return out;
+      };
+    });
+    return sortByActivity(out);
   }
 
   async createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }> {
@@ -247,10 +295,21 @@ export class DrizzleChatRepo implements ChatRepo {
       }));
   }
 
-  async setLastRead(conversationId: string, userId: string, seq: number): Promise<void> {
+  async setLastRead(conversationId: string, userId: string, seq: number, opts: { receipt?: boolean } = {}): Promise<void> {
     await this.db
       .update(chatMembers)
-      .set({ lastReadSeq: seq })
+      .set({
+        lastReadSeq: sql`greatest(${chatMembers.lastReadSeq}, ${seq})`,
+        deliveredSeq: sql`greatest(${chatMembers.deliveredSeq}, ${seq})`,
+        ...(opts.receipt ? { receiptSeq: sql`greatest(${chatMembers.receiptSeq}, ${seq})` } : {}),
+      })
+      .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
+  }
+
+  async setDelivered(conversationId: string, userId: string, seq: number): Promise<void> {
+    await this.db
+      .update(chatMembers)
+      .set({ deliveredSeq: sql`greatest(${chatMembers.deliveredSeq}, ${seq})` })
       .where(and(eq(chatMembers.conversationId, conversationId), eq(chatMembers.userId, userId)));
   }
 
@@ -375,6 +434,11 @@ export class DrizzleChatRepo implements ChatRepo {
       .returning({ contactId: chatContacts.contactId });
     return removed.length > 0;
   }
+}
+
+/** Most recent activity first: the newest message, or the creation time of a conversation with none yet. */
+export function sortByActivity(list: ConversationSummary[]): ConversationSummary[] {
+  return list.sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt));
 }
 
 let current: ChatRepo | undefined;

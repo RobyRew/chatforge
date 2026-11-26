@@ -749,6 +749,48 @@ handles reconciled with Logto first (RobyRew ID's migration report): on 2026-11-
 `robyrew` and `robyrew2` the other way round from Logto.
 **Status:** Accepted.
 
+## ADR-0037 — Messaging core: edits, pins, forwards, mentions, receipt positions, local search (2026-11-26) · Accepted
+
+**Context:** the owner asked for ChatForge to have the features of Telegram, WhatsApp, Signal and Discord. The
+messaging basics those apps share were missing: editing, formatting, forwarding, pinning, starring, search,
+@mentions, unread counts, delivery receipts, drafts and reactions beyond six emoji. There was also no way to run
+the app locally with several accounts, and no test ran the Drizzle repository against SQL.
+**Decision:**
+- **A local dev server on PGlite** (`src/dev/devServer.ts`, `npm run dev:local -w @chatforge/api`): the real API
+  and gateway on Postgres compiled to WASM with every migration applied, seeded people and a dev sign-in. PGlite is
+  a dev dependency and the file is not an esbuild entry. `setDb()` lets tests run the Drizzle repository on it
+  (`test/repo.pglite.test.ts`); the first such test found that `createDm` returned a *group* two people shared
+  instead of their DM. It now matches DMs only, in both repositories.
+- **New payload types inside the ciphertext**: `edit` and `pin` control frames, and `fwd` / `mentions` on content.
+  Only the original sender's edit is applied (receivers compare the edit's sender with the message's), earlier
+  versions are kept on the device (up to 20) and shown in Message info; the sender may edit for 24 hours (as in
+  Signal), enforced in the sender's client. Unknown `t` values parse as `unknown` and are ignored instead of being
+  shown as JSON. Malformed control frames change nothing.
+- **Pins** are sent to everyone and kept per device (`convState` store, IndexedDB v2), with a timeline notice at the
+  pin frame's own `seq`. Someone who joins a group later does not see pins made before they joined.
+- **Forwarding** re-encrypts the text for each target and uploads the attachment's ciphertext again, unchanged,
+  scoped to the target conversation (a blob is readable only by members of the conversation it was uploaded to).
+  The key and IV are reused: the plaintext is identical, so nothing new is encrypted under them. The original
+  author is not carried, as in WhatsApp.
+- **Receipts as positions** (migration `0014`): `chat_members.receipt_seq` and `delivered_seq` beside
+  `last_read_seq`. A `recv` frame (sent half a second after decrypting, highest seq per conversation) moves
+  delivery; a `read` frame moves the private position and, unless `quiet`, the shared one. All three only grow.
+  `quiet` exists for a "read receipts off" setting; the account's own tabs always receive its `read` frames.
+- **`listConversations` in three queries** (it ran two per conversation) and returns `lastSeq`, `lastMessageAt`,
+  `createdAt` and every other member's receipt positions, ordered by activity.
+- **Unread counts and search are local**, computed from the decrypted cache (the server's `lastSeq` counts control
+  frames too). Formatting is parsed at render time into React elements (`lib/markdown.ts`), never HTML; links are
+  http(s) only, with `rel="noopener noreferrer nofollow"`.
+- **Stars and drafts stay on the device**; the emoji picker is a curated set in the bundle (no data download, no
+  third-party CDN).
+- `apps/web` gains a Vitest suite for its pure modules.
+
+**Consequences:** the server learns how far each member has received, in addition to how far they read; the
+"what the server can see" table says so. Edits and pins are invisible to the server (another ciphertext row).
+Pins, stars and edit history do not follow an account to another browser, consistent with one browser per account
+(ADR-0034). The timeline is ordered by `seq` instead of the sender's clock.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -810,4 +852,5 @@ against (2026-06-01):
 - [x] **ui 0.4.0, Vite 8, chat-converter 0.3.1 (ADR-0033, amended again 2026-11-11)** — the house theme runtime drives the Auto · Light · Dark switch; light glass without the old dark-bar override; accent fills labelled with `--on-accent`, the converter element's buttons included.
 - [x] **Delivery and local storage (ADR-0034)** — catch-up from the cursor (`afterSeq`, `limit` ≤ 200, validated); a persistent outbox with one frame on the wire, settled against the server's history before any resend, and Not sent / Retry / Delete; one IndexedDB database per account, moved out of the shared one on first start; an opt-in "remove my chats from this browser" at sign-out that also withdraws unclaimed KeyPackages; `/api/convert`, `convert:server` and the API's chat-converter dependency removed.
 - [x] **Converter bump requires chat-converter's tests (ADR-0035)** — `infra/ci/converter-tests-passed.sh` refuses a tag unless chat-converter's CI `test` job passed on its commit (waiting up to 10 minutes for a run still going); the lockfile must resolve that commit; a refused tag fails the bump run and moves nothing.
-- [ ] Roadmap next: device-at-rest sealing of chat group state, Argon2id vault KDF, message editing, search over the local cache, api-client codegen, Discord importer (in chat-converter).
+- [x] **Messaging core (ADR-0037)** — local dev server on PGlite + SQL tests (found and fixed `createDm` returning a shared group); edits with history, formatting, forwarding, pins with timeline notices, stars, local search (per chat and global), @mentions with suggestions, per-member delivery and read positions (migration `0014`), unread badges + "New messages" divider + tab-title count, drafts, any-emoji reactions; web unit tests.
+- [ ] Roadmap next: media (voice notes, video/audio, gallery, polls, location), chat management and privacy (mute, archive, disappearing messages, block/report), group admins and invite links, calls, push notifications, backups; device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

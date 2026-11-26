@@ -85,10 +85,15 @@ permission, because there is no mechanism that could implement one.
   account by account on first start. Signing out offers to delete this browser's chat data; that
   leaves the account's existing chats unreadable on this browser, because group state exists nowhere
   else, and it withdraws the account's unclaimed KeyPackages.
-- **The payload inside the ciphertext is structured** (`apps/web/src/lib/chatPayload.ts`):
-  `{t:'msg'}`, `{t:'file'}` or `{t:'reaction'}`. Replies and reactions reference a message by its
-  **`seq`** — the per-conversation sequence number, which is the only id both peers share (local ids
-  differ between sender and receiver). Attachment keys and filenames ride in here too.
+- **The payload inside the ciphertext is structured** (`apps/web/src/lib/chatPayload.ts`). *Content*
+  (`msg`, `file`) becomes a message and may carry a reply quote, a "forwarded" flag and the user ids it
+  @mentions. *Control* frames change something earlier: `reaction`, `edit` (only the original sender's edit is
+  applied; the earlier versions are kept on the device) and `pin`. Replies, reactions, edits and pins
+  reference a message by its **`seq`** — the per-conversation sequence number, which is the only id both peers
+  share (local ids differ between sender and receiver). A `t` the client does not know is ignored rather than
+  shown. Attachment keys and filenames ride in here too. The text is stored as typed; formatting
+  (`*bold*`, `_italic_`, `~strike~`, `` `code` ``, `||spoiler||`, quotes, code blocks, links, mentions) is
+  parsed when it is rendered, into React elements, never into HTML (`lib/markdown.ts`).
 - **Forward secrecy has a consequence:** MLS cannot re-decrypt old ciphertext, so decrypted plaintext
   is cached locally per device. The client renders its cache, then **catches up from its cursor**:
   `GET …/messages?afterSeq=<cursor>` pages forward, oldest first, until it has everything — on start,
@@ -108,6 +113,23 @@ permission, because there is no mechanism that could implement one.
   pool topped up to 5. Starting a DM claims one (single-use, consumed under `FOR UPDATE SKIP LOCKED`),
   builds the group, and relays a self-contained *Welcome*. If a peer has never opened Chat they have no
   KeyPackages published, and the UI says so explicitly rather than failing obscurely.
+
+## Receipts, unread counts and search
+
+- **Receipts are positions, not per-message flags.** `chat_members` keeps three numbers per member:
+  `last_read_seq` (how far they read: their own unread count, shown to nobody), `receipt_seq` (the read
+  position they share) and `delivered_seq` (how far their device has received). A `recv` frame moves delivery
+  forward; a `read` frame moves the private position, and the shared one too unless it is `quiet` (read
+  receipts off). Positions only grow (`greatest(...)` in SQL). Ticks follow from them: sent (stored), delivered
+  (every other member's device has it), read (every other member shared a read at or past it).
+- **Unread counts are local.** The client counts messages from others above its read position in the
+  decrypted cache; control frames (reactions, edits) use `seq` numbers too, so the server's `lastSeq` would
+  over-count. The conversation list is ordered by the newest message (`lastMessageAt` from the server, then the
+  local cache).
+- **Search is local.** The server holds ciphertext, so search covers what this browser decrypted
+  (`lib/chatSearch.ts`): case- and accent-insensitive, across every conversation, plus attachment names.
+- **Device-only state:** stars, drafts and the pinned list live in IndexedDB (`convState`); a pin is sent to
+  everyone as an encrypted control frame, and each device builds the list from the pins it decrypted.
 
 ## Groups
 
@@ -176,7 +198,8 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Attachment byte size | **Yes** | Needed to enforce the per-user quota |
 | Email, display name, username, bio, status | **Yes** | Profile data; needed to render a peer list |
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |
-| Presence / typing / read receipts | **Yes** | Transient routing signals |
+| Presence / typing / read and delivery receipts | **Yes** | Routing signals; receipts are stored as per-member positions (how far each member has received and read) |
+| Edits, pins, mentions, forwards | **No** | They are encrypted control frames or payload fields; the server sees another ciphertext row |
 | Saved contacts and their nicknames | **Yes — plaintext** | Needed to sync the list across devices. One-sided: the contact is never told and cannot see it. A nickname is the owner's private label, shown to nobody else, but readable by the server like a display name. ADR-0030 |
 
 **Metadata is not protected.** ChatForge protects content, not the social graph. If that distinction
@@ -222,6 +245,11 @@ swapped for an audited mls-rs/WASM implementation without touching a single call
 npx turbo run test typecheck build     # everything
 npx vitest run -w @chatforge/api       # one workspace
 ```
+
+`apps/api/test/repo.pglite.test.ts` runs the Drizzle repository against PGlite (Postgres in WASM) with every
+migration applied, so SQL behaviour is tested too, not only the in-memory doubles. `apps/web` has unit tests for
+its pure modules (formatting, payload parsing, search); the chat client and components are exercised in the
+browser against the local dev server ([development.md](development.md)).
 
 Server-side security behaviour is covered by real tests, not by inspection — membership gating,
 privilege-escalation refusals, quota, upload caps, and image-type validation all have cases in

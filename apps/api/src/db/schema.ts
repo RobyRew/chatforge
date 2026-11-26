@@ -60,7 +60,12 @@ export const chatMembers = pgTable(
     userId: text('user_id')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
+    /** This member's own read position: drives their unread count, shown to nobody else. */
     lastReadSeq: integer('last_read_seq').notNull().default(0),
+    /** The read position this member shares with the others (a `read` frame without `quiet`). */
+    receiptSeq: integer('receipt_seq').notNull().default(0),
+    /** The highest `seq` this member's device reported as received (delivery receipts). */
+    deliveredSeq: integer('delivered_seq').notNull().default(0),
     joinedAt: timestamp('joined_at').notNull().defaultNow(),
   },
   (t) => ({ pk: primaryKey({ columns: [t.conversationId, t.userId] }) }),

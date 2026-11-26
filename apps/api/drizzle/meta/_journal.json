@@ -99,6 +99,13 @@
       "when": 1793092890415,
       "tag": "0013_contacts",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1795710347231,
+      "tag": "0014_read_receipts",
+      "breakpoints": true
     }
   ]
 }

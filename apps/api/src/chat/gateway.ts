@@ -228,9 +228,18 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                 if (m !== uid) sendTo(m, { t: 'typing', conversationId: frame.conversationId, userId: uid });
               }
             } else if (frame.t === 'read') {
-              await repo.setLastRead(frame.conversationId, uid, frame.seq);
+              await repo.setLastRead(frame.conversationId, uid, frame.seq, { receipt: !frame.quiet });
+              const read: ServerFrame = { t: 'read', conversationId: frame.conversationId, userId: uid, seq: frame.seq };
+              // The account's other tabs and devices always hear it (their unread counts follow); the other members
+              // only when the receipt is shared.
+              sendTo(uid, read, ws);
+              if (!frame.quiet) {
+                for (const m of await repo.memberIds(frame.conversationId)) if (m !== uid) sendTo(m, read);
+              }
+            } else if (frame.t === 'recv') {
+              await repo.setDelivered(frame.conversationId, uid, frame.seq);
               for (const m of await repo.memberIds(frame.conversationId)) {
-                if (m !== uid) sendTo(m, { t: 'read', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
+                if (m !== uid) sendTo(m, { t: 'recv', conversationId: frame.conversationId, userId: uid, seq: frame.seq });
               }
             }
           } catch (e) {

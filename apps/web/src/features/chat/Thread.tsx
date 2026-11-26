@@ -1,25 +1,47 @@
 import type { ConversationSummary } from '@chatforge/types';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { attachmentUrl, formatBytes, isRenderableImage, type AttachmentRef } from '../../lib/attachments';
-import { chatClient, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
+import { searchMessages } from '../../lib/chatSearch';
 import { contactLabel, contactsStore, handleFor, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
 import { loadVerification, type VerificationStatus } from '../../lib/keyVerification';
 import { IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
-import { Avatar, GroupMark, hueOf, PresenceDot, presenceKind } from './Avatar';
-import { Composer } from './Composer';
-import { ContextMenu, useLongPress } from './ContextMenu';
+import { Avatar, GroupMark, PresenceDot, presenceKind } from './Avatar';
+import { Bubble, saveAttachment, ServiceRow, type Receipt } from './Bubble';
+import { Composer, type MentionCandidate } from './Composer';
+import { ContextMenu } from './ContextMenu';
+import { EmojiPicker } from './EmojiPicker';
+import { ForwardSheet } from './ForwardSheet';
 import { GroupPanel } from './GroupPanel';
+import { MessageInfo } from './MessageInfo';
+import type { MentionInfo } from './MessageText';
+import { PinnedBar } from './PinnedBar';
 import { VerifyKeys } from './VerifyKeys';
 
 const QUICK_EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 /** Consecutive messages from one sender within this window share a bubble group, as in chat-converter's preview. */
 const GROUP_WINDOW_MS = 5 * 60_000;
+/** Rows rendered at first; "Show earlier messages" adds this many more. Keeps long chats quick to open. */
+const WINDOW = 150;
+/** Within this distance of the bottom, the view counts as "at the bottom" and follows new messages. */
+const NEAR_BOTTOM_PX = 120;
 
-type Row = { type: 'day'; key: string; label: string } | { type: 'msg'; key: string; m: UiMessage; cont: boolean };
+/**
+ * Scroll the thread so `el` sits in its middle. Element.scrollIntoView would also scroll every scrollable ancestor,
+ * the page included, which moves the whole app frame.
+ */
+function centerIn(container: HTMLElement, el: HTMLElement, smooth: boolean): void {
+  const top = el.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+  container.scrollTo({ top: Math.max(0, top - container.clientHeight / 2 + el.offsetHeight / 2), behavior: smooth ? 'smooth' : 'auto' });
+}
+
+type Row =
+  | { type: 'day'; key: string; label: string }
+  | { type: 'unread'; key: string; count: number }
+  | { type: 'msg'; key: string; m: UiMessage; cont: boolean };
 
 function dayLabel(d: Date): string {
   const now = new Date();
@@ -29,8 +51,8 @@ function dayLabel(d: Date): string {
   return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
 }
 
-/** Day separators plus a `cont` flag for messages that continue the previous one's group. */
-function toRows(messages: UiMessage[]): Row[] {
+/** Day separators, the "New messages" divider, plus a `cont` flag for messages that continue the previous one's group. */
+function toRows(messages: UiMessage[], unreadFrom: number | null, unread: number): Row[] {
   const rows: Row[] = [];
   let day = '';
   let prev: UiMessage | undefined;
@@ -41,41 +63,227 @@ function toRows(messages: UiMessage[]): Row[] {
       rows.push({ type: 'day', key: `day-${day}`, label: dayLabel(d) });
       prev = undefined;
     }
-    const cont = !!prev && prev.senderId === m.senderId && m.ts - prev.ts < GROUP_WINDOW_MS && !prev.deleted && !m.deleted;
+    if (unreadFrom !== null && m.seq === unreadFrom) {
+      rows.push({ type: 'unread', key: 'unread', count: unread });
+      prev = undefined;
+    }
+    const cont = !!prev && !prev.service && !m.service && prev.senderId === m.senderId && m.ts - prev.ts < GROUP_WINDOW_MS && !prev.deleted && !m.deleted;
     rows.push({ type: 'msg', key: m.id, m, cont });
     prev = m;
   }
   return rows;
 }
 
-export function Thread({ conversation, state, myId, onBack }: { conversation: ConversationSummary; state: ChatState; myId: string; onBack: () => void }): ReactNode {
-  const messages = state.messages[conversation.id] ?? [];
+export function Thread({
+  conversation,
+  state,
+  myId,
+  onBack,
+  jump,
+}: {
+  conversation: ConversationSummary;
+  state: ChatState;
+  myId: string;
+  onBack: () => void;
+  /** Show this message once the thread is open (search results, starred messages). */
+  jump?: { seq: number; n: number } | null;
+}): ReactNode {
+  const convId = conversation.id;
+  const messages = state.messages[convId] ?? [];
   const base = conversation.peers[0];
   const peer = base ? { ...base, ...state.profiles[base.id] } : undefined;
   const presence = base ? state.presence[base.id] : undefined;
-  const typing = !!state.typing[conversation.id];
-  const peerRead = state.peerRead[conversation.id] ?? 0;
-  const bottomRef = useRef<HTMLDivElement>(null);
-  const lastReadSent = useRef(0);
+  const typists = typingUsers(state, convId);
+  const reads = state.reads[convId] ?? {};
+  const delivered = state.delivered[convId] ?? {};
+  const pins = state.local[convId]?.pins ?? [];
+  const isGroup = conversation.kind === 'group';
+  const { contacts } = useContacts();
+  const saved = !!peer && contacts.some((c) => c.id === peer.id);
+
+  const bodyRef = useRef<HTMLDivElement>(null);
   const dragDepth = useRef(0);
+  const atBottomRef = useRef(true);
+  const lastCount = useRef(0);
   const [menu, setMenu] = useState<{ seq: number; x: number; y: number } | null>(null);
+  const [reactPicker, setReactPicker] = useState<{ seq: number; x: number; y: number } | null>(null);
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
+  const [editing, setEditing] = useState<{ seq: number; text: string } | null>(null);
+  const [forwarding, setForwarding] = useState<string[] | null>(null);
+  const [infoSeq, setInfoSeq] = useState<number | null>(null);
   const [dragging, setDragging] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifyStatus, setVerifyStatus] = useState<VerificationStatus>('unverified');
   const [showGroup, setShowGroup] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
-  const isGroup = conversation.kind === 'group';
-  const { contacts } = useContacts();
-  const saved = !!peer && contacts.some((c) => c.id === peer.id);
-  const rows = useMemo(() => toRows(messages), [messages]);
+  const [limit, setLimit] = useState(WINDOW);
+  const [atBottom, setAtBottom] = useState(true);
+  const [flashSeq, setFlashSeq] = useState<number | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [hitIndex, setHitIndex] = useState(0);
+  const [toast, setToast] = useState<string | null>(null);
+  // Where the "New messages" divider sits: fixed when the conversation opens, so it does not move while reading.
+  const [unreadFrom, setUnreadFrom] = useState<number | null>(() => firstUnreadSeq(state, convId));
+  const [unreadAtOpen, setUnreadAtOpen] = useState(() => unreadCount(state, convId));
 
-  /** Who sent a message, for the name over incoming bubbles in a group. */
-  const senderLabel = (senderId: string): string => {
-    const p = conversation.peers.find((x) => x.id === senderId);
-    if (!p) return 'Former member';
-    return contactLabel({ ...p, ...state.profiles[p.id] }, contacts);
+  const people = useMemo(() => conversation.peers.map((p) => ({ ...p, ...state.profiles[p.id] })), [conversation.peers, state.profiles]);
+  const unread = unreadCount(state, convId);
+
+  /** Who sent a message, for names over incoming bubbles, reply quotes and notices. */
+  const senderLabel = useCallback(
+    (senderId: string): string => {
+      if (senderId === myId) return 'You';
+      const p = people.find((x) => x.id === senderId);
+      return p ? contactLabel(p, contacts) : 'Former member';
+    },
+    [people, contacts, myId],
+  );
+
+  const resolveMention = useCallback(
+    (handle: string): MentionInfo | null => {
+      const p = people.find((x) => x.username?.toLowerCase() === handle);
+      return p ? { label: contactLabel(p, contacts), isMe: false } : null;
+    },
+    [people, contacts],
+  );
+  const myHandle = useMemo(() => chatClient.myUsername, []);
+  const resolveWithMe = useCallback(
+    (handle: string): MentionInfo | null => (myHandle && handle === myHandle.toLowerCase() ? { label: 'You', isMe: true } : resolveMention(handle)),
+    [myHandle, resolveMention],
+  );
+
+  const mentionable: MentionCandidate[] = useMemo(
+    () => people.filter((p) => !!p.username).map((p) => ({ id: p.id, username: p.username!.toLowerCase(), label: contactLabel(p, contacts), image: p.image ?? null })),
+    [people, contacts],
+  );
+
+  const hits = useMemo(() => (searchOpen ? searchMessages(messages.map((m) => ({ ...m })), query) : []), [searchOpen, messages, query]);
+  const visible = useMemo(() => messages.slice(Math.max(0, messages.length - limit)), [messages, limit]);
+  const rows = useMemo(() => toRows(visible, unreadFrom, unreadAtOpen), [visible, unreadFrom, unreadAtOpen]);
+  const hidden = messages.length - visible.length;
+
+  // A new conversation: reset what belongs to the previous one, place the divider, start at it (or the bottom).
+  useEffect(() => {
+    const st = chatClient.getState();
+    setReplyTo(null);
+    setEditing(null);
+    setSearchOpen(false);
+    setQuery('');
+    setLimit(WINDOW);
+    setUnreadFrom(firstUnreadSeq(st, convId));
+    setUnreadAtOpen(unreadCount(st, convId));
+    lastCount.current = 0;
+  }, [convId]);
+
+  const scrollToBottom = useCallback((smooth = false) => {
+    const el = bodyRef.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+  }, []);
+
+  /** Show a message: widen the window if it is older than what is rendered, scroll it to the middle, flash it. */
+  const jumpTo = useCallback(
+    (seq: number) => {
+      const idx = messages.findIndex((m) => m.seq === seq);
+      if (idx === -1) {
+        setToast('That message is not on this device.');
+        return;
+      }
+      const needed = messages.length - idx + 10;
+      if (needed > limit) setLimit(needed);
+      setFlashSeq(seq);
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const el = document.getElementById(`msg-${convId}-${seq}`);
+          if (el && bodyRef.current) centerIn(bodyRef.current, el, true);
+        }),
+      );
+    },
+    [messages, limit, convId],
+  );
+
+  useEffect(() => {
+    if (jump) setTimeout(() => jumpTo(jump.seq), 60);
+    // Only a new request (its counter) jumps; later renders must not pull the reader back.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jump?.n]);
+
+  useEffect(() => {
+    if (flashSeq === null) return;
+    const t = setTimeout(() => setFlashSeq(null), 1600);
+    return () => clearTimeout(t);
+  }, [flashSeq]);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 2600);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  // Follow new messages when at the bottom (or when I sent one); otherwise leave the reader where they are.
+  useLayoutEffect(() => {
+    const count = messages.length;
+    const first = lastCount.current === 0;
+    const grew = count > lastCount.current;
+    lastCount.current = count;
+    if (first) {
+      const el = unreadFrom !== null ? document.getElementById(`msg-${convId}-${unreadFrom}`) : null;
+      if (el && bodyRef.current) centerIn(bodyRef.current, el, false);
+      else scrollToBottom();
+      return;
+    }
+    const last = messages.at(-1);
+    if (grew && (atBottomRef.current || (last?.mine && last.pending))) scrollToBottom(true);
+  }, [messages, convId, unreadFrom, scrollToBottom]);
+  useEffect(() => {
+    if (typists.length && atBottomRef.current) scrollToBottom(true);
+  }, [typists.length, scrollToBottom]);
+
+  /** Mark read up to the newest message on screen, when the page is visible. */
+  const markVisible = useCallback(() => {
+    const el = bodyRef.current;
+    if (!el || document.visibilityState !== 'visible') return;
+    const bottom = el.getBoundingClientRect().bottom;
+    const nodes = el.querySelectorAll<HTMLElement>('[data-seq]');
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i]!;
+      if (n.getBoundingClientRect().top < bottom - 8) {
+        const seq = Number(n.dataset['seq']);
+        if (seq > 0) chatClient.markRead(convId, seq);
+        break;
+      }
+    }
+  }, [convId]);
+
+  useEffect(() => {
+    markVisible();
+  }, [messages, markVisible]);
+  useEffect(() => {
+    const onVis = (): void => markVisible();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onVis);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onVis);
+    };
+  }, [markVisible]);
+
+  const onScroll = (): void => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
+    atBottomRef.current = near;
+    if (near !== atBottom) setAtBottom(near);
+    markVisible();
   };
+
+  // Search: jump to the current hit whenever the query or position changes.
+  useEffect(() => {
+    if (!searchOpen) return;
+    const hit = hits[hitIndex];
+    if (hit?.seq != null) jumpTo(hit.seq);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hitIndex, query, searchOpen]);
+  useEffect(() => setHitIndex(0), [query]);
 
   const toggleContact = async (): Promise<void> => {
     if (!peer) return;
@@ -93,48 +301,63 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
     }
   };
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, typing]);
-
-  useEffect(() => {
-    lastReadSent.current = 0;
-    setReplyTo(null);
-  }, [conversation.id]);
-
-  useEffect(() => {
-    let lastSeq = 0;
-    for (const m of messages) if (!m.mine && m.seq && m.seq > lastSeq) lastSeq = m.seq;
-    if (lastSeq > lastReadSent.current) {
-      lastReadSent.current = lastSeq;
-      chatClient.markRead(conversation.id, lastSeq);
-    }
-  }, [messages, conversation.id]);
-
   // Surface a changed key in the header without the user having to open the panel — a silent
   // key swap is exactly what this feature exists to catch.
   useEffect(() => {
     // Safety numbers are pairwise; a group has no single "the other person" to compare against.
     if (!base || isGroup) return;
     let cancelled = false;
-    void loadVerification(conversation.id, base.id).then((v) => !cancelled && setVerifyStatus(v.status));
+    void loadVerification(convId, base.id).then((v) => !cancelled && setVerifyStatus(v.status));
     return () => {
       cancelled = true;
     };
-  }, [conversation.id, base, isGroup, messages.length]);
+  }, [convId, base, isGroup, messages.length]);
+
+  const receiptOf = (m: UiMessage): Receipt => {
+    if (m.failed) return 'failed';
+    if (m.pending || m.seq === null) return 'pending';
+    const others = conversation.peers.map((p) => p.id);
+    if (!others.length) return 'sent';
+    if (others.every((id) => (reads[id] ?? 0) >= m.seq!)) return 'read';
+    if (others.every((id) => (delivered[id] ?? 0) >= m.seq! || (reads[id] ?? 0) >= m.seq!)) return 'delivered';
+    return 'sent';
+  };
+
+  const editable = (m: UiMessage): boolean => m.mine && m.seq !== null && !m.deleted && !m.service && Date.now() - m.ts < EDIT_WINDOW_MS;
+  const editLast = (): void => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]!;
+      if (editable(m) && m.text) {
+        setEditing({ seq: m.seq!, text: m.text });
+        return;
+      }
+    }
+  };
 
   const menuMsg = menu ? messages.find((m) => m.seq === menu.seq) : undefined;
+  const infoMsg = infoSeq !== null ? messages.find((m) => m.seq === infoSeq) : undefined;
   const title = !isGroup && peer ? contactLabel(peer, contacts) : conversationLabel({ ...conversation, peers: peer ? [peer] : conversation.peers });
   const kind = presenceKind(presence);
-  const subtitle = isGroup
-    ? `${conversation.peers.length + 1} members`
-    : kind === 'away'
-      ? 'Away'
-      : kind === 'online'
-        ? 'Online'
-        : presence?.lastSeenAt
-          ? `Last seen ${new Date(presence.lastSeenAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
-          : 'Offline';
+  const typingLine = typists.length
+    ? isGroup
+      ? typists.length === 1
+        ? `${senderLabel(typists[0]!)} is typing…`
+        : typists.length === 2
+          ? `${senderLabel(typists[0]!)} and ${senderLabel(typists[1]!)} are typing…`
+          : `${typists.length} people are typing…`
+      : 'typing…'
+    : null;
+  const subtitle =
+    typingLine ??
+    (isGroup
+      ? `${conversation.peers.length + 1} members`
+      : kind === 'away'
+        ? 'Away'
+        : kind === 'online'
+          ? 'Online'
+          : presence?.lastSeenAt
+            ? `Last seen ${new Date(presence.lastSeenAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
+            : 'Offline');
   const status = !isGroup && (peer?.statusEmoji || peer?.statusText) ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
 
   const menuEntries: MenuEntry[] =
@@ -146,15 +369,23 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
                 {
                   label: 'Reply',
                   icon: 'reply',
-                  onSelect: () => setReplyTo({ seq: menu.seq, text: menuMsg.text || (menuMsg.attachment ? `📎 ${menuMsg.attachment.name}` : ''), senderId: menuMsg.senderId }),
+                  onSelect: () => {
+                    setEditing(null);
+                    setReplyTo({ seq: menu.seq, text: excerpt(menuMsg, 120), senderId: menuMsg.senderId });
+                  },
                 },
+                editable(menuMsg) ? { label: 'Edit', icon: 'pencil', onSelect: () => setEditing({ seq: menu.seq, text: menuMsg.text }) } : null,
                 menuMsg.text ? { label: 'Copy text', icon: 'copy', onSelect: () => void navigator.clipboard?.writeText(menuMsg.text) } : null,
+                { label: 'Forward', icon: 'forward', onSelect: () => setForwarding([menuMsg.id]) },
+                { label: pins.includes(menu.seq) ? 'Unpin' : 'Pin', icon: 'pin', hint: 'For everyone', onSelect: () => void chatClient.togglePin(convId, menu.seq) },
+                { label: menuMsg.starred ? 'Unstar' : 'Star', icon: 'star', hint: 'Only on this device', onSelect: () => chatClient.toggleStar(convId, menu.seq) },
                 menuMsg.attachment ? { label: 'Save file', icon: 'download', onSelect: () => void saveAttachment(menuMsg.attachment!) } : null,
+                { label: 'Info', icon: 'info', onSelect: () => setInfoSeq(menu.seq) },
                 'separator',
                 // Only my own messages can be unsent — the server enforces this too.
-                menuMsg.mine ? { label: 'Delete for everyone', icon: 'trash', danger: true, onSelect: () => chatClient.deleteMessage(conversation.id, menu.seq) } : null,
+                menuMsg.mine ? { label: 'Delete for everyone', icon: 'trash', danger: true, onSelect: () => chatClient.deleteMessage(convId, menu.seq) } : null,
               ] satisfies MenuEntry[])),
-          { label: 'Remove for me', icon: 'minusCircle', hint: 'Only on this device', onSelect: () => void chatClient.hideMessage(conversation.id, menu.seq) },
+          { label: 'Remove for me', icon: 'minusCircle', hint: 'Only on this device', onSelect: () => void chatClient.hideMessage(convId, menu.seq) },
         ]
       : [];
 
@@ -180,7 +411,7 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
         dragDepth.current = 0;
         setDragging(false);
         for (const file of Array.from(e.dataTransfer.files).slice(0, 10)) {
-          void chatClient.sendAttachment(conversation.id, file, '', replyTo ?? undefined);
+          void chatClient.sendAttachment(convId, file, '', replyTo ?? undefined);
         }
         setReplyTo(null);
       }}
@@ -203,11 +434,12 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
         <div className="cf-topbar__titles">
           <p className="cf-topbar__title">{title}</p>
           <p className="cf-topbar__sub">
-            <span className={kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
-            {status && <span>{status}</span>}
+            <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
+            {status && !typingLine && <span>{status}</span>}
           </p>
         </div>
         <div className="cf-topbar__actions">
+          <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
           {isGroup ? (
             <button type="button" className="cf-chipbtn" onClick={() => setShowGroup(true)}>
               <Icon name="users" size={16} />
@@ -237,7 +469,35 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
         </div>
       </header>
 
-      <div className="cf-thread__body">
+      {searchOpen && (
+        <div className="cf-tsearch" role="search">
+          <Icon name="search" size={16} />
+          <input
+            className="cf-tsearch__field"
+            type="search"
+            placeholder="Search this chat"
+            aria-label="Search this chat"
+            value={query}
+            autoFocus
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setSearchOpen(false);
+              if (e.key === 'Enter' && hits.length) setHitIndex((i) => (e.shiftKey ? (i - 1 + hits.length) % hits.length : (i + 1) % hits.length));
+            }}
+          />
+          <span className="cf-tsearch__count" aria-live="polite">
+            {query.trim().length >= 2 ? (hits.length ? `${hitIndex + 1} of ${hits.length}` : 'No results') : ''}
+          </span>
+          <IconButton icon="chevronDown" label="Older match" disabled={!hits.length} onClick={() => setHitIndex((i) => (i + 1) % hits.length)} />
+          <IconButton icon="chevronLeft" label="Newer match" disabled={!hits.length} onClick={() => setHitIndex((i) => (i - 1 + hits.length) % hits.length)} />
+          <IconButton icon="x" label="Close search" onClick={() => setSearchOpen(false)} />
+        </div>
+      )}
+
+      {pins.length > 0 && <PinnedBar pins={pins} messages={messages} onJump={jumpTo} onUnpin={(seq) => void chatClient.togglePin(convId, seq)} />}
+
+      <div className="cf-thread__viewport">
+      <div className="cf-thread__body" ref={bodyRef} onScroll={onScroll}>
         <div className="cf-thread__inner">
           {messages.length === 0 && (
             <div className="cf-thread__hello">
@@ -245,39 +505,81 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
               <p>Messages here are end-to-end encrypted. Say hi.</p>
             </div>
           )}
+          {hidden > 0 && (
+            <button type="button" className="cf-earlier" onClick={() => setLimit((l) => l + WINDOW)}>
+              Show earlier messages ({hidden})
+            </button>
+          )}
           {rows.map((row) =>
             row.type === 'day' ? (
               <div key={row.key} className="cf-day">
                 <span>{row.label}</span>
               </div>
+            ) : row.type === 'unread' ? (
+              <div key={row.key} className="cf-unread-divider" role="separator">
+                <span>{row.count > 0 ? `${row.count} new message${row.count === 1 ? '' : 's'}` : 'New messages'}</span>
+              </div>
+            ) : row.m.service ? (
+              <div key={row.key} data-seq={row.m.seq ?? undefined}>
+                <ServiceRow m={row.m} actor={senderLabel(row.m.senderId)} onJump={jumpTo} />
+              </div>
             ) : (
-              <Bubble
-                key={row.key}
-                m={row.m}
-                cont={row.cont}
-                who={isGroup && !row.m.mine && !row.cont ? senderLabel(row.m.senderId) : undefined}
-                read={row.m.seq !== null && peerRead >= row.m.seq}
-                myId={myId}
-                conversationId={conversation.id}
-                onMenu={(seq, x, y) => setMenu({ seq, x, y })}
-              />
+              <div key={row.key} data-seq={row.m.seq ?? undefined}>
+                <Bubble
+                  m={row.m}
+                  cont={row.cont}
+                  who={isGroup && !row.m.mine && !row.cont ? senderLabel(row.m.senderId) : undefined}
+                  receipt={receiptOf(row.m)}
+                  myId={myId}
+                  conversationId={convId}
+                  highlight={searchOpen ? query : undefined}
+                  flash={flashSeq !== null && row.m.seq === flashSeq}
+                  replyName={row.m.replyTo ? senderLabel(row.m.replyTo.senderId) : undefined}
+                  resolveMention={resolveWithMe}
+                  onMenu={(seq, x, y) => setMenu({ seq, x, y })}
+                  onJump={jumpTo}
+                  onInfo={setInfoSeq}
+                />
+              </div>
             ),
           )}
-          {typing && (
+          {typists.length > 0 && (
             <div className="cf-typing">
               <span className="cf-typing__dots" aria-hidden="true">
                 <i />
                 <i />
                 <i />
               </span>
-              {isGroup ? 'Someone is typing…' : `${peer ? contactLabel(peer, contacts) : 'They'} is typing…`}
+              {isGroup ? typingLine : `${peer ? contactLabel(peer, contacts) : 'They'} is typing…`}
             </div>
           )}
-          <div ref={bottomRef} />
         </div>
       </div>
 
-      <Composer conversationId={conversation.id} replyTo={replyTo} replyName={replyTo ? (replyTo.senderId === myId ? 'yourself' : senderLabel(replyTo.senderId)) : undefined} onClearReply={() => setReplyTo(null)} />
+      {!atBottom && (
+        <button type="button" className="cf-tobottom" aria-label={unread ? `${unread} unread — go to the newest message` : 'Go to the newest message'} onClick={() => scrollToBottom(true)}>
+          <Icon name="chevronDown" size={20} />
+          {unread > 0 && <span className="cf-tobottom__badge">{unread > 99 ? '99+' : unread}</span>}
+        </button>
+      )}
+
+      {toast && (
+        <div className="cf-toast" role="status">
+          {toast}
+        </div>
+      )}
+      </div>
+
+      <Composer
+        conversationId={convId}
+        replyTo={replyTo}
+        replyName={replyTo ? (replyTo.senderId === myId ? 'yourself' : senderLabel(replyTo.senderId)) : undefined}
+        onClearReply={() => setReplyTo(null)}
+        editing={editing}
+        onCancelEdit={() => setEditing(null)}
+        onEditLast={editLast}
+        members={mentionable}
+      />
 
       {dragging && (
         <div className="cf-dropveil">
@@ -293,12 +595,39 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
 
       {verifying && base && (
         <VerifyKeys
-          conversationId={conversation.id}
+          conversationId={convId}
           peerId={base.id}
           peerLabel={peer ? peerLabel(peer) : 'them'}
           onClose={() => {
             setVerifying(false);
-            void loadVerification(conversation.id, base.id).then((v) => setVerifyStatus(v.status));
+            void loadVerification(convId, base.id).then((v) => setVerifyStatus(v.status));
+          }}
+        />
+      )}
+
+      {forwarding && (
+        <ForwardSheet
+          state={state}
+          sourceId={convId}
+          messageIds={forwarding}
+          onClose={() => setForwarding(null)}
+          onDone={(sent, targets) => {
+            setForwarding(null);
+            setToast(sent ? `Forwarded to ${targets.length} chat${targets.length === 1 ? '' : 's'}` : 'Nothing was forwarded');
+          }}
+        />
+      )}
+
+      {infoMsg && <MessageInfo m={infoMsg} conversation={conversation} state={state} onClose={() => setInfoSeq(null)} />}
+
+      {reactPicker && (
+        <EmojiPicker
+          at={{ x: reactPicker.x, y: reactPicker.y }}
+          label="React with any emoji"
+          onClose={() => setReactPicker(null)}
+          onPick={(e) => {
+            void chatClient.sendReaction(convId, reactPicker.seq, e);
+            setReactPicker(null);
           }}
         />
       )}
@@ -319,13 +648,24 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
                     className="cf-quick__btn"
                     aria-label={`React with ${e}`}
                     onClick={() => {
-                      void chatClient.sendReaction(conversation.id, menu.seq, e);
+                      void chatClient.sendReaction(convId, menu.seq, e);
                       setMenu(null);
                     }}
                   >
                     {e}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  className="cf-quick__btn cf-quick__more"
+                  aria-label="More reactions"
+                  onClick={() => {
+                    setReactPicker({ seq: menu.seq, x: menu.x, y: menu.y });
+                    setMenu(null);
+                  }}
+                >
+                  <Icon name="plusCircle" size={18} />
+                </button>
               </div>
             )
           }
@@ -334,196 +674,4 @@ export function Thread({ conversation, state, myId, onBack }: { conversation: Co
       )}
     </div>
   );
-}
-
-function Bubble({
-  m,
-  cont,
-  who,
-  read,
-  myId,
-  conversationId,
-  onMenu,
-}: {
-  m: UiMessage;
-  cont: boolean;
-  who?: string;
-  read: boolean;
-  myId: string;
-  conversationId: string;
-  onMenu: (seq: number, x: number, y: number) => void;
-}): ReactNode {
-  const press = useLongPress((x, y) => {
-    if (m.seq !== null) onMenu(m.seq, x, y);
-  });
-  const time = new Date(m.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return (
-    <div className={`cf-msg ${m.mine ? 'cf-msg--out' : 'cf-msg--in'}${cont ? ' is-cont' : ''}${m.pending ? ' is-pending' : ''}${m.failed ? ' is-failed' : ''}`}>
-      <div className="cf-msg__line">
-        <div {...press} className={`cf-bubble${m.deleted ? ' is-deleted' : ''}`}>
-          {who && (
-            <p className="cf-bubble__who" style={{ '--who-hue': hueOf(who) } as CSSProperties}>
-              {who}
-            </p>
-          )}
-          {m.replyTo && (
-            <div className="cf-bubble__reply">
-              <Icon name="reply" size={13} />
-              <span>{m.replyTo.text.slice(0, 80)}</span>
-            </div>
-          )}
-          {m.uploading && (
-            <p className="cf-bubble__note">
-              <span className="cf-spinner" aria-hidden="true" /> Encrypting and uploading…
-            </p>
-          )}
-          {m.deleted ? (
-            <p className="cf-bubble__deleted">
-              <Icon name="minusCircle" size={14} />
-              This message was deleted
-            </p>
-          ) : (
-            <>
-              {m.attachment && <Attachment att={m.attachment} />}
-              {m.text && <p className="cf-bubble__text">{m.text}</p>}
-            </>
-          )}
-          <span className="cf-bubble__time">
-            {time}
-            {m.mine &&
-              (m.failed ? (
-                <span className="cf-ticks is-failed" aria-label="Not sent">
-                  <Icon name="alert" size={13} />
-                </span>
-              ) : (
-                <span className={`cf-ticks${read ? ' is-read' : ''}`} aria-label={m.pending ? 'Sending' : read ? 'Read' : 'Delivered'}>
-                  <Icon name={m.pending ? 'clock' : read ? 'checks' : 'check'} size={13} />
-                </span>
-              ))}
-          </span>
-        </div>
-        {m.seq !== null && (
-          <button
-            type="button"
-            className="cf-msg__more"
-            aria-label="Message actions"
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              onMenu(m.seq!, m.mine ? r.left - 220 : r.left, r.bottom + 4);
-            }}
-          >
-            <Icon name="more" size={16} />
-          </button>
-        )}
-      </div>
-      {m.failed && (
-        <div className="cf-msg__failed" role="status">
-          <span>Not sent</span>
-          <button type="button" onClick={() => void chatClient.retrySend(conversationId, m.id)}>
-            Retry
-          </button>
-          <button type="button" onClick={() => void chatClient.discardUnsent(conversationId, m.id)}>
-            Delete
-          </button>
-        </div>
-      )}
-      {!m.deleted && m.reactions && m.reactions.length > 0 && (
-        <div className="cf-reactions">
-          {m.reactions.map((r) => (
-            <button
-              key={r.emoji}
-              type="button"
-              onClick={() => m.seq !== null && void chatClient.sendReaction(conversationId, m.seq, r.emoji)}
-              className={`cf-reaction${r.by.includes(myId) ? ' is-mine' : ''}`}
-              aria-pressed={r.by.includes(myId)}
-            >
-              {r.emoji} <span>{r.by.length}</span>
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/**
- * An attachment inside a bubble. Images decrypt and render inline; anything else stays a chip until
- * you ask for it, so a big file isn't downloaded just by scrolling past it.
- */
-function Attachment({ att }: { att: AttachmentRef }): ReactNode {
-  const isImage = isRenderableImage(att.mime);
-  const [url, setUrl] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
-
-  useEffect(() => {
-    if (!isImage) return;
-    let cancelled = false;
-    setLoading(true);
-    attachmentUrl(att)
-      .then((u) => !cancelled && setUrl(u))
-      .catch((e: unknown) => !cancelled && setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
-  }, [att, isImage]);
-
-  if (error) {
-    return (
-      <p className="cf-bubble__note is-error">
-        <Icon name="alert" size={14} /> {error}
-      </p>
-    );
-  }
-
-  if (isImage) {
-    if (!url) {
-      return <div className="cf-bubble__imgwait">{loading && <span className="cf-spinner" aria-label="Decrypting" />}</div>;
-    }
-    return (
-      <a href={url} target="_blank" rel="noreferrer noopener" className="cf-bubble__imglink">
-        <img src={url} alt={att.name} className="cf-bubble__img" />
-      </a>
-    );
-  }
-
-  return (
-    <div className="cf-att">
-      <span className="cf-att__icon" aria-hidden="true">
-        <Icon name="file" size={17} />
-      </span>
-      <span className="cf-att__text">
-        <span className="cf-att__name">{att.name}</span>
-        <span className="cf-att__size">{formatBytes(att.size)}</span>
-      </span>
-      <button
-        type="button"
-        className="cf-iconbtn"
-        aria-label={`Save ${att.name}`}
-        title="Decrypt and save"
-        disabled={loading}
-        onClick={() => {
-          setLoading(true);
-          setError(null);
-          void saveAttachment(att)
-            .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-            .finally(() => setLoading(false));
-        }}
-      >
-        {loading ? <span className="cf-spinner" aria-hidden="true" /> : <Icon name="download" size={17} />}
-      </button>
-    </div>
-  );
-}
-
-/** Decrypt an attachment and hand it to the browser as a download. */
-async function saveAttachment(att: AttachmentRef): Promise<void> {
-  const url = await attachmentUrl(att);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = att.name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
 }

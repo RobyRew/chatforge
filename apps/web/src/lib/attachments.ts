@@ -75,6 +75,30 @@ export async function encryptAndUpload(file: File, conversationId: string): Prom
   };
 }
 
+/**
+ * Copy an attachment into another conversation (forwarding). The ciphertext is uploaded again, unchanged, scoped to
+ * the target conversation, because a blob is readable only by members of the conversation it was uploaded to. The
+ * key and IV stay the same: the plaintext and therefore the ciphertext are identical, so nothing new is encrypted
+ * under them, and the bytes are never decrypted on the way.
+ */
+export async function reuploadAttachment(ref: AttachmentRef, conversationId: string): Promise<AttachmentRef> {
+  const src = await fetch(`${API_BASE}/api/blobs/${encodeURIComponent(ref.blobId)}`, { credentials: 'include' });
+  if (!src.ok) throw new Error(src.status === 404 ? `"${ref.name}" is no longer available` : `download failed (${src.status})`);
+  const bytes = new Uint8Array(await src.arrayBuffer());
+  const res = await fetch(`${API_BASE}/api/blobs/attachments/${encodeURIComponent(conversationId)}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: bytes,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `upload failed (${res.status})`);
+  }
+  const { id } = (await res.json()) as { id: string };
+  return { ...ref, blobId: id };
+}
+
 // Decrypted object URLs, cached per blob so re-renders don't re-download or re-decrypt.
 const objectUrls = new Map<string, Promise<string>>();
 

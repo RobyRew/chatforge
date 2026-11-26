@@ -1,11 +1,13 @@
 import type { ChatMessageDTO, ContactDTO, ConversationSummary, WelcomeDTO } from '@chatforge/types';
 import { stores } from '../stores';
-import type { ChatRepo, ListMessagesOptions } from './repo';
+import { sortByActivity, type ChatRepo, type ListMessagesOptions } from './repo';
 
 /** In-memory ChatRepo for tests/dev — lets the WS transport run in-process without Postgres. */
 export class MemoryChatRepo implements ChatRepo {
-  private convs = new Map<string, { id: string; members: string[]; kind: 'dm' | 'group'; title?: string; createdBy?: string }>();
+  private convs = new Map<string, { id: string; members: string[]; kind: 'dm' | 'group'; title?: string; createdBy?: string; createdAt: number }>();
   private lastRead = new Map<string, number>(); // `${conv}:${user}` -> seq
+  private receipts = new Map<string, number>(); // `${conv}:${user}` -> shared read seq
+  private deliveredTo = new Map<string, number>(); // `${conv}:${user}` -> received seq
   private msgs = new Map<string, ChatMessageDTO[]>(); // conv -> messages
   private seq = new Map<string, number>(); // conv -> last seq
   private seen = new Map<string, number>(); // user -> lastSeen ms
@@ -19,14 +21,14 @@ export class MemoryChatRepo implements ChatRepo {
 
   async createDm(a: string, b: string): Promise<{ id: string; created: boolean }> {
     for (const conv of this.convs.values()) {
-      if (conv.members.length === 2 && conv.members.includes(a) && conv.members.includes(b)) {
+      if (conv.kind === 'dm' && conv.members.includes(a) && conv.members.includes(b)) {
         return { id: conv.id, created: false };
       }
     }
     // UUIDs, not `conv_N` — Postgres ids are uuids and routes validate that shape, so the double
     // has to be faithful or it hides real 400s.
     const id = crypto.randomUUID();
-    this.convs.set(id, { id, members: [a, b], kind: 'dm' });
+    this.convs.set(id, { id, members: [a, b], kind: 'dm', createdAt: Date.now() });
     this.lastRead.set(this.key(id, a), 0);
     this.lastRead.set(this.key(id, b), 0);
     this.msgs.set(id, []);
@@ -38,17 +40,24 @@ export class MemoryChatRepo implements ChatRepo {
     const out: ConversationSummary[] = [];
     for (const conv of this.convs.values()) {
       if (conv.members.includes(userId)) {
+        const others = conv.members.filter((m) => m !== userId);
+        const last = (this.msgs.get(conv.id) ?? []).at(-1);
         out.push({
           id: conv.id,
-          peers: conv.members.filter((m) => m !== userId).map((id) => ({ id, email: id })),
+          peers: others.map((id) => ({ id, email: id })),
           lastReadSeq: this.lastRead.get(this.key(conv.id, userId)) ?? 0,
+          lastSeq: last?.seq ?? 0,
+          lastMessageAt: last?.createdAt ?? null,
+          createdAt: conv.createdAt,
+          reads: Object.fromEntries(others.map((id) => [id, this.receipts.get(this.key(conv.id, id)) ?? 0])),
+          delivered: Object.fromEntries(others.map((id) => [id, this.deliveredTo.get(this.key(conv.id, id)) ?? 0])),
           kind: conv.kind,
           title: conv.title ?? null,
           createdBy: conv.createdBy ?? null,
         });
       }
     }
-    return out;
+    return sortByActivity(out);
   }
 
   async memberIds(conversationId: string): Promise<string[]> {
@@ -98,8 +107,16 @@ export class MemoryChatRepo implements ChatRepo {
     return afterSeq != null ? arr.slice(0, limit) : arr.slice(-limit);
   }
 
-  async setLastRead(conversationId: string, userId: string, seq: number): Promise<void> {
-    this.lastRead.set(this.key(conversationId, userId), seq);
+  async setLastRead(conversationId: string, userId: string, seq: number, opts: { receipt?: boolean } = {}): Promise<void> {
+    const k = this.key(conversationId, userId);
+    this.lastRead.set(k, Math.max(this.lastRead.get(k) ?? 0, seq));
+    this.deliveredTo.set(k, Math.max(this.deliveredTo.get(k) ?? 0, seq));
+    if (opts.receipt) this.receipts.set(k, Math.max(this.receipts.get(k) ?? 0, seq));
+  }
+
+  async setDelivered(conversationId: string, userId: string, seq: number): Promise<void> {
+    const k = this.key(conversationId, userId);
+    this.deliveredTo.set(k, Math.max(this.deliveredTo.get(k) ?? 0, seq));
   }
 
   async setLastSeen(userId: string): Promise<void> {
@@ -149,7 +166,7 @@ export class MemoryChatRepo implements ChatRepo {
   async createGroup(creator: string, title: string, memberIds: string[]): Promise<{ id: string }> {
     const id = crypto.randomUUID();
     const members = [...new Set([creator, ...memberIds])];
-    this.convs.set(id, { id, members, kind: 'group', title, createdBy: creator });
+    this.convs.set(id, { id, members, kind: 'group', title, createdBy: creator, createdAt: Date.now() });
     for (const m of members) this.lastRead.set(this.key(id, m), 0);
     this.msgs.set(id, []);
     this.seq.set(id, 0);

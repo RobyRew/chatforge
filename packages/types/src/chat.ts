@@ -28,7 +28,13 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
   }),
   z.object({ t: z.literal('delete'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('typing'), conversationId: convId }),
-  z.object({ t: z.literal('read'), conversationId: convId, seq: z.number().int().nonnegative().max(2_000_000_000) }),
+  /**
+   * Read up to `seq`. With `quiet` the server records it for this account's own unread count but tells no one else
+   * (the "read receipts off" setting): the other members get no `read` frame and their receipt view stays where it was.
+   */
+  z.object({ t: z.literal('read'), conversationId: convId, seq: z.number().int().nonnegative().max(2_000_000_000), quiet: z.boolean().optional() }),
+  /** This device has received (decrypted) everything up to `seq`: the delivery receipt, the second grey tick. */
+  z.object({ t: z.literal('recv'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('active'), away: z.boolean() }), // client-reported idle/away state
 ]);
 export type ClientFrame = z.infer<typeof ClientFrameSchema>;
@@ -41,6 +47,8 @@ export type ServerFrame =
   | { t: 'typing'; conversationId: string; userId: string }
   | { t: 'presence'; userId: string; online: boolean; state?: PresenceState; lastSeenAt?: number }
   | { t: 'read'; conversationId: string; userId: string; seq: number }
+  // Delivery receipt: `userId` has received everything up to `seq`.
+  | { t: 'recv'; conversationId: string; userId: string; seq: number }
   // Live profile/status update fanned out to a user's conversation peers (server-known metadata).
   | { t: 'profile'; userId: string; name?: string | null; username?: string | null; email?: string; image?: string | null; statusEmoji?: string | null; statusText?: string | null }
   // A message was deleted for everyone. Clients drop their local plaintext cache for that `seq`.
@@ -74,7 +82,17 @@ export interface ConversationSummary {
   id: string;
   /** Everyone except me. For a DM that's one person; for a group it's the rest of the members. */
   peers: ConversationPeer[];
+  /** How far I have read (my own unread count; never shown to anyone else). */
   lastReadSeq: number;
+  /** The newest `seq` stored in the conversation (0 when empty). Control frames (reactions, edits) count too. */
+  lastSeq: number;
+  /** When the newest message was stored, or null for an empty conversation. */
+  lastMessageAt: number | null;
+  createdAt: number;
+  /** Per other member: the highest `seq` they have reported read (receipts they chose to share). */
+  reads: Record<string, number>;
+  /** Per other member: the highest `seq` their device has received. */
+  delivered: Record<string, number>;
   kind: 'dm' | 'group';
   /** Groups only; DMs are labelled from the peer's profile. */
   title?: string | null;

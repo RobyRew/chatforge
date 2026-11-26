@@ -9,6 +9,7 @@
  *  - `verifications` — the safety number the user last confirmed, per conversation
  *  - `outbox`   — encrypted frames the server has not confirmed yet, sent oldest first
  *  - `meta`     — bookkeeping for this database (whether the shared database was migrated)
+ *  - `convState` — per conversation, what this device derived or keeps for it: pinned messages, the draft
  *
  * The worker owns `bundles` + `groups`; the main thread owns the rest. Each realm calls `setChatDbUser`
  * before touching storage. The DB is origin-isolated; the server never sees any of it.
@@ -20,7 +21,8 @@
 import type { AttachmentRef } from './attachments';
 
 const LEGACY_DB_NAME = 'chatforge-chat';
-const DB_VERSION = 1;
+/** 2 adds `convState`. Opening an older database runs `createStores`, which adds only the stores it lacks. */
+const DB_VERSION = 2;
 
 export interface StoredBundle {
   id?: number;
@@ -28,17 +30,52 @@ export interface StoredBundle {
   priv: Uint8Array;
 }
 
-export interface StoredMessage {
-  key: string; // `${conversationId}:${seq}`
-  conversationId: string;
-  seq: number;
-  senderId: string;
+/** A timeline notice: something that happened in the conversation rather than a message someone wrote. */
+export type ServiceNotice = { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string };
+
+/**
+ * What a message carries, shared by the local cache (`StoredMessage`) and the UI (`UiMessage` in chatClient), so a
+ * field added here travels through both without a hand-written copy in between (`pickBody`).
+ */
+export interface MessageBody {
   text: string;
-  ts: number;
   replyTo?: { seq: number; text: string; senderId: string };
   reactions?: { emoji: string; by: string[] }[];
   /** Attachment reference incl. its decryption key — the ciphertext itself stays in object storage. */
   attachment?: AttachmentRef;
+  /** When the sender last edited the text; `edits` holds the earlier versions, oldest first. */
+  editedAt?: number;
+  edits?: { text: string; ts: number }[];
+  forwarded?: boolean;
+  /** User ids the text mentions. */
+  mentions?: string[];
+  /** Starred on this device. Never sent anywhere. */
+  starred?: boolean;
+  service?: ServiceNotice;
+}
+
+const BODY_KEYS = ['text', 'replyTo', 'reactions', 'attachment', 'editedAt', 'edits', 'forwarded', 'mentions', 'starred', 'service'] as const satisfies ReadonlyArray<keyof MessageBody>;
+
+/** The body fields of a message-like object, leaving out undefined ones (IndexedDB stores them otherwise). */
+export function pickBody(m: MessageBody): MessageBody {
+  const out: Record<string, unknown> = { text: m.text };
+  for (const k of BODY_KEYS) if (m[k] !== undefined) out[k] = m[k];
+  return out as unknown as MessageBody;
+}
+
+export interface StoredMessage extends MessageBody {
+  key: string; // `${conversationId}:${seq}`
+  conversationId: string;
+  seq: number;
+  senderId: string;
+  ts: number;
+}
+
+/** Per conversation, what this device keeps for it. */
+export interface StoredConvState {
+  /** Pinned message seqs, oldest pin first. Built from the pin frames this device decrypted. */
+  pins: number[];
+  draft?: string;
 }
 
 /** A safety number the user confirmed out-of-band, so a later change can be detected. */
@@ -56,13 +93,16 @@ export interface OutboxEntry {
   conversationId: string;
   ciphertext: string;
   blobIds?: string[];
-  kind: 'message' | 'reaction' | 'commit';
+  /** `control`: an edit or pin — like a reaction, dropped after its attempts. */
+  kind: 'message' | 'reaction' | 'control' | 'commit';
   createdAt: number;
   attempts: number;
   /** Set when a message gave up after its attempts; it stays until the user retries or deletes it. */
   failed?: boolean;
   /** For `message` entries: what the pending bubble shows after a reload. */
-  ui?: { text: string; ts: number; replyTo?: { seq: number; text: string; senderId: string }; attachment?: AttachmentRef };
+  ui?: { text: string; ts: number; replyTo?: { seq: number; text: string; senderId: string }; attachment?: AttachmentRef; forwarded?: boolean; mentions?: string[] };
+  /** For a control frame that shows in the timeline (a pin): the notice to add at its `seq` once stored. */
+  notice?: ServiceNotice;
 }
 
 export function chatDbName(userId: string): string {
@@ -100,6 +140,7 @@ function createStores(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains('verifications')) db.createObjectStore('verifications'); // conversationId -> StoredVerification
   if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'clientId' });
   if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
+  if (!db.objectStoreNames.contains('convState')) db.createObjectStore('convState'); // conversationId -> StoredConvState
 }
 
 function openDb(): Promise<IDBDatabase> {
@@ -182,6 +223,11 @@ export const getCursor = (conversationId: string): Promise<number | undefined> =
   tx('cursors', 'readonly', (s) => s.get(conversationId) as IDBRequest<number | undefined>);
 export const setCursor = (conversationId: string, seq: number): Promise<IDBValidKey> =>
   tx('cursors', 'readwrite', (s) => s.put(seq, conversationId));
+
+// ── convState (main thread): pins and the draft, per conversation ──
+export const getConvState = (conversationId: string): Promise<StoredConvState | undefined> =>
+  tx('convState', 'readonly', (s) => s.get(conversationId) as IDBRequest<StoredConvState | undefined>);
+export const putConvState = (conversationId: string, v: StoredConvState): Promise<IDBValidKey> => tx('convState', 'readwrite', (s) => s.put(v, conversationId));
 
 // ── outbox (main thread): frames awaiting the server's `delivered`, oldest first ──
 export const putOutbox = (e: OutboxEntry): Promise<IDBValidKey> => tx('outbox', 'readwrite', (s) => s.put(e));

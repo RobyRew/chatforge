@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { api, type Me, type VaultItem } from '../../lib/api';
 import { signIn } from '../../lib/authClient';
+import { unreadCount } from '../../lib/chatClient';
 import { useContacts } from '../../lib/contacts';
 import { useMe } from '../../lib/useMe';
 import { Banner, IconButton, Loading, Notice, Segmented } from '../../ui/controls';
@@ -8,6 +9,7 @@ import { Icon } from '../../ui/Icon';
 import { ContactsSection } from './ContactsSection';
 import { ConversationList } from './ConversationList';
 import { NewChat } from './NewChat';
+import { StarredSheet } from './StarredSheet';
 import { Thread } from './Thread';
 import { useChat } from './useChat';
 import { VaultSection } from './VaultSection';
@@ -60,7 +62,21 @@ function ChatApp({ me }: { me: Me }): ReactNode {
   const [focus, setFocus] = useState<'list' | 'thread'>('list');
   const [creating, setCreating] = useState(false);
   const [vaultItems, setVaultItems] = useState<VaultItem[] | null>(null);
+  const [query, setQuery] = useState('');
+  const [starredOpen, setStarredOpen] = useState(false);
+  /** A message to show once its conversation is open (from search or the starred list); `n` re-triggers it. */
+  const [jump, setJump] = useState<{ seq: number; n: number } | null>(null);
   const active = state.conversations.find((c) => c.id === activeId) ?? null;
+
+  // The tab title carries the unread total, as messaging apps do.
+  const totalUnread = state.conversations.reduce((n, c) => n + unreadCount(state, c.id), 0);
+  useEffect(() => {
+    const base = 'ChatForge';
+    document.title = totalUnread ? `(${totalUnread > 99 ? '99+' : totalUnread}) ${base}` : base;
+    return () => {
+      document.title = base;
+    };
+  }, [totalUnread]);
 
   useEffect(() => {
     void api.vault
@@ -78,6 +94,10 @@ function ChatApp({ me }: { me: Me }): ReactNode {
     setActiveId(id);
     setTab('chats');
     setFocus('thread');
+  };
+  const openAt = (id: string, seq: number): void => {
+    openConversation(id);
+    setJump((j) => ({ seq, n: (j?.n ?? 0) + 1 }));
   };
   const openVault = (id: string): void => {
     setActiveId(null);
@@ -98,8 +118,25 @@ function ChatApp({ me }: { me: Me }): ReactNode {
                 {state.ready ? 'End-to-end encrypted' : 'Connecting…'}
               </p>
             </div>
-            <IconButton icon="pencil" label="New conversation" onClick={() => setCreating(true)} />
+            <div className="cf-pane__headactions">
+              <IconButton icon="star" label="Starred messages" onClick={() => setStarredOpen(true)} />
+              <IconButton icon="pencil" label="New conversation" onClick={() => setCreating(true)} />
+            </div>
           </header>
+          {tab === 'chats' && state.conversations.length > 0 && (
+            <div className="cf-pane__search" role="search">
+              <Icon name="search" size={15} />
+              <input
+                type="search"
+                className="cf-pane__searchfield"
+                placeholder="Search chats and messages"
+                aria-label="Search chats and messages"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => e.key === 'Escape' && setQuery('')}
+              />
+            </div>
+          )}
           <div className="cf-pane__tabs">
             <Segmented<Tab>
               role="tab"
@@ -119,7 +156,16 @@ function ChatApp({ me }: { me: Me }): ReactNode {
             </div>
           )}
           <div className="cf-pane__scroll">
-            {tab === 'chats' && <ConversationList state={state} activeId={activeId} onSelect={openConversation} onNew={() => setCreating(true)} />}
+            {tab === 'chats' && (
+              <ConversationList
+                state={state}
+                activeId={activeId}
+                query={query}
+                onSelect={openConversation}
+                onOpenHit={(h) => (h.seq !== null ? openAt(h.conversationId, h.seq) : openConversation(h.conversationId))}
+                onNew={() => setCreating(true)}
+              />
+            )}
             {tab === 'contacts' && <ContactsSection state={state} onOpen={openConversation} />}
             {tab === 'vault' && <VaultSection items={vaultItems} activeId={activeVaultId} onOpen={openVault} />}
           </div>
@@ -129,7 +175,7 @@ function ChatApp({ me }: { me: Me }): ReactNode {
           {activeVaultId ? (
             <VaultView id={activeVaultId} conversations={state.conversations} onChanged={() => undefined} onBack={back} />
           ) : active ? (
-            <Thread conversation={active} state={state} myId={me.id} onBack={back} />
+            <Thread conversation={active} state={state} myId={me.id} onBack={back} jump={jump} />
           ) : (
             <div className="cf-empty">
               <span className="cf-tile cf-tile--lg" aria-hidden="true">
@@ -145,6 +191,8 @@ function ChatApp({ me }: { me: Me }): ReactNode {
           )}
         </section>
       </div>
+
+      {starredOpen && <StarredSheet state={state} onOpen={openAt} onClose={() => setStarredOpen(false)} />}
 
       {creating && (
         <NewChat

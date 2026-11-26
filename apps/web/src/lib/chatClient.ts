@@ -1,25 +1,33 @@
 import type { ChatMessageDTO, ClientFrame, ConversationPeer, ConversationSummary, PresenceState, ServerFrame } from '@chatforge/types';
 import { ApiError, api } from './api';
-import { encryptAndUpload, type AttachmentRef } from './attachments';
+import { encryptAndUpload, reuploadAttachment, type AttachmentRef } from './attachments';
 import {
   allOutbox,
   deleteChatDb,
   deleteMessage as dbDeleteMessage,
   deleteOutbox,
+  getConvState,
   getCursor,
   getMessages,
   migrateLegacyChatDb,
+  pickBody,
   purgeLegacyChatDb,
+  putConvState,
   putMessage,
   putOutbox,
   setChatDbUser,
   setCursor,
+  type MessageBody,
   type OutboxEntry,
+  type ServiceNotice,
+  type StoredConvState,
   type StoredMessage,
 } from './chatDb';
-import { encodeFile, encodeMsg, encodeReaction, parsePayload, type ReplyRef } from './chatPayload';
+import { encodeContent, encodeEdit, encodePin, encodeReaction, isContent, parsePayload, type ContentInput, type ReplyRef } from './chatPayload';
 import { chatWorker } from './chatWorkerClient';
+import { mentionedHandles, plainText } from './markdown';
 import { notify } from './notifications';
+import { readReceiptsEnabled } from './prefs';
 
 export interface Reaction {
   emoji: string;
@@ -27,24 +35,25 @@ export interface Reaction {
 }
 
 /** A message as shown in the UI (decrypted plaintext; `seq` is null until the server confirms). */
-export interface UiMessage {
+export interface UiMessage extends MessageBody {
   id: string;
   conversationId: string;
   senderId: string;
-  text: string;
   ts: number;
   seq: number | null;
   pending: boolean;
   mine: boolean;
-  replyTo?: ReplyRef;
-  reactions?: Reaction[];
-  attachment?: AttachmentRef;
   /** Set on an outgoing message while its file is still encrypting/uploading. */
   uploading?: boolean;
   /** Deleted for everyone — rendered as a tombstone; the plaintext is gone from this device. */
   deleted?: boolean;
   /** An outgoing message the server never accepted; the bubble offers Retry and Delete. */
   failed?: boolean;
+}
+
+export interface ConvLocal {
+  pins: number[];
+  draft?: string;
 }
 
 export interface ChatState {
@@ -54,8 +63,16 @@ export interface ChatState {
   messages: Record<string, UiMessage[]>;
   presence: Record<string, { online: boolean; state?: PresenceState; lastSeenAt?: number }>;
   profiles: Record<string, Partial<ConversationPeer>>; // live overlay over conversation.peers
-  typing: Record<string, boolean>;
-  peerRead: Record<string, number>;
+  /** Per conversation, who is typing and until when (ms). */
+  typing: Record<string, Record<string, number>>;
+  /** Per conversation and other member, the highest seq they shared as read. */
+  reads: Record<string, Record<string, number>>;
+  /** Per conversation and other member, the highest seq their device received. */
+  delivered: Record<string, Record<string, number>>;
+  /** Per conversation, how far I have read. */
+  myRead: Record<string, number>;
+  /** Per conversation, what this device keeps for it (pins, draft). */
+  local: Record<string, ConvLocal>;
 }
 
 const KEY_PACKAGE_TARGET = 5;
@@ -67,6 +84,14 @@ const SEND_TIMEOUT_MS = 15_000;
 const MAX_SEND_ATTEMPTS = 5;
 /** How long removing a group member waits for the server to store its commit before the roster changes. */
 const COMMIT_WAIT_MS = 20_000;
+/** A `typing` frame shows the indicator this long. */
+const TYPING_MS = 3_500;
+/** Pinned messages kept per conversation; the oldest pin drops out beyond this. */
+const MAX_PINS = 20;
+/** Earlier versions kept per edited message. */
+const MAX_EDITS = 20;
+/** How long the sender may edit a message, as in Signal. */
+export const EDIT_WINDOW_MS = 24 * 3_600_000;
 
 /** The newest message a catch-up decrypted, so it notifies once instead of once per message. */
 interface Latest {
@@ -74,11 +99,41 @@ interface Latest {
   body: string;
 }
 
+/** Short text for a reply quote, a pin notice or a notification. */
+export function excerpt(m: Pick<MessageBody, 'text' | 'attachment'>, max = 80): string {
+  const t = plainText(m.text).replace(/\s+/g, ' ').trim();
+  const s = t || (m.attachment ? `📎 ${m.attachment.name}` : '');
+  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+}
+
+/** Unread messages from others in a conversation, from this device's cache. */
+export function unreadCount(state: ChatState, conversationId: string): number {
+  const read = state.myRead[conversationId] ?? 0;
+  let n = 0;
+  for (const m of state.messages[conversationId] ?? []) if (!m.mine && m.seq !== null && m.seq > read && !m.deleted && !m.service) n += 1;
+  return n;
+}
+
+/** The first unread message from someone else, for the "New messages" divider. */
+export function firstUnreadSeq(state: ChatState, conversationId: string): number | null {
+  const read = state.myRead[conversationId] ?? 0;
+  for (const m of state.messages[conversationId] ?? []) if (!m.mine && m.seq !== null && m.seq > read && !m.deleted && !m.service) return m.seq;
+  return null;
+}
+
+/** Who is typing in a conversation right now. */
+export function typingUsers(state: ChatState, conversationId: string): string[] {
+  const now = Date.now();
+  return Object.entries(state.typing[conversationId] ?? {})
+    .filter(([, until]) => until > now)
+    .map(([id]) => id);
+}
+
 /**
  * Orchestrates E2E chat on the main thread: drives the MLS worker, the WebSocket, and the REST
  * endpoints, and exposes a subscribable snapshot for React. Plaintext only ever exists here and in
- * the worker — the server sees opaque ciphertext. Replies/reactions ride inside the encrypted payload
- * and reference messages by `seq` (the stable per-conversation id both peers share).
+ * the worker — the server sees opaque ciphertext. Replies, reactions, edits and pins ride inside the encrypted
+ * payload and reference messages by `seq` (the stable per-conversation id both peers share).
  *
  * Delivery (ADR-0034):
  *  - Inbound, each conversation is processed strictly in `seq` order on its own promise chain. On start,
@@ -92,13 +147,13 @@ interface Latest {
  *    sent too, can still be stored twice; receivers pass over the second copy (it cannot decrypt again).
  */
 class ChatClient {
-  private me: { id: string; email: string } | null = null;
+  private me: { id: string; email: string; username?: string | null } | null = null;
   private started = false;
   /** Set by forgetDevice: no reconnects and no sends after this account's data is deleted. */
   private stopped = false;
   private ws: WebSocket | null = null;
   private wsTimer: ReturnType<typeof setTimeout> | null = null;
-  private typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private typingTimer: ReturnType<typeof setTimeout> | null = null;
   private listeners = new Set<() => void>();
   private awaySent = false;
   /** Per conversation, the tail of a promise chain: ingest and catch-up never interleave. */
@@ -113,8 +168,24 @@ class ChatClient {
   private waiters = new Map<string, { resolve: () => void; reject: (e: Error) => void }>();
   /** The last outbox `createdAt` handed out (see stamp). */
   private lastStamp = 0;
+  /** Delivery receipts waiting to go out, per conversation (the highest seq), sent together shortly after. */
+  private recvQueue = new Map<string, number>();
+  private recvTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Drafts as typed, saved to IndexedDB a moment later without re-rendering anything. */
+  private draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  private state: ChatState = { ready: false, conversations: [], messages: {}, presence: {}, profiles: {}, typing: {}, peerRead: {} };
+  private state: ChatState = {
+    ready: false,
+    conversations: [],
+    messages: {},
+    presence: {},
+    profiles: {},
+    typing: {},
+    reads: {},
+    delivered: {},
+    myRead: {},
+    local: {},
+  };
 
   subscribe(cb: () => void): () => void {
     this.listeners.add(cb);
@@ -125,19 +196,25 @@ class ChatClient {
   getState(): ChatState {
     return this.state;
   }
+  get myId(): string | null {
+    return this.me?.id ?? null;
+  }
+  get myUsername(): string | null {
+    return this.me?.username ?? null;
+  }
   private emit(patch: Partial<ChatState>): void {
     this.state = { ...this.state, ...patch };
     for (const cb of this.listeners) cb();
   }
 
-  async start(me: { id: string; email: string }): Promise<void> {
+  async start(me: { id: string; email: string; username?: string | null }): Promise<void> {
     if (this.started) return;
     this.started = true;
     this.me = me;
     setChatDbUser(me.id);
     try {
       const conversations = await api.chat.listConversations();
-      this.emit({ conversations });
+      this.applySummaries(conversations);
       // Before ADR-0034 every account in this browser shared one database. This account's records move out
       // of it before the worker reads bundles or groups; a failure leaves them there for the next start.
       await migrateLegacyChatDb(
@@ -164,7 +241,10 @@ class ChatClient {
       }
       await this.processWelcomes();
       await this.refreshConversations();
-      for (const c of this.state.conversations) await this.showCached(c.id);
+      for (const c of this.state.conversations) {
+        await this.loadLocal(c.id);
+        await this.showCached(c.id);
+      }
       await this.restoreOutbox();
       this.connectWs();
       this.installAway();
@@ -202,12 +282,36 @@ class ChatClient {
     return deleteChatDb(userId);
   }
 
+  /** Take the server's list and fold its receipts into what this client already heard live (positions only grow). */
+  private applySummaries(conversations: ConversationSummary[]): void {
+    const reads = { ...this.state.reads };
+    const delivered = { ...this.state.delivered };
+    const myRead = { ...this.state.myRead };
+    for (const c of conversations) {
+      reads[c.id] = mergeMax(reads[c.id], c.reads ?? {});
+      delivered[c.id] = mergeMax(delivered[c.id], c.delivered ?? {});
+      myRead[c.id] = Math.max(myRead[c.id] ?? 0, c.lastReadSeq ?? 0);
+    }
+    this.emit({ conversations, reads, delivered, myRead });
+  }
+
   private async refreshConversations(): Promise<void> {
     const conversations = await api.chat.listConversations();
-    this.emit({ conversations });
+    this.applySummaries(conversations);
+    for (const c of conversations) if (!this.state.local[c.id]) await this.loadLocal(c.id);
     if (this.ws?.readyState === WebSocket.OPEN) {
       for (const c of conversations) this.wsSend({ t: 'sub', conversationId: c.id });
     }
+  }
+
+  private async loadLocal(conversationId: string): Promise<void> {
+    const stored = await getConvState(conversationId).catch(() => undefined);
+    this.setLocal(conversationId, { pins: stored?.pins ?? [], ...(stored?.draft ? { draft: stored.draft } : {}) }, false);
+  }
+
+  private setLocal(conversationId: string, next: ConvLocal, persist = true): void {
+    this.emit({ local: { ...this.state.local, [conversationId]: next } });
+    if (persist) void putConvState(conversationId, next satisfies StoredConvState).catch(() => undefined);
   }
 
   private async processWelcomes(): Promise<void> {
@@ -228,32 +332,10 @@ class ChatClient {
   }
 
   private toUi(conversationId: string, m: StoredMessage): UiMessage {
-    return {
-      id: m.key,
-      conversationId,
-      senderId: m.senderId,
-      text: m.text,
-      ts: m.ts,
-      seq: m.seq,
-      pending: false,
-      mine: m.senderId === this.me?.id,
-      ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-      ...(m.reactions ? { reactions: m.reactions } : {}),
-      ...(m.attachment ? { attachment: m.attachment } : {}),
-    };
+    return { ...pickBody(m), id: m.key, conversationId, senderId: m.senderId, ts: m.ts, seq: m.seq, pending: false, mine: m.senderId === this.me?.id };
   }
   private toStored(m: UiMessage): StoredMessage {
-    return {
-      key: `${m.conversationId}:${m.seq}`,
-      conversationId: m.conversationId,
-      seq: m.seq ?? 0,
-      senderId: m.senderId,
-      text: m.text,
-      ts: m.ts,
-      ...(m.replyTo ? { replyTo: m.replyTo } : {}),
-      ...(m.reactions ? { reactions: m.reactions } : {}),
-      ...(m.attachment ? { attachment: m.attachment } : {}),
-    };
+    return { ...pickBody(m), key: `${m.conversationId}:${m.seq}`, conversationId: m.conversationId, seq: m.seq ?? 0, senderId: m.senderId, ts: m.ts };
   }
 
   /** Render what this device already decrypted. */
@@ -261,7 +343,7 @@ class ChatClient {
     const stored = await getMessages(conversationId);
     this.setMessages(
       conversationId,
-      stored.map((m) => this.toUi(conversationId, m)),
+      stored.map((m) => this.toUi(conversationId, m)).sort(byTime),
     );
   }
 
@@ -285,6 +367,8 @@ class ChatClient {
         ...(e.failed ? { failed: true } : {}),
         ...(e.ui.replyTo ? { replyTo: e.ui.replyTo } : {}),
         ...(e.ui.attachment ? { attachment: e.ui.attachment } : {}),
+        ...(e.ui.forwarded ? { forwarded: true } : {}),
+        ...(e.ui.mentions ? { mentions: e.ui.mentions } : {}),
       });
     }
   }
@@ -376,23 +460,14 @@ class ChatClient {
     try {
       const res = await chatWorker.decrypt(conversationId, m.ciphertext);
       if (res.kind === 'application') {
-        const payload = parsePayload(res.plaintext);
-        if (payload.t === 'reaction') {
-          this.applyReaction(conversationId, payload.targetSeq, payload.emoji, m.senderId, payload.remove ?? false);
-        } else {
-          const extra = {
-            ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
-            ...(payload.t === 'file' ? { attachment: payload.file } : {}),
-          };
-          await putMessage({ key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, text: payload.text, ts: payload.ts, ...extra });
-          this.addMessage(conversationId, { id: m.id, conversationId, senderId: m.senderId, text: payload.text, ts: payload.ts, seq: m.seq, pending: false, mine: false, ...extra });
-          const peer = this.state.conversations.find((c) => c.id === conversationId)?.peers.find((p) => p.id === m.senderId);
-          const note = { title: peer?.email ?? 'New message', body: payload.t === 'file' ? payload.text || `📎 ${payload.file.name}` : payload.text };
+        const note = await this.applyInbound(conversationId, m, res.plaintext);
+        if (note) {
           if (latest) latest.value = note;
           else notify(note.title, note.body);
         }
       }
       await setCursor(conversationId, m.seq);
+      this.queueRecv(conversationId, m.seq);
       return 'decrypted';
     } catch (e) {
       if (retry) {
@@ -403,6 +478,44 @@ class ChatClient {
       console.warn('chat: decrypt failed', e);
       return 'failed';
     }
+  }
+
+  /** Act on one decrypted payload from someone else. Returns the notification it deserves, if any. */
+  private async applyInbound(conversationId: string, m: ChatMessageDTO, plaintext: string): Promise<Latest | null> {
+    const payload = parsePayload(plaintext);
+    if (isContent(payload)) {
+      const body: MessageBody = pickBody({
+        text: payload.text,
+        ...(payload.replyTo ? { replyTo: payload.replyTo } : {}),
+        ...(payload.t === 'file' ? { attachment: payload.file } : {}),
+        ...(payload.fwd ? { forwarded: true } : {}),
+        ...(payload.mentions ? { mentions: payload.mentions } : {}),
+      });
+      await putMessage({ ...body, key: `${conversationId}:${m.seq}`, conversationId, seq: m.seq, senderId: m.senderId, ts: payload.ts });
+      this.addMessage(conversationId, { ...body, id: m.id, conversationId, senderId: m.senderId, ts: payload.ts, seq: m.seq, pending: false, mine: false });
+      const conv = this.state.conversations.find((c) => c.id === conversationId);
+      const peer = conv?.peers.find((p) => p.id === m.senderId);
+      const who = peer?.name || peer?.email || 'Someone';
+      const mentioned = !!this.me && !!payload.mentions?.includes(this.me.id);
+      const title = conv?.kind === 'group' ? `${who} · ${conv.title ?? 'Group'}` : who;
+      return { title: mentioned ? `${who} mentioned you` : title, body: excerpt(body, 200) };
+    }
+    switch (payload.t) {
+      case 'reaction':
+        this.applyReaction(conversationId, payload.targetSeq, payload.emoji, m.senderId, payload.remove ?? false);
+        break;
+      case 'edit':
+        this.applyEdit(conversationId, payload.targetSeq, m.senderId, payload.text, payload.ts, payload.mentions);
+        break;
+      case 'pin': {
+        const notice = this.applyPin(conversationId, payload.targetSeq, payload.unpin ?? false);
+        if (notice) await this.addNotice(conversationId, m.seq, m.senderId, payload.ts, notice);
+        break;
+      }
+      case 'unknown':
+        break;
+    }
+    return null;
   }
 
   /** Start (or open) a DM by email or @username. */
@@ -536,15 +649,49 @@ class ChatClient {
     await api.chat.relayWelcome(conversationId, claim.userId, welcome);
   }
 
+  // ── outgoing content ──
+
+  /** The ids of the members a text mentions by @handle (me included, so a note to myself still renders). */
+  mentionsIn(conversationId: string, text: string): string[] {
+    const handles = mentionedHandles(text);
+    if (!handles.length) return [];
+    const conv = this.state.conversations.find((c) => c.id === conversationId);
+    const people = [...(conv?.peers ?? []).map((p) => ({ id: p.id, username: this.state.profiles[p.id]?.username ?? p.username })), ...(this.me ? [{ id: this.me.id, username: this.me.username }] : [])];
+    const ids = new Set<string>();
+    for (const h of handles) {
+      const hit = people.find((p) => p.username?.toLowerCase() === h);
+      if (hit) ids.add(hit.id);
+    }
+    return [...ids];
+  }
+
   async sendMessage(conversationId: string, text: string, replyTo?: ReplyRef): Promise<void> {
     const body = text.trim();
-    if (!body || !this.me) return;
-    const clientId = crypto.randomUUID();
+    if (!body) return;
+    await this.sendContent(conversationId, { text: body, ...(replyTo ? { replyTo } : {}), mentions: this.mentionsIn(conversationId, body) });
+  }
+
+  /**
+   * Show a message as pending, encrypt it and queue it. `file` must already be uploaded (its ref carries the key the
+   * server never sees). The bubble id is the outbox client id until the server confirms a seq.
+   */
+  private async sendContent(conversationId: string, input: ContentInput, existingId?: string): Promise<void> {
+    if (!this.me) return;
+    const clientId = existingId ?? crypto.randomUUID();
     const ts = Date.now();
-    this.addMessage(conversationId, { id: clientId, conversationId, senderId: this.me.id, text: body, ts, seq: null, pending: true, mine: true, ...(replyTo ? { replyTo } : {}) });
+    const ui = {
+      text: input.text,
+      ts,
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      ...(input.file ? { attachment: input.file } : {}),
+      ...(input.fwd ? { forwarded: true } : {}),
+      ...(input.mentions?.length ? { mentions: input.mentions } : {}),
+    };
+    if (!existingId) this.addMessage(conversationId, { ...ui, id: clientId, conversationId, senderId: this.me.id, seq: null, pending: true, mine: true });
     try {
-      const { ciphertext } = await chatWorker.encrypt(conversationId, encodeMsg(body, replyTo));
-      await this.enqueue({ clientId, conversationId, ciphertext, kind: 'message', createdAt: ts, attempts: 0, ui: { text: body, ts, ...(replyTo ? { replyTo } : {}) } });
+      const { ciphertext } = await chatWorker.encrypt(conversationId, encodeContent(input));
+      // `blobIds` tells the server which blob this message carries, so deleting it reclaims the file.
+      await this.enqueue({ clientId, conversationId, ciphertext, ...(input.file ? { blobIds: [input.file.blobId] } : {}), kind: 'message', createdAt: ts, attempts: 0, ui });
     } catch (e) {
       this.updateById(conversationId, clientId, (m) => ({ ...m, pending: false, failed: true }));
       this.emit({ error: e instanceof Error ? e.message : String(e) });
@@ -569,23 +716,31 @@ class ChatClient {
       return;
     }
     this.updateById(conversationId, clientId, (m) => ({ ...m, attachment: ref, uploading: false }));
-    try {
-      const { ciphertext } = await chatWorker.encrypt(conversationId, encodeFile(ref, caption, replyTo));
-      // `blobIds` tells the server which blob this message carries, so deleting it reclaims the file.
-      await this.enqueue({
-        clientId,
-        conversationId,
-        ciphertext,
-        blobIds: [ref.blobId],
-        kind: 'message',
-        createdAt: ts,
-        attempts: 0,
-        ui: { text: caption, ts, attachment: ref, ...(replyTo ? { replyTo } : {}) },
-      });
-    } catch (e) {
-      this.updateById(conversationId, clientId, (m) => ({ ...m, pending: false, failed: true }));
-      this.emit({ error: e instanceof Error ? e.message : String(e) });
+    const mentions = this.mentionsIn(conversationId, caption);
+    await this.sendContent(conversationId, { text: caption, file: ref, ...(replyTo ? { replyTo } : {}), mentions }, clientId);
+  }
+
+  /**
+   * Forward messages into other conversations. Each copy is a new message marked "Forwarded", encrypted for its
+   * target; an attachment's ciphertext is uploaded again for each target (a blob is readable only inside the
+   * conversation it was uploaded to). Returns how many copies were queued.
+   */
+  async forwardMessages(sourceId: string, messageIds: string[], targetIds: string[]): Promise<number> {
+    const source = this.state.messages[sourceId] ?? [];
+    const picked = messageIds.map((id) => source.find((m) => m.id === id)).filter((m): m is UiMessage => !!m && !m.deleted && !m.service && (!!m.text || !!m.attachment));
+    let sent = 0;
+    for (const target of targetIds) {
+      for (const m of picked) {
+        try {
+          const file = m.attachment ? await reuploadAttachment(m.attachment, target) : undefined;
+          await this.sendContent(target, { text: m.text, ...(file ? { file } : {}), fwd: true, mentions: this.mentionsIn(target, m.text) });
+          sent += 1;
+        } catch (e) {
+          this.emit({ error: e instanceof Error ? e.message : String(e) });
+        }
+      }
     }
+    return sent;
   }
 
   /** Send a not-sent message again, encrypted afresh (the group may have moved on since), under a new id. */
@@ -593,28 +748,15 @@ class ChatClient {
     const msg = this.state.messages[conversationId]?.find((m) => m.id === id);
     if (!msg?.failed) return;
     await this.dropQueued(id);
-    const clientId = crypto.randomUUID();
-    const ts = Date.now();
     // It goes out now, after whatever was sent meanwhile, so it moves to the end of the thread.
     this.removeById(conversationId, id);
-    this.addMessage(conversationId, { ...msg, id: clientId, ts, pending: true, failed: false });
-    try {
-      const payload = msg.attachment ? encodeFile(msg.attachment, msg.text, msg.replyTo) : encodeMsg(msg.text, msg.replyTo);
-      const { ciphertext } = await chatWorker.encrypt(conversationId, payload);
-      await this.enqueue({
-        clientId,
-        conversationId,
-        ciphertext,
-        ...(msg.attachment ? { blobIds: [msg.attachment.blobId] } : {}),
-        kind: 'message',
-        createdAt: ts,
-        attempts: 0,
-        ui: { text: msg.text, ts, ...(msg.replyTo ? { replyTo: msg.replyTo } : {}), ...(msg.attachment ? { attachment: msg.attachment } : {}) },
-      });
-    } catch (e) {
-      this.updateById(conversationId, clientId, (m) => ({ ...m, pending: false, failed: true }));
-      this.emit({ error: e instanceof Error ? e.message : String(e) });
-    }
+    await this.sendContent(conversationId, {
+      text: msg.text,
+      ...(msg.attachment ? { file: msg.attachment } : {}),
+      ...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+      ...(msg.forwarded ? { fwd: true } : {}),
+      ...(msg.mentions ? { mentions: msg.mentions } : {}),
+    });
   }
 
   /** Delete a not-sent message from this device; it never reached anyone. */
@@ -623,6 +765,8 @@ class ChatClient {
     this.removeById(conversationId, id);
   }
 
+  // ── changes to earlier messages ──
+
   /** Toggle the current user's reaction on a message (referenced by its `seq`). */
   async sendReaction(conversationId: string, targetSeq: number, emoji: string): Promise<void> {
     if (!this.me) return;
@@ -630,9 +774,44 @@ class ChatClient {
     if (!target) return;
     const remove = !!target.reactions?.find((r) => r.emoji === emoji)?.by.includes(this.me.id);
     this.applyReaction(conversationId, targetSeq, emoji, this.me.id, remove); // optimistic
+    await this.sendControl(conversationId, encodeReaction(targetSeq, emoji, remove), 'reaction');
+  }
+
+  /** Replace the text of one of my messages, for everyone. Only within EDIT_WINDOW_MS of sending it. */
+  async editMessage(conversationId: string, seq: number, text: string): Promise<void> {
+    if (!this.me) return;
+    const target = (this.state.messages[conversationId] ?? []).find((m) => m.seq === seq);
+    const body = text.trim();
+    if (!target || !target.mine || target.deleted || target.service || Date.now() - target.ts > EDIT_WINDOW_MS) return;
+    if (body === target.text || (!body && !target.attachment)) return;
+    const mentions = this.mentionsIn(conversationId, body);
+    this.applyEdit(conversationId, seq, this.me.id, body, Date.now(), mentions); // optimistic
+    await this.sendControl(conversationId, encodeEdit(seq, body, mentions), 'control');
+  }
+
+  /** Pin or unpin a message for everyone in the conversation. */
+  async togglePin(conversationId: string, seq: number): Promise<void> {
+    if (!this.me) return;
+    const unpin = (this.state.local[conversationId]?.pins ?? []).includes(seq);
+    const notice = this.applyPin(conversationId, seq, unpin);
+    if (!notice) return;
+    await this.sendControl(conversationId, encodePin(seq, unpin), 'control', notice);
+  }
+
+  /** Star or unstar a message on this device only. */
+  toggleStar(conversationId: string, seq: number): void {
+    this.updateMessage(conversationId, seq, (m) => {
+      const next = { ...m };
+      if (m.starred) delete next.starred;
+      else next.starred = true;
+      return next;
+    });
+  }
+
+  private async sendControl(conversationId: string, payload: string, kind: 'reaction' | 'control', notice?: ServiceNotice): Promise<void> {
     try {
-      const { ciphertext } = await chatWorker.encrypt(conversationId, encodeReaction(targetSeq, emoji, remove));
-      await this.enqueue({ clientId: crypto.randomUUID(), conversationId, ciphertext, kind: 'reaction', createdAt: Date.now(), attempts: 0 });
+      const { ciphertext } = await chatWorker.encrypt(conversationId, payload);
+      await this.enqueue({ clientId: crypto.randomUUID(), conversationId, ciphertext, kind, createdAt: Date.now(), attempts: 0, ...(notice ? { notice } : {}) });
     } catch (e) {
       this.emit({ error: e instanceof Error ? e.message : String(e) });
     }
@@ -653,6 +832,36 @@ class ChatClient {
       }
       return { ...m, reactions: reactions.filter((r) => r.by.length > 0) };
     });
+  }
+
+  /** Only the message's own sender may edit it; anything else (a forged edit from another member) is ignored. */
+  private applyEdit(conversationId: string, targetSeq: number, senderId: string, text: string, ts: number, mentions?: string[]): void {
+    this.updateMessage(conversationId, targetSeq, (m) => {
+      if (m.senderId !== senderId || m.deleted || m.service) return m;
+      const edits = [...(m.edits ?? []), { text: m.text, ts: m.editedAt ?? m.ts }].slice(-MAX_EDITS);
+      const next: UiMessage = { ...m, text, editedAt: ts, edits };
+      if (mentions?.length) next.mentions = mentions;
+      else delete next.mentions;
+      return next;
+    });
+  }
+
+  /** Update the pinned list; returns the timeline notice, or null when nothing changed. */
+  private applyPin(conversationId: string, targetSeq: number, unpin: boolean): ServiceNotice | null {
+    const local = this.state.local[conversationId] ?? { pins: [] };
+    const has = local.pins.includes(targetSeq);
+    if (unpin === !has) return null;
+    const target = (this.state.messages[conversationId] ?? []).find((m) => m.seq === targetSeq);
+    const pins = unpin ? local.pins.filter((s) => s !== targetSeq) : [...local.pins, targetSeq].slice(-MAX_PINS);
+    this.setLocal(conversationId, { ...local, pins });
+    return { kind: 'pin', targetSeq, ...(unpin ? { unpin: true } : {}), excerpt: target ? excerpt(target, 60) : 'a message' };
+  }
+
+  /** A timeline notice stored at its own seq, like a message. */
+  private async addNotice(conversationId: string, seq: number, senderId: string, ts: number, notice: ServiceNotice): Promise<void> {
+    const body: MessageBody = { text: '', service: notice };
+    await putMessage({ ...body, key: `${conversationId}:${seq}`, conversationId, seq, senderId, ts }).catch(() => undefined);
+    this.addMessage(conversationId, { ...body, id: `${conversationId}:${seq}`, conversationId, senderId, ts, seq, pending: false, mine: senderId === this.me?.id });
   }
 
   /** Update a not-yet-confirmed local message by its client id (it has no `seq` yet). */
@@ -681,6 +890,7 @@ class ChatClient {
     const idx = list.findIndex((m) => m.seq === seq);
     if (idx === -1) return;
     const updated = updater(list[idx]!);
+    if (updated === list[idx]) return;
     const next = [...list];
     next[idx] = updated;
     this.setMessages(conversationId, next);
@@ -700,11 +910,55 @@ class ChatClient {
     if (list) this.setMessages(conversationId, list.filter((m) => m.seq !== seq));
   }
 
+  // ── drafts, typing, receipts ──
+
+  /** Keep what is typed in the composer; written to IndexedDB shortly after, without re-rendering. */
+  saveDraft(conversationId: string, text: string): void {
+    const prev = this.draftTimers.get(conversationId);
+    if (prev) clearTimeout(prev);
+    this.draftTimers.set(
+      conversationId,
+      setTimeout(() => {
+        this.draftTimers.delete(conversationId);
+        const local = this.state.local[conversationId] ?? { pins: [] };
+        const next: ConvLocal = { pins: local.pins, ...(text.trim() ? { draft: text } : {}) };
+        void putConvState(conversationId, next).catch(() => undefined);
+        // Kept in memory without emitting: the composer that typed it already shows it.
+        this.state = { ...this.state, local: { ...this.state.local, [conversationId]: next } };
+      }, 400),
+    );
+  }
+
+  /** Leaving a conversation: store its draft now and let the list show it. */
+  commitDraft(conversationId: string, text: string): void {
+    const prev = this.draftTimers.get(conversationId);
+    if (prev) clearTimeout(prev);
+    this.draftTimers.delete(conversationId);
+    const local = this.state.local[conversationId] ?? { pins: [] };
+    if ((local.draft ?? '') === (text.trim() ? text : '')) return;
+    this.setLocal(conversationId, { pins: local.pins, ...(text.trim() ? { draft: text } : {}) });
+  }
+
   sendTyping(conversationId: string): void {
     this.wsSend({ t: 'typing', conversationId });
   }
+
+  /** I have read up to `seq`. Shared as a receipt unless read receipts are off on this device. */
   markRead(conversationId: string, seq: number): void {
-    if (seq > 0) this.wsSend({ t: 'read', conversationId, seq });
+    if (seq <= 0 || seq <= (this.state.myRead[conversationId] ?? 0)) return;
+    this.emit({ myRead: { ...this.state.myRead, [conversationId]: seq } });
+    this.wsSend({ t: 'read', conversationId, seq, ...(readReceiptsEnabled() ? {} : { quiet: true }) });
+  }
+
+  /** Delivery receipts go out together, a moment after the messages that earned them. */
+  private queueRecv(conversationId: string, seq: number): void {
+    this.recvQueue.set(conversationId, Math.max(this.recvQueue.get(conversationId) ?? 0, seq));
+    if (this.recvTimer) return;
+    this.recvTimer = setTimeout(() => {
+      this.recvTimer = null;
+      for (const [conv, s] of this.recvQueue) this.wsSend({ t: 'recv', conversationId: conv, seq: s });
+      this.recvQueue.clear();
+    }, 500);
   }
 
   // ── outbound: the outbox, one frame on the wire at a time ──
@@ -820,6 +1074,7 @@ class ChatClient {
     }
     await deleteOutbox(entry.clientId).catch(() => undefined);
     if (entry.kind === 'message') this.finalizeSent(entry.conversationId, entry.clientId, seq);
+    if (entry.notice && this.me) await this.addNotice(entry.conversationId, seq, this.me.id, entry.createdAt, entry.notice);
     this.waiters.get(entry.clientId)?.resolve();
     this.waiters.delete(entry.clientId);
     this.pump();
@@ -839,6 +1094,7 @@ class ChatClient {
       if (i !== -1) this.outbox.splice(i, 1);
       await deleteOutbox(entry.clientId).catch(() => undefined);
       if (entry.kind === 'message') this.removeById(entry.conversationId, entry.clientId);
+      if (entry.kind === 'control' && !gone) this.emit({ error: "A change to a message couldn't be delivered. Try it again." });
     }
     this.waiters.get(entry.clientId)?.reject(new Error(gone ? "You're no longer in this conversation." : 'The server did not accept it.'));
     this.waiters.delete(entry.clientId);
@@ -916,6 +1172,8 @@ class ChatClient {
         // A conversation someone else just started: creating a DM sends no 'conversation' frame, so the
         // list would show it only after a reload.
         if (!this.state.conversations.some((c) => c.id === f.conversationId)) void this.refreshConversations().catch(() => undefined);
+        // The sender stopped typing: their message is here.
+        this.clearTyping(f.conversationId, f.senderId);
         const m: ChatMessageDTO = { id: f.id, conversationId: f.conversationId, senderId: f.senderId, seq: f.seq, ciphertext: f.ciphertext, createdAt: f.createdAt };
         void this.serial(f.conversationId, async () => {
           const cursor = (await getCursor(f.conversationId)) ?? 0;
@@ -931,7 +1189,7 @@ class ChatClient {
         void this.serial(f.conversationId, () => this.onDelivered(f.conversationId, f.clientId, f.seq));
         break;
       case 'typing':
-        this.setTyping(f.conversationId, true);
+        this.setTyping(f.conversationId, f.userId);
         break;
       case 'presence':
         this.emit({ presence: { ...this.state.presence, [f.userId]: { online: f.online, ...(f.state ? { state: f.state } : {}), ...(f.lastSeenAt ? { lastSeenAt: f.lastSeenAt } : {}) } } });
@@ -951,13 +1209,27 @@ class ChatClient {
         // Membership or title changed — refetch rather than trying to patch state from the wire.
         void this.refreshConversations();
         break;
-      case 'deleted':
+      case 'deleted': {
         // Drop the cached plaintext too — otherwise "delete for everyone" would only hide it.
         void dbDeleteMessage(f.conversationId, f.seq);
-        this.updateMessage(f.conversationId, f.seq, (m) => ({ ...m, text: '', deleted: true, replyTo: undefined, attachment: undefined, reactions: [] }));
+        this.updateMessage(f.conversationId, f.seq, (m) => {
+          const gone: UiMessage = { id: m.id, conversationId: m.conversationId, senderId: m.senderId, ts: m.ts, seq: m.seq, pending: false, mine: m.mine, text: '', deleted: true };
+          return gone;
+        });
+        const local = this.state.local[f.conversationId];
+        if (local?.pins.includes(f.seq)) this.setLocal(f.conversationId, { ...local, pins: local.pins.filter((s) => s !== f.seq) });
         break;
+      }
       case 'read':
-        this.emit({ peerRead: { ...this.state.peerRead, [f.conversationId]: f.seq } });
+        if (f.userId === this.me?.id) {
+          // My other tab or device read it.
+          if (f.seq > (this.state.myRead[f.conversationId] ?? 0)) this.emit({ myRead: { ...this.state.myRead, [f.conversationId]: f.seq } });
+        } else {
+          this.emit({ reads: bump(this.state.reads, f.conversationId, f.userId, f.seq), delivered: bump(this.state.delivered, f.conversationId, f.userId, f.seq) });
+        }
+        break;
+      case 'recv':
+        this.emit({ delivered: bump(this.state.delivered, f.conversationId, f.userId, f.seq) });
         break;
       case 'error':
         // Errors carry no clientId. A refused send shows up as a missing `delivered` (onSendTimeout).
@@ -979,11 +1251,38 @@ class ChatClient {
     void putMessage(this.toStored(updated));
   }
 
-  private setTyping(conversationId: string, on: boolean): void {
-    this.emit({ typing: { ...this.state.typing, [conversationId]: on } });
-    const prev = this.typingTimers.get(conversationId);
-    if (prev) clearTimeout(prev);
-    if (on) this.typingTimers.set(conversationId, setTimeout(() => this.setTyping(conversationId, false), 3000));
+  private setTyping(conversationId: string, userId: string): void {
+    const conv = { ...(this.state.typing[conversationId] ?? {}), [userId]: Date.now() + TYPING_MS };
+    this.emit({ typing: { ...this.state.typing, [conversationId]: conv } });
+    this.scheduleTypingSweep();
+  }
+
+  private clearTyping(conversationId: string, userId: string): void {
+    const conv = this.state.typing[conversationId];
+    if (!conv?.[userId]) return;
+    const next = { ...conv };
+    delete next[userId];
+    this.emit({ typing: { ...this.state.typing, [conversationId]: next } });
+  }
+
+  /** Drop expired typing entries; reschedules itself while any remain. */
+  private scheduleTypingSweep(): void {
+    if (this.typingTimer) return;
+    this.typingTimer = setTimeout(() => {
+      this.typingTimer = null;
+      const now = Date.now();
+      let changed = false;
+      let left = false;
+      const typing: ChatState['typing'] = {};
+      for (const [conv, users] of Object.entries(this.state.typing)) {
+        const kept = Object.fromEntries(Object.entries(users).filter(([, until]) => until > now));
+        if (Object.keys(kept).length !== Object.keys(users).length) changed = true;
+        if (Object.keys(kept).length) left = true;
+        typing[conv] = kept;
+      }
+      if (changed) this.emit({ typing });
+      if (left) this.scheduleTypingSweep();
+    }, 1000);
   }
 
   private setMessages(conversationId: string, list: UiMessage[]): void {
@@ -992,8 +1291,28 @@ class ChatClient {
   private addMessage(conversationId: string, msg: UiMessage): void {
     const list = this.state.messages[conversationId] ?? [];
     if (msg.seq !== null && list.some((m) => m.seq === msg.seq)) return; // de-dupe by seq
-    this.setMessages(conversationId, [...list, msg].sort((a, b) => a.ts - b.ts));
+    this.setMessages(conversationId, [...list, msg].sort(byTime));
   }
+}
+
+/** Timeline order: confirmed messages by seq (the server's order), pending ones after them by time. */
+function byTime(a: UiMessage, b: UiMessage): number {
+  if (a.seq !== null && b.seq !== null) return a.seq - b.seq;
+  if (a.seq !== null) return -1;
+  if (b.seq !== null) return 1;
+  return a.ts - b.ts;
+}
+
+function mergeMax(current: Record<string, number> | undefined, incoming: Record<string, number>): Record<string, number> {
+  const out = { ...(current ?? {}) };
+  for (const [k, v] of Object.entries(incoming)) out[k] = Math.max(out[k] ?? 0, v);
+  return out;
+}
+
+function bump(map: Record<string, Record<string, number>>, conversationId: string, userId: string, seq: number): Record<string, Record<string, number>> {
+  const conv = map[conversationId] ?? {};
+  if ((conv[userId] ?? 0) >= seq) return map;
+  return { ...map, [conversationId]: { ...conv, [userId]: seq } };
 }
 
 export const chatClient = new ChatClient();

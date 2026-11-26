@@ -166,6 +166,42 @@ describe('chat gateway (in-process, MemoryChatRepo)', () => {
     a3.close();
   });
 
+  it('keeps a quiet read from the other members but records it, and relays delivery receipts', async () => {
+    const { conversationId } = (await (await rest('/api/chat/conversations', 'POST', { userId: B }, 'owner-token')).json()) as {
+      conversationId: string;
+    };
+    const a = client(A);
+    const b = client(B);
+    await Promise.all([a.ready, b.ready]);
+    a.send({ t: 'send', conversationId, ciphertext: 'cXVpZXQ=', clientId: 'q1' });
+    const msg = await b.waitFor((f) => f.t === 'message' && f.conversationId === conversationId);
+    const seq = msg.t === 'message' ? msg.seq : 0;
+
+    const receiptBefore = (await repo.listConversations(A)).find((c) => c.id === conversationId)!.reads[B] ?? 0;
+    expect(receiptBefore).toBeLessThan(seq);
+
+    b.send({ t: 'recv', conversationId, seq });
+    expect(await a.waitFor((f) => f.t === 'recv' && f.conversationId === conversationId)).toMatchObject({ userId: B, seq });
+
+    b.send({ t: 'read', conversationId, seq, quiet: true });
+    await delay(120);
+    expect(a.ws.readyState).toBe(WebSocket.OPEN);
+    // No read frame reached A for this conversation…
+    await expect(a.waitFor((f) => f.t === 'read' && f.conversationId === conversationId, 150)).rejects.toThrow('timeout');
+    // …but B's own read position moved, and A's view of B's receipt did not.
+    const forB = (await repo.listConversations(B)).find((c) => c.id === conversationId)!;
+    const forA = (await repo.listConversations(A)).find((c) => c.id === conversationId)!;
+    expect(forB.lastReadSeq).toBe(seq);
+    expect(forA.reads[B]).toBe(receiptBefore);
+    expect(forA.delivered[B]).toBe(seq);
+
+    b.send({ t: 'read', conversationId, seq });
+    await a.waitFor((f) => f.t === 'read' && f.conversationId === conversationId && f.userId === B);
+    expect((await repo.listConversations(A)).find((c) => c.id === conversationId)!.reads[B]).toBe(seq);
+    a.close();
+    b.close();
+  });
+
   it('closes an unauthenticated socket with 1008', async () => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
     const code = await new Promise<number>((resolve) => ws.on('close', (c) => resolve(c)));
