@@ -6,7 +6,11 @@ import type { ChatRepo } from './repo';
  * everyone), reclaim the attachments linked to them, and tell the members, whose clients drop their decrypted copy.
  * Clients also remove expired messages on their own, so a member who was offline loses them on their next start.
  */
+/** Welcomes nobody used within this long are deleted (a junk one would otherwise stay pending forever). */
+const WELCOME_TTL_MS = 30 * 86_400_000;
+
 export async function sweepExpiredMessages(repo: ChatRepo, now = new Date()): Promise<number> {
+  await repo.expireWelcomes(new Date(now.getTime() - WELCOME_TTL_MS)).catch(() => 0);
   const expired = await repo.expireMessages(now);
   if (!expired.length) return 0;
   const { deleteBlobsForMessage } = await import('../storage/blobGc');

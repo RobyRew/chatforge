@@ -2,6 +2,7 @@ import type { IncomingMessage, Server } from 'node:http';
 import { ClientFrameSchema, DEVICE_PROTOCOL_PREFIX, type ServerFrame } from '@chatforge/types';
 import { WebSocket, WebSocketServer } from 'ws';
 import { setBroadcaster, setDeviceDisconnector, setDirectSender, setOnlineLister } from './broadcast';
+import { take } from '../rateLimit';
 import { authenticateDevice } from './devices';
 import { canManage, type ChatRepo } from './repo';
 
@@ -25,6 +26,9 @@ const MAX_PAYLOAD = 256 * 1024; // bytes per frame — ws closes the socket (100
 const MAX_CONNECTIONS_PER_USER = 10; // multi-device, but bounded
 const RATE_BURST = 40; // token bucket: burst…
 const RATE_REFILL_PER_SEC = 20; // …and sustained messages/sec per socket
+const USER_FRAMES_PER_10S = 300; // shared by all of a user's sockets (10 sockets × 20/s would otherwise be allowed)
+const USER_CONNECTS_PER_MIN = 30;
+const RINGS_PER_TARGET_PER_MIN = 4;
 
 export function createChatGateway({ server, repo, authenticate, path = '/ws' }: GatewayOptions): WebSocketServer {
   const wss = new WebSocketServer({
@@ -180,6 +184,10 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
         return;
       }
       const uid = userId;
+      if (!take(`ws-connect:${uid}`, USER_CONNECTS_PER_MIN, 60_000)) {
+        ws.close(1013, 'too many connections');
+        return;
+      }
       const offered = String(req.headers['sec-websocket-protocol'] ?? '')
         .split(',')
         .map((x) => x.trim())
@@ -196,6 +204,11 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
           return;
         }
         deviceId = device.id;
+      } else if ((await repo.approvedDeviceIds(uid).catch(() => [] as string[])).length) {
+        // Once the account has a device, a socket must be one: a session cookie alone (an old tab, a removed browser,
+        // a stolen session) no longer receives or sends anything.
+        ws.close(4401, 'device required');
+        return;
       }
       deviceOf.set(ws, deviceId);
 
@@ -228,7 +241,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
 
       ws.on('message', (raw) => {
         void (async () => {
-          if (!allow(ws)) {
+          if (!allow(ws) || !take(`ws-frames:${uid}`, USER_FRAMES_PER_10S, 10_000)) {
             send(ws, { t: 'error', message: 'rate limited' });
             return;
           }
@@ -247,7 +260,8 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
           const frame = result.data;
           try {
             if (frame.t === 'active') {
-              // user-scoped (no conversation) — broadcast online/away to all peers
+              // user-scoped (no conversation) — broadcast online/away to all peers, only when it changes
+              if (awayState.get(uid) === frame.away) return;
               awayState.set(uid, frame.away);
               await sharePresence(uid, { t: 'presence', userId: uid, online: true, state: frame.away ? 'away' : 'online' });
               return;
@@ -264,7 +278,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               if (!(await repo.isMember(frame.conversationId, to))) return;
               if (to !== uid && ((await repo.isBlocked(to, uid)) || !(await repo.memberAccepted(frame.conversationId, to)))) return;
               sendTo(to, { t: 'signal', conversationId: frame.conversationId, from: uid, data: frame.data }, ws);
-              if (frame.ring && to !== uid && !online(to)) {
+              if (frame.ring && to !== uid && !online(to) && take(`ring:${uid}:${to}`, RINGS_PER_TARGET_PER_MIN, 60_000)) {
                 const { notifyUser } = await import('../push/notify');
                 void notifyUser(to, { t: 'call', c: frame.conversationId }).catch(() => undefined);
               }
@@ -318,7 +332,12 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
               }
               // Disappearing messages: the conversation's timer at the time it is stored.
               const ttl = await repo.getMessageTtl(frame.conversationId);
-              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl, senderDevice: deviceOf.get(ws) ?? null });
+              const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl, senderDevice: deviceOf.get(ws) ?? null, clientId: frame.clientId });
+              if (msg.duplicate) {
+                // A resend of a frame already stored (its ack was lost): confirm it again, deliver nothing twice.
+                send(ws, { t: 'delivered', conversationId: frame.conversationId, clientId: frame.clientId, seq: msg.seq, ...(msg.expiresAt ? { expiresAt: msg.expiresAt } : {}) });
+                return;
+              }
               if (slowMode) await repo.touchLastSent(frame.conversationId, uid, msg.createdAt);
               for (const m of await repo.memberIds(frame.conversationId)) {
                 // In a DM, someone who blocked the sender does not get it (and listMessages leaves it out for them);

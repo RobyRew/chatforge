@@ -113,6 +113,8 @@ export const chatMessages = pgTable(
       .references(() => user.id),
     /** The device that sent it; null for messages from before linked devices. */
     senderDeviceId: uuid('sender_device_id'),
+    /** The sender's client id for the frame: a resend of the same frame returns the stored row instead of a duplicate. */
+    clientId: text('client_id'),
     seq: integer('seq').notNull(),
     ciphertext: text('ciphertext').notNull(), // opaque base64 (MLS in CH-3); '' once deleted
     createdAt: timestamp('created_at').notNull().defaultNow(),
@@ -124,6 +126,8 @@ export const chatMessages = pgTable(
   },
   (t) => ({
     uqSeq: unique('chat_messages_conv_seq').on(t.conversationId, t.seq),
+    // NULLs are distinct, so rows from before client ids never conflict.
+    uqClient: unique('chat_messages_client').on(t.conversationId, t.senderId, t.clientId),
     byExpiry: index('chat_messages_expires_idx').on(t.expiresAt),
   }),
 );

@@ -69,7 +69,7 @@ accountModule.post('/profile', requireAuth(), async (c) => {
   const u = rows[0];
   if (u) {
     const { broadcastToPeers } = await import('../chat/broadcast');
-    broadcastToPeers(me.id, { t: 'profile', userId: me.id, name: u.name, username: u.username, email: u.email, image: u.image, statusEmoji: u.statusEmoji, statusText: u.statusText });
+    broadcastToPeers(me.id, { t: 'profile', userId: me.id, name: u.name, username: u.username, image: u.image, statusEmoji: u.statusEmoji, statusText: u.statusText });
   }
   if (previousImage && previousImage !== u?.image) {
     const { deleteOwnAvatarByUrl } = await import('./blobs');

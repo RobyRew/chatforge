@@ -1,5 +1,6 @@
 import { ChatFoldersSchema, DEVICE_HEADER, LINK_CODE_TTL_MS, MAX_DEVICES, MAX_GROUP_MEMBERS, MAX_PINNED_CHATS, REPORT_REASONS, SLOW_MODE_OPTIONS, StorySettingsSchema, type IceConfig, type InvitePreview, type PresenceVisibility, type PrivacySettings, type ReportEvidence, type ReportReason } from '@chatforge/types';
 import { Hono } from 'hono';
+import { take } from '../rateLimit';
 import { authenticateDevice, deviceNameFrom, linkCodeHash, newDeviceSecret, newLinkCode, sha256, type AuthedDevice } from '../chat/devices';
 import { canManage, getChatRepo, type GroupInfoPatch, type GroupPermissionsPatch, type MemberSettingsPatch } from '../chat/repo';
 import { requirePermission, type Vars } from '../middleware';
@@ -30,6 +31,8 @@ async function resolvePeerId(body: { userId?: string; email?: string; username?:
 
 chatModule.post('/conversations', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  // Looking people up by handle or email is rate-limited, so the lookups cannot be used to test lists of addresses.
+  if (!take(`lookup:${me.id}`, 60, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
   const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string };
   const peerId = await resolvePeerId(body);
   if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
@@ -54,6 +57,7 @@ async function canAddToGroup(actorId: string, targetId: string): Promise<boolean
 
 /** A profile link's page: the person's public profile by handle (signed-in users only; never the email). */
 chatModule.get('/users/:handle', requirePermission('chat:use'), async (c) => {
+  if (!take(`lookup:${c.get('user')!.id}`, 60, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
   const handle = c.req.param('handle').replace(/^@/, '').toLowerCase();
   if (!/^[a-z_][a-z0-9_]{2,19}$/.test(handle)) return c.json({ error: 'no such person' }, 404);
   const profile = await getChatRepo().publicProfile(handle);
@@ -174,6 +178,7 @@ chatModule.get('/contacts', requirePermission('chat:use'), async (c) => {
 /** Save someone, or rename someone already saved. Omitting `nickname` keeps the current one. */
 chatModule.post('/contacts', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  if (!take(`lookup:${me.id}`, 60, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
   const body = (await c.req.json().catch(() => ({}))) as { handle?: unknown; nickname?: unknown };
   if (typeof body.handle !== 'string' || !body.handle.trim()) return c.json({ error: 'handle required' }, 400);
   let nickname: string | null | undefined;
@@ -645,6 +650,7 @@ const MAX_EVIDENCE = 20;
 
 chatModule.post('/reports', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  if (!take(`report:${me.id}`, 20, 3_600_000)) return c.json({ error: 'too many reports; try again later' }, 429);
   const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
   const reason = body['reason'];
   if (typeof reason !== 'string' || !REPORT_REASONS.includes(reason as ReportReason)) return c.json({ error: `reason must be one of ${REPORT_REASONS.join(', ')}` }, 400);
@@ -783,7 +789,9 @@ chatModule.post('/conversations/:id/device-adds/:deviceId', requirePermission('c
 
 chatModule.delete('/conversations/:id/device-adds/:deviceId', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  if (!(await thisDevice(c, me.id))?.approved) return c.json({ error: 'from a device you already use' }, 403);
   if (!(await getChatRepo().isMember(c.req.param('id'), me.id))) return c.json({ error: 'not found' }, 404);
+  if (!(await getChatRepo().approvedDeviceIds(me.id)).includes(c.req.param('deviceId'))) return c.json({ error: 'not one of your devices' }, 400);
   await getChatRepo().releaseDeviceAdd(c.req.param('id'), c.req.param('deviceId'));
   return c.json({ ok: true });
 });
@@ -805,6 +813,7 @@ chatModule.post('/keypackages', requirePermission('chat:use'), async (c) => {
   if (!packages.length) return c.json({ error: 'keyPackages (non-empty string array) required' }, 400);
   if (packages.length > 100) return c.json({ error: 'too many key packages (max 100)' }, 413);
   if (packages.some((p) => p.length > 32_768)) return c.json({ error: 'key package too large' }, 413);
+  if ((await getChatRepo().countKeyPackages(me.id, deviceId)) + packages.length > 200) return c.json({ error: 'too many unclaimed key packages for this device' }, 413);
   await getChatRepo().publishKeyPackages(me.id, deviceId, packages);
   return c.json({ published: packages.length });
 });
@@ -823,6 +832,8 @@ chatModule.get('/keypackages', requirePermission('chat:use'), async (c) => {
 chatModule.delete('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const device = await thisDevice(c, me.id);
+  // Without a device this would withdraw every device's packages; once the account has devices, it needs one.
+  if (!device && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'reload ChatForge to set this browser up as a device' }, 409);
   return c.json({ withdrawn: await getChatRepo().withdrawKeyPackages(me.id, device?.id) });
 });
 
@@ -831,6 +842,9 @@ chatModule.post('/keypackages/claim', requirePermission('chat:use'), async (c) =
   const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string };
   const peerId = await resolvePeerId(body);
   if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
+  const caller = c.get('user')!.id;
+  if (!take(`claim:${caller}`, 60, 60_000) || !take(`claim:${caller}:${peerId}`, 12, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
+  if (peerId !== caller && (await getChatRepo().isBlocked(peerId, caller))) return c.json({ error: 'no key package available for that user' }, 409);
   const keyPackage = await getChatRepo().claimKeyPackage(peerId);
   if (!keyPackage) return c.json({ error: 'no key package available for that user' }, 409);
   return c.json({ userId: peerId, keyPackage });
@@ -847,6 +861,10 @@ chatModule.post('/keypackages/claim-devices', requirePermission('chat:use'), asy
   const peerId = await resolvePeerId(body);
   if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
   const repo = getChatRepo();
+  // Claiming consumes the person's KeyPackages: limited per caller and per target, and refused (silently, as "none")
+  // to someone they blocked.
+  if (!take(`claim:${me.id}`, 60, 60_000) || !take(`claim:${me.id}:${peerId}`, 12, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
+  if (peerId !== me.id && (await repo.isBlocked(peerId, me.id))) return c.json({ error: 'no key package available for that user' }, 409);
   const only = Array.isArray(body.deviceIds) ? body.deviceIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_DEVICES) : undefined;
   const current = peerId === me.id ? await thisDevice(c, me.id) : null;
   const devices = (await repo.approvedDeviceIds(peerId)).filter((d) => d !== current?.id && (!only || only.includes(d)));
@@ -870,6 +888,21 @@ chatModule.post('/welcomes', requirePermission('chat:use'), async (c) => {
   const repo = getChatRepo();
   if (!(await repo.isMember(body.conversationId, me.id))) return c.json({ error: 'forbidden' }, 403);
   if (!(await repo.isMember(body.conversationId, body.recipientId))) return c.json({ error: 'recipient is not a member' }, 400);
+  // Only someone allowed to bring people in may send a Welcome: either side of a DM, a group's owner or admins, a
+  // story's owner, or anyone for their own devices. A plain member could otherwise seat others in a group of theirs.
+  const kind = await repo.conversationKind(body.conversationId);
+  const mayAdd =
+    body.recipientId === me.id ||
+    kind === 'dm' ||
+    kind === 'self' ||
+    (kind === 'story' && (await repo.storyOwner(body.conversationId)) === me.id) ||
+    (kind === 'group' && canManage(await repo.memberRole(body.conversationId, me.id)));
+  if (!mayAdd) return c.json({ error: 'only someone who can add members can send that' }, 403);
+  if (body.recipientId !== me.id && (await repo.isBlocked(body.recipientId, me.id))) return c.json({ error: 'forbidden' }, 403);
+  if (!take(`welcome:${me.id}`, 120, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
+  if ((await repo.countWelcomes(body.recipientId)) >= 300 || (await repo.countWelcomes(body.recipientId, me.id)) >= 60) {
+    return c.json({ error: 'too many pending invitations for that person' }, 429);
+  }
   let deviceId: string | null = null;
   if (typeof body.recipientDeviceId === 'string' && body.recipientDeviceId) {
     if (!(await repo.approvedDeviceIds(body.recipientId)).includes(body.recipientDeviceId)) return c.json({ error: 'not a device of the recipient' }, 400);
@@ -883,12 +916,14 @@ chatModule.post('/welcomes', requirePermission('chat:use'), async (c) => {
 chatModule.get('/welcomes', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const device = await thisDevice(c, me.id);
+  if (!device?.approved && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'this browser is not one of your devices' }, 403);
   return c.json({ welcomes: await getChatRepo().listWelcomes(me.id, device?.id ?? null) });
 });
 
 /** Acknowledge a processed Welcome so it isn't returned again. */
 chatModule.delete('/welcomes/:id', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  if (!(await thisDevice(c, me.id))?.approved && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'this browser is not one of your devices' }, 403);
   await getChatRepo().deleteWelcome(c.req.param('id'), me.id);
   return c.json({ ok: true });
 });

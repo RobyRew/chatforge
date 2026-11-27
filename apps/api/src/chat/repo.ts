@@ -107,6 +107,11 @@ export interface GroupPermissionsPatch {
 export const canManage = (role: GroupRole | null): boolean => role === 'owner' || role === 'admin';
 
 const PEER_FIELDS = { id: user.id, email: user.email, name: user.name, username: user.username, image: user.image, statusEmoji: user.statusEmoji, statusText: user.statusText };
+/**
+ * What other people see of someone: name, handle, picture and status, never the email address (a DM request to any
+ * handle used to return it). Moderators' report views keep PEER_FIELDS.
+ */
+const SHARED_PEER_FIELDS = { ...PEER_FIELDS, email: sql<string>`''` };
 
 export interface ChatRepo {
   /** Open (or find) the DM between `a` and `b`. With `pendingForB`, a new DM is a message request on b's side. */
@@ -169,7 +174,16 @@ export interface ChatRepo {
   /** The profile a `/u/<handle>` link shows (no email). */
   publicProfile(username: string): Promise<PublicProfile | null>;
   /** Store a message. With `ttl` (seconds) it expires that long after now (disappearing messages). */
-  appendMessage(conversationId: string, senderId: string, ciphertext: string, opts?: { ttl?: number | null; senderDevice?: string | null }): Promise<ChatMessageDTO>;
+  /**
+   * Store a message as the next seq. With `clientId`, a frame the sender already stored comes back as that row with
+   * `duplicate: true` (a resend after a lost ack), and nothing new is stored.
+   */
+  appendMessage(
+    conversationId: string,
+    senderId: string,
+    ciphertext: string,
+    opts?: { ttl?: number | null; senderDevice?: string | null; clientId?: string | null },
+  ): Promise<ChatMessageDTO & { duplicate?: boolean }>;
   listMessages(conversationId: string, opts?: ListMessagesOptions): Promise<ChatMessageDTO[]>;
   /**
    * Move a member's read position forward to `seq` (never back). With `receipt` the shared receipt position moves
@@ -195,6 +209,10 @@ export interface ChatRepo {
   /** Relay an MLS Welcome to a recipient. */
   storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId?: string | null): Promise<{ id: string }>;
   /** List the Welcomes waiting for a recipient. */
+  /** Pending Welcomes for a person (from one sender, if given). */
+  countWelcomes(recipientId: string, senderId?: string): Promise<number>;
+  /** Delete Welcomes older than this; the number deleted. */
+  expireWelcomes(before: Date): Promise<number>;
   /** Welcomes for me: those made for this device, and those from before linked devices (no device). */
   listWelcomes(recipientId: string, deviceId?: string | null): Promise<WelcomeDTO[]>;
   // ── Linked devices (ADR-0045) ──
@@ -334,7 +352,7 @@ export class DrizzleChatRepo implements ChatRepo {
         delivered: chatMembers.deliveredSeq,
         role: chatMembers.role,
         id: user.id,
-        email: user.email,
+        email: sql<string>`''`,
         name: user.name,
         username: user.username,
         image: user.image,
@@ -366,7 +384,7 @@ export class DrizzleChatRepo implements ChatRepo {
       : [];
     const requests = managed.length
       ? await this.db
-          .select({ c: chatJoinRequests.conversationId, ...PEER_FIELDS })
+          .select({ c: chatJoinRequests.conversationId, ...SHARED_PEER_FIELDS })
           .from(chatJoinRequests)
           .innerJoin(user, eq(chatJoinRequests.userId, user.id))
           .where(inArray(chatJoinRequests.conversationId, managed))
@@ -737,7 +755,7 @@ export class DrizzleChatRepo implements ChatRepo {
 
   async listJoinRequests(conversationId: string): Promise<ConversationPeer[]> {
     return this.db
-      .select(PEER_FIELDS)
+      .select(SHARED_PEER_FIELDS)
       .from(chatJoinRequests)
       .innerJoin(user, eq(chatJoinRequests.userId, user.id))
       .where(eq(chatJoinRequests.conversationId, conversationId))
@@ -810,15 +828,47 @@ export class DrizzleChatRepo implements ChatRepo {
     return r?.username ? { ...r, username: r.username } : null;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null; senderDevice?: string | null } = {}): Promise<ChatMessageDTO> {
+  async appendMessage(
+    conversationId: string,
+    senderId: string,
+    ciphertext: string,
+    opts: { ttl?: number | null; senderDevice?: string | null; clientId?: string | null } = {},
+  ): Promise<ChatMessageDTO & { duplicate?: boolean }> {
     return this.db.transaction(async (tx) => {
+      // One append at a time per conversation: two concurrent sends used to read the same max(seq) and one failed on
+      // the unique constraint.
+      await tx.execute(sql`select 1 from ${chatConversations} where ${chatConversations.id} = ${conversationId} for update`);
+      if (opts.clientId) {
+        const prior = await tx
+          .select()
+          .from(chatMessages)
+          .where(and(eq(chatMessages.conversationId, conversationId), eq(chatMessages.senderId, senderId), eq(chatMessages.clientId, opts.clientId)))
+          .limit(1);
+        const p = prior[0];
+        if (p) {
+          return {
+            id: p.id,
+            conversationId,
+            senderId,
+            ...(p.senderDeviceId ? { senderDevice: p.senderDeviceId } : {}),
+            seq: p.seq,
+            ciphertext: p.ciphertext,
+            createdAt: p.createdAt.getTime(),
+            ...(p.expiresAt ? { expiresAt: p.expiresAt.getTime() } : {}),
+            duplicate: true,
+          };
+        }
+      }
       const agg = await tx
         .select({ max: sql<number>`coalesce(max(${chatMessages.seq}), 0)` })
         .from(chatMessages)
         .where(eq(chatMessages.conversationId, conversationId));
       const seq = (agg[0]?.max ?? 0) + 1;
       const expiresAt = opts.ttl ? new Date(Date.now() + opts.ttl * 1000) : null;
-      const rows = await tx.insert(chatMessages).values({ conversationId, senderId, senderDeviceId: opts.senderDevice ?? null, seq, ciphertext, expiresAt }).returning();
+      const rows = await tx
+        .insert(chatMessages)
+        .values({ conversationId, senderId, senderDeviceId: opts.senderDevice ?? null, clientId: opts.clientId ?? null, seq, ciphertext, expiresAt })
+        .returning();
       const r = rows[0]!;
       return {
         id: r.id,
@@ -936,6 +986,19 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows.length;
   }
 
+  async countWelcomes(recipientId: string, senderId?: string): Promise<number> {
+    const agg = await this.db
+      .select({ n: sql<number>`count(*)::int` })
+      .from(mlsWelcomes)
+      .where(and(eq(mlsWelcomes.recipientId, recipientId), senderId ? eq(mlsWelcomes.senderId, senderId) : undefined));
+    return agg[0]?.n ?? 0;
+  }
+
+  async expireWelcomes(before: Date): Promise<number> {
+    const rows = await this.db.delete(mlsWelcomes).where(lt(mlsWelcomes.createdAt, before)).returning({ id: mlsWelcomes.id });
+    return rows.length;
+  }
+
   async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId: string | null = null): Promise<{ id: string }> {
     const rows = await this.db
       .insert(mlsWelcomes)
@@ -988,7 +1051,7 @@ export class DrizzleChatRepo implements ChatRepo {
     const rows = await this.db
       .select({
         id: user.id,
-        email: user.email,
+        email: sql<string>`''`,
         name: user.name,
         username: user.username,
         image: user.image,
@@ -1187,7 +1250,7 @@ export class DrizzleChatRepo implements ChatRepo {
 
   async listBlocked(blockerId: string): Promise<BlockedUserDTO[]> {
     const rows = await this.db
-      .select({ ...PEER_FIELDS, blockedAt: chatBlocks.createdAt })
+      .select({ ...SHARED_PEER_FIELDS, blockedAt: chatBlocks.createdAt })
       .from(chatBlocks)
       .innerJoin(user, eq(chatBlocks.blockedId, user.id))
       .where(eq(chatBlocks.blockerId, blockerId))

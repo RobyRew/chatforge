@@ -6,7 +6,8 @@ export type DisplayAs = 'name' | 'username' | 'email';
 
 export function getDisplayAs(): DisplayAs {
   const v = localStorage.getItem(KEY);
-  return v === 'name' || v === 'username' ? v : 'email';
+  // Other people's email addresses are not shared any more (only their name and handle), so the name is the default.
+  return v === 'username' || v === 'email' ? v : 'name';
 }
 export function setDisplayAs(v: DisplayAs): void {
   localStorage.setItem(KEY, v);
@@ -16,7 +17,7 @@ export function setDisplayAs(v: DisplayAs): void {
 export function peerLabel(peer: Pick<ConversationPeer, 'email' | 'name' | 'username'>, as: DisplayAs = getDisplayAs()): string {
   if (as === 'name' && peer.name) return peer.name;
   if (as === 'username' && peer.username) return `@${peer.username}`;
-  if (as === 'email') return peer.email;
+  if (as === 'email' && peer.email) return peer.email;
   return peer.name || (peer.username ? `@${peer.username}` : peer.email);
 }
 

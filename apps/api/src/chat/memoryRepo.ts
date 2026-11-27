@@ -233,7 +233,17 @@ export class MemoryChatRepo implements ChatRepo {
     return id ? { id, username, name: null, image: null, bio: null, statusEmoji: null, statusText: null } : null;
   }
 
-  async appendMessage(conversationId: string, senderId: string, ciphertext: string, opts: { ttl?: number | null; senderDevice?: string | null } = {}): Promise<ChatMessageDTO> {
+  private byClientId = new Map<string, ChatMessageDTO>(); // `${conv}:${sender}:${clientId}`
+
+  async appendMessage(
+    conversationId: string,
+    senderId: string,
+    ciphertext: string,
+    opts: { ttl?: number | null; senderDevice?: string | null; clientId?: string | null } = {},
+  ): Promise<ChatMessageDTO & { duplicate?: boolean }> {
+    const ck = opts.clientId ? `${conversationId}:${senderId}:${opts.clientId}` : null;
+    const prior = ck ? this.byClientId.get(ck) : undefined;
+    if (prior) return { ...prior, duplicate: true };
     const seq = (this.seq.get(conversationId) ?? 0) + 1;
     this.seq.set(conversationId, seq);
     const now = Date.now();
@@ -250,6 +260,7 @@ export class MemoryChatRepo implements ChatRepo {
     const arr = this.msgs.get(conversationId) ?? [];
     arr.push(msg);
     this.msgs.set(conversationId, arr);
+    if (ck) this.byClientId.set(ck, msg);
     return msg;
   }
 
@@ -306,6 +317,16 @@ export class MemoryChatRepo implements ChatRepo {
     const keep = arr.filter((k) => deviceId && k.deviceId !== deviceId);
     this.kps.set(userId, keep);
     return arr.length - keep.length;
+  }
+
+  async countWelcomes(recipientId: string, senderId?: string): Promise<number> {
+    return this.welcomes.filter((w) => w.recipientId === recipientId && (!senderId || w.senderId === senderId)).length;
+  }
+
+  async expireWelcomes(before: Date): Promise<number> {
+    const n = this.welcomes.length;
+    this.welcomes = this.welcomes.filter((w) => w.createdAt >= before.getTime());
+    return n - this.welcomes.length;
   }
 
   async storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId: string | null = null): Promise<{ id: string }> {

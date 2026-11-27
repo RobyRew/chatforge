@@ -232,6 +232,18 @@ describe('DrizzleChatRepo on PGlite', () => {
     expect(await repo.approvedDeviceIds('u-eve')).toEqual([d1.id]);
   });
 
+  it('allocates seqs one at a time under concurrent appends, returns a resent client id once, and shares no emails', async () => {
+    const { id } = await repo.createGroup('u-ana', 'Busy', ['u-ben']);
+    const seqs = (await Promise.all(Array.from({ length: 8 }, (_, i) => repo.appendMessage(id, i % 2 ? 'u-ana' : 'u-ben', `c${i}`)))).map((m) => m.seq).sort((a, b) => a - b);
+    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    const first = await repo.appendMessage(id, 'u-ana', 'once', { clientId: 'k1' });
+    const again = await repo.appendMessage(id, 'u-ana', 'once', { clientId: 'k1' });
+    expect(again).toMatchObject({ seq: first.seq, duplicate: true });
+    expect((await repo.listMessages(id, { afterSeq: 0, limit: 100 })).filter((m) => m.ciphertext === 'once')).toHaveLength(1);
+    const peers = (await repo.listConversations('u-ben')).find((c) => c.id === id)!.peers;
+    expect(peers.every((p) => p.email === '')).toBe(true);
+  });
+
   it('keeps slow mode, the last-sent time and chat folders in SQL', async () => {
     const { id } = await repo.createGroup('u-cid', 'Slow', ['u-dee']);
     expect((await repo.groupMeta(id))!.slowModeSec).toBeNull();
