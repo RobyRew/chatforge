@@ -39,8 +39,8 @@ export const chatWorker = {
   bundleCount: (): Promise<{ count: number }> => call({ id: rid(), type: 'bundleCount' }),
   startDm: (conversationId: string, peerKeyPackage: string): Promise<{ welcome: string }> =>
     call({ id: rid(), type: 'startDm', conversationId, peerKeyPackage }),
-  join: (conversationId: string, welcome: string): Promise<{ joined: boolean }> =>
-    call({ id: rid(), type: 'join', conversationId, welcome }),
+  join: (conversationId: string, welcome: string, allowedUsers?: string[] | null): Promise<{ joined: boolean; reason?: 'exists' | 'mismatch' | 'no-bundle' }> =>
+    call({ id: rid(), type: 'join', conversationId, welcome, allowedUsers: allowedUsers ?? null }),
   hasGroup: (conversationId: string): Promise<{ has: boolean }> => call({ id: rid(), type: 'hasGroup', conversationId }),
   encrypt: (conversationId: string, payload: string): Promise<{ ciphertext: string }> =>
     call({ id: rid(), type: 'encrypt', conversationId, payload }),
@@ -53,8 +53,8 @@ export const chatWorker = {
     call({ id: rid(), type: 'addMember', conversationId, peerKeyPackage }),
   removeMember: (conversationId: string, peerId: string): Promise<{ commit: string | null }> =>
     call({ id: rid(), type: 'removeMember', conversationId, peerId }),
-  addMembers: (conversationId: string, keyPackages: string[]): Promise<{ welcome: string; commit: string }> =>
-    call({ id: rid(), type: 'addMembers', conversationId, keyPackages }),
+  addMembers: (conversationId: string, keyPackages: string[], expected?: string[]): Promise<{ welcome: string; commit: string }> =>
+    call({ id: rid(), type: 'addMembers', conversationId, keyPackages, ...(expected ? { expected } : {}) }),
   removeIdentities: (conversationId: string, identities: string[]): Promise<{ commit: string | null }> =>
     call({ id: rid(), type: 'removeIdentities', conversationId, identities }),
   memberIdentities: (conversationId: string): Promise<{ identities: string[] }> => call({ id: rid(), type: 'memberIdentities', conversationId }),

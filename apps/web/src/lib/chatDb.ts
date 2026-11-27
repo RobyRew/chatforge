@@ -248,6 +248,15 @@ export async function putDeviceRecord(d: StoredDevice | null): Promise<void> {
   if (d) await tx('meta', 'readwrite', (s) => s.put(d, 'device'));
   else await tx('meta', 'readwrite', (s) => s.delete('device'));
 }
+/**
+ * Drop MLS group state and KeyPackage private halves. Used when this browser becomes a new device: its old leaves were
+ * removed with the old device, and the new identity joins conversations afresh.
+ */
+export async function clearKeyMaterial(): Promise<void> {
+  await tx('groups', 'readwrite', (s) => s.clear());
+  await tx('bundles', 'readwrite', (s) => s.clear());
+}
+
 /** Whether this database already holds MLS group state (conversations from before linked devices, on first upgrade). */
 export async function hasGroupState(): Promise<boolean> {
   return (await tx<number>('groups', 'readonly', (s) => s.count())) > 0;

@@ -77,19 +77,33 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       return { welcome: toB64(invite.welcome) };
     }
     case 'join': {
+      // A Welcome never replaces a group this device is still in: that would let whoever sent it (another member, or
+      // the server) seat this device in a group of their own making for an existing conversation. A group that removed
+      // this device (it processed the removal) may be replaced: that is being added back.
+      const existing = await getGroup(req.conversationId);
+      if (existing !== undefined && (await m.groupMembers(existing)).some((x) => [identity, userId].includes(dec.decode(x.identity)))) {
+        return { joined: false, reason: 'exists' };
+      }
       const welcome = fromB64(req.welcome);
       // The Welcome was encrypted to one of our published KeyPackages — try each until one works.
       for (const b of await allBundles()) {
+        let groupState: Uint8Array;
         try {
-          const groupState = await m.joinGroup(welcome, { publicPackage: b.pub, privatePackage: b.priv });
-          await putGroup(req.conversationId, groupState);
-          if (b.id !== undefined) await deleteBundle(b.id);
-          return { joined: true };
+          groupState = await m.joinGroup(welcome, { publicPackage: b.pub, privatePackage: b.priv });
         } catch {
-          // wrong bundle — try the next
+          continue; // wrong bundle — try the next
         }
+        // Groups are created with the conversation id as their MLS group id; any other id is not this conversation.
+        if (dec.decode(m.groupId(groupState)) !== req.conversationId) return { joined: false, reason: 'mismatch' };
+        if (req.allowedUsers) {
+          const outsiders = (await m.groupMembers(groupState)).filter((x) => !req.allowedUsers!.includes(userOf(dec.decode(x.identity))));
+          if (outsiders.length) return { joined: false, reason: 'mismatch' };
+        }
+        await putGroup(req.conversationId, groupState);
+        if (b.id !== undefined) await deleteBundle(b.id);
+        return { joined: true };
       }
-      return { joined: false };
+      return { joined: false, reason: 'no-bundle' };
     }
     case 'hasGroup': {
       return { has: (await getGroup(req.conversationId)) !== undefined };
@@ -131,7 +145,17 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
     case 'addMembers': {
       const state = await getGroup(req.conversationId);
       if (!state) throw new Error('no group state for conversation');
-      const res = await m.addMembers(state, req.keyPackages.map(fromB64));
+      const kps = req.keyPackages.map(fromB64);
+      // Each KeyPackage must claim exactly the identity it was claimed for (`<user id>/<device id>`, or the bare user id
+      // for an account with no devices yet): the server hands them out and could otherwise slip in a leaf of its own.
+      if (req.expected) {
+        if (req.expected.length !== kps.length) throw new Error('key package count mismatch');
+        kps.forEach((kp, i) => {
+          const id = m.keyPackageIdentity(kp);
+          if (!id || dec.decode(id) !== req.expected![i]) throw new Error(`a key package does not belong to ${req.expected![i]}`);
+        });
+      }
+      const res = await m.addMembers(state, kps);
       await putGroup(req.conversationId, res.groupState);
       return { welcome: toB64(res.welcome), commit: toB64(res.commit) };
     }
@@ -198,8 +222,9 @@ async function handle(req: ChatWorkerRequest): Promise<unknown> {
       if (!state) throw new Error('no group state for conversation');
       const res = await m.decrypt(state, fromB64(req.ciphertext));
       await putGroup(req.conversationId, res.groupState);
-      if (res.type === 'application') return { kind: 'application', plaintext: dec.decode(res.plaintext) };
-      return { kind: 'handshake' };
+      const senderIdentity = res.senderIdentity ? dec.decode(res.senderIdentity) : undefined;
+      if (res.type === 'application') return { kind: 'application', plaintext: dec.decode(res.plaintext), ...(senderIdentity ? { senderIdentity } : {}) };
+      return { kind: 'handshake', ...(senderIdentity ? { senderIdentity } : {}) };
     }
   }
 }

@@ -11,6 +11,7 @@ import {
   getMessages,
   allScheduled,
   claimScheduled,
+  clearKeyMaterial,
   getDeviceRecord,
   hasGroupState,
   putDeviceRecord,
@@ -580,14 +581,37 @@ class ChatClient {
     } catch {
       return;
     }
+    let refreshed = false;
     for (const w of welcomes) {
       try {
-        const { joined } = await chatWorker.join(w.conversationId, w.welcome);
-        if (joined) await api.chat.ackWelcome(w.id);
+        let conv = this.convById(w.conversationId);
+        if (!conv && !refreshed) {
+          refreshed = true;
+          await this.refreshConversations().catch(() => undefined);
+          conv = this.convById(w.conversationId);
+        }
+        if (!conv) continue; // not on my list (yet): leave it pending
+        // Every leaf of the group it opens must belong to someone in the conversation. A story's viewers are kept from
+        // each other, so there the roster cannot be checked.
+        const allowed = conv.kind === 'story' ? null : [...conv.peers.map((p) => p.id), ...(this.me ? [this.me.id] : [])];
+        const { joined, reason } = await chatWorker.join(w.conversationId, w.welcome, allowed);
+        // A Welcome for a group I am still in is never useful: drop it. One that does not match the roster stays pending
+        // (a group can briefly hold the leaves of someone who left); the server caps how many can pile up.
+        if (joined || reason === 'exists') await api.chat.ackWelcome(w.id);
+        // eslint-disable-next-line no-console
+        if (reason === 'mismatch') console.warn('chat: refused a Welcome that does not match its conversation', w.conversationId);
       } catch {
         // leave the welcome pending for a later retry
       }
     }
+  }
+
+  /** Whether the authenticated MLS sender (`<user id>[/<device id>]`) is who the server says sent the message. */
+  private senderMatches(m: ChatMessageDTO, identity: string): boolean {
+    const [user, device] = identity.split('/');
+    if (user !== m.senderId) return false;
+    if (device && m.senderDevice && device !== m.senderDevice) return false;
+    return true;
   }
 
   private toUi(conversationId: string, m: StoredMessage): UiMessage {
@@ -753,6 +777,14 @@ class ChatClient {
     }
     try {
       const res = await chatWorker.decrypt(conversationId, m.ciphertext);
+      // The server labels who sent each message; MLS authenticates it. A message whose label does not match its
+      // authenticated sender is dropped (a server relabelling one member's message as another's).
+      if (res.senderIdentity && !this.senderMatches(m, res.senderIdentity)) {
+        // eslint-disable-next-line no-console
+        console.warn('chat: dropped a message whose sender does not match its encryption', conversationId, m.seq);
+        await setCursor(conversationId, m.seq);
+        return 'skipped';
+      }
       if (res.kind === 'application') {
         const note = await this.applyInbound(conversationId, m, res.plaintext);
         if (note) {
@@ -780,6 +812,17 @@ class ChatClient {
     const convNow = this.convById(conversationId);
     // Announcement mode: content from a plain member is dropped here too (the server only checks a client-set flag).
     if (isContent(payload) && convNow?.group?.onlyAdminsSend && roleOf(convNow, m.senderId, this.myId) === 'member') return null;
+    // Only a story's owner posts in it (the server refuses others; this holds if it did not).
+    if (isContent(payload) && convNow?.kind === 'story' && m.senderId !== convNow.createdBy) return null;
+    // Group notices only an admin can cause (and a timer change, which only admins may make in a group) are ignored
+    // from a plain member: anyone could otherwise forge "X made Y an admin".
+    const plainMember = convNow?.kind === 'group' && roleOf(convNow, m.senderId, this.myId) === 'member';
+    if (plainMember && payload.t === 'timer') return null;
+    if (plainMember && payload.t === 'event') {
+      const ev = payload.event;
+      const adminOnly = ['add', 'join', 'remove', 'promote', 'demote', 'owner', 'perm', 'slow'].includes(ev) || ((ev === 'title' || ev === 'info') && convNow?.group?.onlyAdminsEdit !== false);
+      if (adminOnly) return null;
+    }
     if (isContent(payload)) {
       const body: MessageBody = pickBody({
         text: payload.text,
@@ -951,6 +994,7 @@ class ChatClient {
     const { welcome, commit } = await chatWorker.addMembers(
       conversationId,
       claims.map((c) => c.keyPackage),
+      claims.map((c) => (c.deviceId ? `${c.userId}/${c.deviceId}` : c.userId)),
     );
     // The worker has already stored the new epoch. Existing members need the commit (the new devices get the state
     // from the Welcome instead), so it is queued before anything else can run: a message encrypted after it queues
@@ -1017,9 +1061,11 @@ class ChatClient {
         this.emit({ device: { id: rec.id, approved: mine.approved, ...(!mine.approved && rec.code ? { code: rec.code, codeExpiresAt: rec.codeExpiresAt ?? 0 } : {}) } });
         return { id: rec.id, approved: mine.approved };
       }
-      // Removed from another device (or never finished): this browser starts over as a new device.
+      // Removed from another device (or never finished): this browser starts over as a new device, and its old group
+      // state and KeyPackages belong to the old identity.
       setDeviceToken(null);
       await putDeviceRecord(null);
+      await clearKeyMaterial();
     }
     const res = await api.chat.registerDevice({ hasConversations: await hasGroupState().catch(() => false) });
     if (!res.secret) throw new Error('The server did not set this browser up as a device.');
@@ -1046,6 +1092,7 @@ class ChatClient {
         // a new MLS identity, so the worker takes it before making the new KeyPackages.
         setDeviceToken(null);
         await putDeviceRecord(null);
+        await clearKeyMaterial();
         const fresh = await this.ensureDevice();
         if (this.me) await chatWorker.init(this.me.id, fresh.id);
         const { published } = await chatWorker.generateKeyPackages(KEY_PACKAGE_TARGET);
@@ -1408,6 +1455,7 @@ class ChatClient {
     const { welcome } = await chatWorker.addMembers(
       conversationId,
       claims.map((c) => c.keyPackage),
+      claims.map((c) => (c.deviceId ? `${c.userId}/${c.deviceId}` : c.userId)),
     );
     for (const c of claims) await api.chat.relayWelcome(conversationId, c.userId, welcome, c.deviceId);
   }

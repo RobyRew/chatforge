@@ -39,6 +39,8 @@ import {
   type Proposal,
 } from 'ts-mls';
 import { defaultClientConfig } from 'ts-mls/clientConfig.js';
+import { decryptSenderData } from 'ts-mls/privateMessage.js';
+import { getCredentialFromLeafIndex } from 'ts-mls/ratchetTree.js';
 
 /** The ciphersuite chosen in ADR-0018: X25519 + AES-128-GCM + SHA-256 + Ed25519 (no extra deps). */
 export const MLS_CIPHERSUITE: CiphersuiteName = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
@@ -77,9 +79,13 @@ export interface EncryptResult {
 }
 
 /** Result of processing inbound ciphertext: either a decrypted app message or a handshake (epoch change). */
+/**
+ * `senderIdentity`: the credential identity of the leaf that sent it, whose signature key processMessage verified the
+ * message against (absent when the sender data could not be read, e.g. a message from a past epoch).
+ */
 export type DecryptResult =
-  | { type: 'application'; groupState: Uint8Array; plaintext: Uint8Array }
-  | { type: 'handshake'; groupState: Uint8Array };
+  | { type: 'application'; groupState: Uint8Array; plaintext: Uint8Array; senderIdentity?: Uint8Array }
+  | { type: 'handshake'; groupState: Uint8Array; senderIdentity?: Uint8Array };
 
 /**
  * The swappable E2E seam. All inputs/outputs are bytes; implementations hold no per-group state.
@@ -126,6 +132,10 @@ export interface MlsProvider {
    * which must not advance the message ratchet.
    */
   exportSecret(groupState: Uint8Array, label: string, length: number): Promise<{ secret: Uint8Array; epoch: number }>;
+  /** The credential identity a KeyPackage claims (null for a non-basic credential). */
+  keyPackageIdentity(keyPackage: Uint8Array): Uint8Array | null;
+  /** The MLS group id of a group state. */
+  groupId(groupState: Uint8Array): Uint8Array;
 }
 
 /** One member of a group, as recorded in the ratchet tree's leaf node. */
@@ -333,12 +343,26 @@ class TsMlsProvider implements MlsProvider {
     if (msg.wireformat !== 'mls_private_message' && msg.wireformat !== 'mls_public_message') {
       throw new Error(`unexpected wireformat ${msg.wireformat}`);
     }
+    // Who sent it: the sender data names a leaf, and processMessage below verifies the signature with that leaf's key,
+    // so its credential identity is the authenticated sender (the server's attribution is only a label).
+    let senderIdentity: Uint8Array | undefined;
+    if (msg.wireformat === 'mls_private_message') {
+      const sd = await decryptSenderData(msg.privateMessage, state.keySchedule.senderDataSecret, this.impl).catch(() => undefined);
+      if (sd) {
+        try {
+          const cred = getCredentialFromLeafIndex(state.ratchetTree, sd.leafIndex as Parameters<typeof getCredentialFromLeafIndex>[1]);
+          if (cred.credentialType === 'basic') senderIdentity = cred.identity;
+        } catch {
+          senderIdentity = undefined;
+        }
+      }
+    }
     const result = await processMessage(msg, state, emptyPskIndex, acceptAll, this.impl);
     result.consumed.forEach(zeroOutUint8Array);
     if (result.kind === 'applicationMessage') {
-      return { type: 'application', groupState: serializeState(result.newState), plaintext: result.message };
+      return { type: 'application', groupState: serializeState(result.newState), plaintext: result.message, ...(senderIdentity ? { senderIdentity } : {}) };
     }
-    return { type: 'handshake', groupState: serializeState(result.newState) };
+    return { type: 'handshake', groupState: serializeState(result.newState), ...(senderIdentity ? { senderIdentity } : {}) };
   }
 
   async removeMember(groupState: Uint8Array, leafIndex: number): Promise<RemoveResult> {
@@ -347,6 +371,15 @@ class TsMlsProvider implements MlsProvider {
     const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: [proposal], ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     return { groupState: serializeState(res.newState), commit: encodeMlsMessage(res.commit) };
+  }
+
+  keyPackageIdentity(keyPackage: Uint8Array): Uint8Array | null {
+    const cred = decodeKeyPackage(keyPackage).leafNode.credential;
+    return cred.credentialType === 'basic' ? cred.identity : null;
+  }
+
+  groupId(groupState: Uint8Array): Uint8Array {
+    return deserializeState(groupState).groupContext.groupId;
   }
 
   async exportSecret(groupState: Uint8Array, label: string, length: number): Promise<{ secret: Uint8Array; epoch: number }> {

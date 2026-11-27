@@ -8,7 +8,11 @@ export type ChatWorkerRequest =
   | { id: string; type: 'generateKeyPackages'; count: number }
   | { id: string; type: 'bundleCount' }
   | { id: string; type: 'startDm'; conversationId: string; peerKeyPackage: string }
-  | { id: string; type: 'join'; conversationId: string; welcome: string }
+  /**
+   * Join from a Welcome. Refused when this conversation already has group state, when the Welcome's group id is not the
+   * conversation id, or (with `allowedUsers`) when any leaf belongs to someone outside that list.
+   */
+  | { id: string; type: 'join'; conversationId: string; welcome: string; allowedUsers?: string[] | null }
   | { id: string; type: 'hasGroup'; conversationId: string }
   | { id: string; type: 'encrypt'; conversationId: string; payload: string }
   | { id: string; type: 'decrypt'; conversationId: string; ciphertext: string }
@@ -17,7 +21,7 @@ export type ChatWorkerRequest =
   | { id: string; type: 'addMember'; conversationId: string; peerKeyPackage: string }
   | { id: string; type: 'removeMember'; conversationId: string; peerId: string }
   /** Add several leaves (every device of a person) in one commit; one Welcome for all of them. */
-  | { id: string; type: 'addMembers'; conversationId: string; keyPackages: string[] }
+  | { id: string; type: 'addMembers'; conversationId: string; keyPackages: string[]; expected?: string[] }
   /** Remove the leaves with these exact identities (a removed device) in one commit. */
   | { id: string; type: 'removeIdentities'; conversationId: string; identities: string[] }
   /** The MLS identities in the group (`<user id>` or `<user id>/<device id>`). */
@@ -27,7 +31,8 @@ export type ChatWorkerRequest =
 
 // The worker treats the payload as an opaque string; the structured `ChatPayload` (replies,
 // reactions, attachments) is built/parsed on the main thread (see lib/chatPayload.ts).
-export type DecryptResult = { kind: 'application'; plaintext: string } | { kind: 'handshake' };
+/** `senderIdentity`: the MLS identity of the leaf that sent it (authenticated), when it could be read. */
+export type DecryptResult = { kind: 'application'; plaintext: string; senderIdentity?: string } | { kind: 'handshake'; senderIdentity?: string };
 
 export type ChatWorkerResponse =
   | { id: string; ok: true; result: unknown }

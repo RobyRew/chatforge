@@ -156,6 +156,8 @@ describe('linked devices: several leaves per person (ADR-0045)', () => {
     let bob2 = await mls.joinGroup(add.welcome, bPhone);
     expect((await mls.groupMembers(laptop)).map((m) => dec(m.identity)).sort()).toEqual(['alice/laptop', 'alice/phone', 'bob/laptop', 'bob/phone']);
 
+    expect(dec(mls.keyPackageIdentity(bPhone.publicPackage)!)).toBe('bob/phone');
+    expect(dec(mls.groupId(laptop))).toBe('dm-devices');
     const out = await mls.encrypt(laptop, enc('from my laptop'));
     laptop = out.groupState;
     for (const [name, state] of [
@@ -166,6 +168,8 @@ describe('linked devices: several leaves per person (ADR-0045)', () => {
       const r = await mls.decrypt(state, out.ciphertext);
       if (r.type !== 'application') throw new Error(`${name}: expected an application message`);
       expect(dec(r.plaintext)).toBe('from my laptop');
+      // The authenticated sender: the leaf whose signature verified, whatever a server labels the message.
+      expect(dec(r.senderIdentity!)).toBe('alice/laptop');
       if (name === 'phone') phone = r.groupState;
       else if (name === 'bob1') bob1 = r.groupState;
       else bob2 = r.groupState;
