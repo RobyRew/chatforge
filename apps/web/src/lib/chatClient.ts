@@ -10,7 +10,6 @@ import {
   getCursor,
   getMessages,
   allScheduled,
-  claimScheduled,
   clearKeyMaterial,
   getDeviceRecord,
   hasGroupState,
@@ -122,6 +121,8 @@ export interface ChatState {
   device: { id: string; approved: boolean; code?: string; codeExpiresAt?: number } | null;
   /** Bumped when my device list changes, so Settings refetches it. */
   devicesVersion: number;
+  /** Chat is running in another tab of this browser for this account; this tab stays idle until "Use here". */
+  otherTab: boolean;
 }
 
 /** A member's role in a group (owner, admin, member); `member` for DMs and anyone unknown. */
@@ -371,7 +372,10 @@ class ChatClient {
     storySettings: { ...DEFAULT_STORY_SETTINGS },
     device: null,
     devicesVersion: 0,
+    otherTab: false,
   };
+  /** Held while this tab is the one running chat for the account (navigator.locks). */
+  private tabLockHeld = false;
   private scheduleTimer: ReturnType<typeof setTimeout> | null = null;
   private scheduledWatch = false;
   private outdatedOff: (() => void) | null = null;
@@ -407,6 +411,13 @@ class ChatClient {
     if (this.started) return;
     this.started = true;
     this.me = me;
+    // One tab per account runs chat: two tabs would share one stored MLS state (and could reuse a ratchet key) and
+    // both replay the outbox. A second tab waits until the user moves chat to it.
+    if (!(await this.acquireTabLock(me.id, false))) {
+      this.started = false;
+      this.emit({ ready: true, otherTab: true });
+      return;
+    }
     setChatDbUser(me.id);
     try {
       const conversations = await api.chat.listConversations();
@@ -786,10 +797,17 @@ class ChatClient {
         return 'skipped';
       }
       if (res.kind === 'application') {
-        const note = await this.applyInbound(conversationId, m, res.plaintext);
-        if (note) {
-          if (latest) latest.value = note;
-          else notify(note.title, note.body, note.silent);
+        // It decrypted (the ratchet moved on): a failure while applying it must not be retried as a decrypt failure,
+        // which can never succeed again.
+        try {
+          const note = await this.applyInbound(conversationId, m, res.plaintext);
+          if (note) {
+            if (latest) latest.value = note;
+            else notify(note.title, note.body, note.silent);
+          }
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('chat: could not apply a decrypted message', conversationId, m.seq, err);
         }
       }
       await setCursor(conversationId, m.seq);
@@ -1000,6 +1018,7 @@ class ChatClient {
     // from the Welcome instead), so it is queued before anything else can run: a message encrypted after it queues
     // behind it, and it reaches the existing members even if relaying a Welcome fails below.
     if (opts.commit) this.sendCommit(conversationId, commit).catch(() => undefined); // nobody waits on an add commit
+    const failed: Array<{ identity: string; error: string }> = [];
     for (const c of claims) {
       for (let attempt = 1; ; attempt++) {
         try {
@@ -1007,11 +1026,22 @@ class ChatClient {
           break;
         } catch (e) {
           if (attempt === 3) {
-            throw new Error(`The invitation couldn't be delivered (${e instanceof Error ? e.message : String(e)}). Remove them from the group and add them again.`);
+            failed.push({ identity: c.deviceId ? `${c.userId}/${c.deviceId}` : c.userId, error: e instanceof Error ? e.message : String(e) });
+            break;
           }
           await new Promise((r) => setTimeout(r, attempt * 1500));
         }
       }
+    }
+    if (failed.length) {
+      // Their leaves are in the group but they never got the Welcome: take the leaves out again, so the group holds no
+      // leaf nobody uses (and they can be added afresh).
+      const { commit: undo } = await chatWorker.removeIdentities(
+        conversationId,
+        failed.map((f) => f.identity),
+      );
+      if (undo) this.sendCommit(conversationId, undo).catch(() => undefined);
+      throw new Error(`The invitation couldn't be delivered (${failed[0]!.error}). Try adding them again.`);
     }
     return claims.length;
   }
@@ -1048,6 +1078,48 @@ class ChatClient {
     if (p.slowModeSec !== undefined) await this.groupEvent(conversationId, 'slow', undefined, String(p.slowModeSec ?? 0));
   }
 
+  // ── one active tab ──
+
+  private acquireTabLock(userId: string, steal: boolean): Promise<boolean> {
+    if (this.tabLockHeld) return Promise.resolve(true);
+    const locks = (navigator as Navigator & { locks?: LockManager }).locks;
+    if (!locks?.request) return Promise.resolve(true); // no Web Locks: behave as before
+    return new Promise<boolean>((resolve) => {
+      locks
+        .request(`chatforge-chat:${userId}`, steal ? { steal: true } : { ifAvailable: true }, (lock) => {
+          if (!lock) {
+            resolve(false);
+            return undefined;
+          }
+          this.tabLockHeld = true;
+          resolve(true);
+          return new Promise<void>(() => undefined); // held for the life of this tab
+        })
+        .catch(() => {
+          // Another tab took chat over ("Use here" there): this one stops.
+          this.tabLockHeld = false;
+          this.stopForOtherTab();
+        });
+    });
+  }
+
+  private stopForOtherTab(): void {
+    this.stopped = true;
+    if (this.wsTimer) clearTimeout(this.wsTimer);
+    const ws = this.ws;
+    this.ws = null;
+    ws?.close();
+    chatWorker.terminate();
+    this.emit({ otherTab: true });
+  }
+
+  /** Move chat to this tab: the other tab stops, this one starts. */
+  async useHere(): Promise<void> {
+    if (!this.me) return;
+    await this.acquireTabLock(this.me.id, true);
+    location.reload();
+  }
+
   // ── linked devices ──
 
   /** This browser's device for the account: the stored one if the server still knows it, else a newly registered one. */
@@ -1080,7 +1152,9 @@ class ChatClient {
     for (;;) {
       if (this.stopped) throw new Error('stopped');
       await new Promise((r) => setTimeout(r, 3000));
-      const mine = (await api.chat.listDevices().catch(() => [])).find((d) => d.current);
+      const list = await api.chat.listDevices().catch(() => null);
+      if (!list) continue; // offline or the server is unreachable: not the same as being removed
+      const mine = list.find((d) => d.current);
       if (mine?.approved) {
         const rec = await getDeviceRecord().catch(() => null);
         if (rec) await putDeviceRecord({ id: rec.id, secret: rec.secret });
@@ -1119,9 +1193,15 @@ class ChatClient {
       if (!(await chatWorker.hasGroup(c.id).catch(() => ({ has: false }))).has) continue;
       const ids = new Set((await chatWorker.memberIdentities(c.id)).identities);
       const missing = approved.filter((d) => d.id !== current.id && !ids.has(`${me.id}/${d.id}`) && !(d.legacy && ids.has(me.id)));
-      const gone = [...ids].filter(
-        (id) => (id.startsWith(`${me.id}/`) && id !== `${me.id}/${current.id}` && !approved.some((d) => id === `${me.id}/${d.id}`)) || (id === me.id && !legacyApproved && !iAmLegacy),
-      );
+      // Removals are committed by one device only, my oldest approved one, or every online device of mine would commit
+      // the same removal at the same epoch and split the group. (A removed device can no longer connect or fetch
+      // anything meanwhile.)
+      const removalLeader = approved[0]?.id === current.id;
+      const gone = !removalLeader
+        ? []
+        : [...ids].filter(
+            (id) => (id.startsWith(`${me.id}/`) && id !== `${me.id}/${current.id}` && !approved.some((d) => id === `${me.id}/${d.id}`)) || (id === me.id && !legacyApproved && !iAmLegacy),
+          );
       if (!missing.length && !gone.length) continue;
       // eslint-disable-next-line no-console
       console.info('chat: devices in step', c.id, { missing: missing.map((d) => d.id), gone });
@@ -1288,9 +1368,10 @@ class ChatClient {
     const now = Date.now();
     for (const s of await allScheduled().catch(() => [] as StoredScheduled[])) {
       if (s.at > now) continue;
-      const claimed = await claimScheduled(s.id).catch(() => null);
-      if (!claimed || !this.state.conversations.some((c) => c.id === claimed.conversationId)) continue;
-      await this.sendMessage(claimed.conversationId, claimed.text, claimed.replyTo, { silent: !!claimed.silent });
+      // Queued (in the persistent outbox) before its row goes, so a reload in between cannot lose it. Only this tab
+      // runs chat, so nothing else sends it meanwhile.
+      if (this.state.conversations.some((c) => c.id === s.conversationId)) await this.sendMessage(s.conversationId, s.text, s.replyTo, { silent: !!s.silent });
+      await deleteScheduled(s.id).catch(() => undefined);
     }
     await this.loadScheduled();
   }
@@ -1318,8 +1399,11 @@ class ChatClient {
 
   /** Send a scheduled message now instead. */
   async sendScheduledNow(id: string): Promise<void> {
-    const s = await claimScheduled(id);
-    if (s) await this.sendMessage(s.conversationId, s.text, s.replyTo, { silent: !!s.silent });
+    const s = (await allScheduled()).find((x) => x.id === id);
+    if (s) {
+      await this.sendMessage(s.conversationId, s.text, s.replyTo, { silent: !!s.silent });
+      await deleteScheduled(id);
+    }
     await this.loadScheduled();
   }
 
@@ -2202,7 +2286,15 @@ class ChatClient {
       // Resends whose check failed (the history request errored) count as well, at twice the limit, so a
       // check that keeps failing cannot keep one frame at the head of the queue forever.
       if ((checked && entry.attempts >= limit) || entry.attempts >= limit * 2) void this.giveUp(entry);
-      else this.pump();
+      else {
+        // A commit is retried without limit, so it backs off: its conversation waits, every other chat keeps sending.
+        if (entry.kind === 'commit' && entry.attempts >= 2) {
+          entry.holdUntil = Date.now() + Math.min(60_000, 1000 * 2 ** Math.min(entry.attempts, 6));
+          void putOutbox(entry).catch(() => undefined);
+          this.scheduleHold();
+        }
+        this.pump();
+      }
     });
   }
 

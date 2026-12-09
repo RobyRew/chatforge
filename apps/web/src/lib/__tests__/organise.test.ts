@@ -42,6 +42,7 @@ const state = (conversations: ConversationSummary[], messages: Record<string, Ui
   storySettings: { audience: 'contacts', list: [] },
   device: null,
   devicesVersion: 0,
+  otherTab: false,
 });
 const folder = (extra: Partial<ChatFolder>): ChatFolder => ({ id: 'f', name: 'F', include: [], exclude: [], ...extra });
 
