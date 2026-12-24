@@ -1,4 +1,5 @@
-import { useState, type ReactNode } from 'react';
+import { Link, useRouterState } from '@tanstack/react-router';
+import type { ReactNode } from 'react';
 import { signIn } from '../../lib/authClient';
 import { useMe } from '../../lib/useMe';
 import { Loading, Notice, PageHead } from '../../ui/controls';
@@ -6,13 +7,12 @@ import { Icon } from '../../ui/Icon';
 import { SETTINGS_SECTIONS } from './registry';
 
 /**
- * Settings hub. Sections come from the registry, so adding one is a single entry there — the nav,
- * the heading and the routing all follow. Wide screens list the sections beside the cards; narrow ones
- * show them as a scrolling row of pills.
+ * Settings. Sections come from the registry, so adding one is a single entry there: the list, the heading and the
+ * address follow. The open section is the page's hash (`/settings#privacy`), so it can be linked and Back works.
  */
 export function SettingsPage(): ReactNode {
   const { me, loading, refresh } = useMe();
-  const [activeId, setActiveId] = useState(SETTINGS_SECTIONS[0]!.id);
+  const activeId = useRouterState({ select: (s) => s.location.hash });
 
   if (loading) {
     return (
@@ -41,21 +41,23 @@ export function SettingsPage(): ReactNode {
 
   return (
     <div className="cf-page">
-      <PageHead eyebrow="Settings" icon="sliders" title={active.label} lead={active.description} />
+      <PageHead title="Settings" />
 
       <div className="cf-settings">
         <nav aria-label="Settings sections" className="cf-settings__nav">
           {SETTINGS_SECTIONS.map((s) => (
-            <button key={s.id} type="button" onClick={() => setActiveId(s.id)} aria-current={s.id === active.id ? 'page' : undefined} className="cf-settings__link">
-              <span className="cf-tile cf-tile--sm" aria-hidden="true">
-                <Icon name={s.icon} size={15} />
-              </span>
+            <Link key={s.id} to="/settings" hash={s.id} hashScrollIntoView={false} activeOptions={{ includeHash: true }} resetScroll={false} aria-current={s.id === active.id ? 'page' : undefined} className="cf-settings__link">
+              <Icon name={s.icon} size={18} />
               {s.label}
-            </button>
+            </Link>
           ))}
         </nav>
 
         <div className="cf-settings__cards">
+          <header className="cf-settings__head">
+            <h2>{active.label}</h2>
+            <p>{active.description}</p>
+          </header>
           {active.Cards.map((Card, i) => (
             <Card key={`${active.id}-${i}`} me={me} onSaved={refresh} />
           ))}

@@ -1,23 +1,23 @@
 import type { ChatFolder, ConversationSummary } from '@chatforge/types';
 import { useMemo, useState, type ReactNode } from 'react';
-import { excerpt, inFolder, isMuted, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { excerpt, inFolder, isLoaded, isMuted, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import { fold, searchMessages, type SearchHit } from '../../lib/chatSearch';
-import { contactLabel, useContacts } from '../../lib/contacts';
-import { conversationLabel, peerLabel } from '../../lib/displayPref';
+import { useContacts } from '../../lib/contacts';
 import { plainText } from '../../lib/markdown';
 import { noticeText } from '../../lib/notices';
 import { Icon } from '../../ui/Icon';
-import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
 import { conversationEntries } from './ChatActions';
 import { ContextMenu, useLongPress } from './ContextMenu';
+import { ConversationMark } from './ConversationMark';
 import { FolderPickSheet } from './Folders';
 import { ListeningLine, PlayingBars } from './ListeningTo';
+import { conversationName, peerOf } from './names';
 
 /** "14:05" today, the weekday within a week, otherwise the date. */
 export function shortTime(ts: number): string {
   const d = new Date(ts);
   const now = new Date();
-  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (d.toDateString() === now.toDateString()) return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   if (now.getTime() - d.getTime() < 6 * 86_400_000) return d.toLocaleDateString([], { weekday: 'short' });
   return d.toLocaleDateString([], { day: 'numeric', month: 'short', ...(d.getFullYear() === now.getFullYear() ? {} : { year: '2-digit' }) });
 }
@@ -62,6 +62,11 @@ export function badgeCount(state: ChatState, c: ConversationSummary): number {
   return n || (c.settings?.markedUnread ? 1 : 0);
 }
 
+/** Unread across the list, for the tab title and the rail: muted and archived chats and requests are left out. */
+export function totalUnread(state: ChatState): number {
+  return state.conversations.reduce((n, c) => (isMuted(c) || c.settings?.archived || c.settings?.accepted === false ? n : n + badgeCount(state, c)), 0);
+}
+
 export function ConversationList({
   state,
   activeId,
@@ -90,12 +95,7 @@ export function ConversationList({
   const [foldersFor, setFoldersFor] = useState<string | null>(null);
   const folder = filter.startsWith('f:') ? state.folders.find((f) => f.id === filter.slice(2)) : undefined;
 
-  const labelOf = (c: ConversationSummary): { label: string; peer: ConversationSummary['peers'][number] | undefined } => {
-    const base = c.peers[0];
-    const peer = base ? { ...base, ...state.profiles[base.id] } : undefined;
-    const label = c.kind !== 'group' && peer ? contactLabel(peer, contacts) : conversationLabel({ ...c, peers: peer ? [peer] : c.peers });
-    return { label, peer };
-  };
+  const labelOf = (c: ConversationSummary): string => conversationName(state, c, contacts);
 
   const q = fold(query.trim());
   const archived = sorted.filter(isArchived);
@@ -110,7 +110,7 @@ export function ConversationList({
           ? sorted.filter((c) => inFolder(state, folder, c, contactIds))
           : sorted.filter((c) => !isArchived(c) && !isRequest(c));
   const rows = pool.filter((c) => {
-    if (q) return fold(labelOf(c).label).includes(q);
+    if (q) return fold(labelOf(c)).includes(q);
     if (view !== 'main' || folder) return true;
     if (filter === 'unread') return badgeCount(state, c) > 0;
     if (filter === 'groups') return c.kind === 'group';
@@ -142,18 +142,14 @@ export function ConversationList({
       )}
       {!q && view === 'main' && requests.length > 0 && (
         <button type="button" className="cf-listentry" onClick={() => onView('requests')}>
-          <span className="cf-tile" aria-hidden="true">
-            <Icon name="userPlus" size={17} />
-          </span>
+          <Icon name="userPlus" size={18} />
           <span>Message requests</span>
           <span className="cf-badge">{requests.length}</span>
         </button>
       )}
       {!q && view === 'main' && archived.length > 0 && filter === 'all' && (
         <button type="button" className="cf-listentry" onClick={() => onView('archived')}>
-          <span className="cf-tile" aria-hidden="true">
-            <Icon name="archive" size={17} />
-          </span>
+          <Icon name="archive" size={18} />
           <span>Archived</span>
           <span className="cf-listentry__count">
             {archived.reduce((n, c) => n + badgeCount(state, c), 0) || archived.length}
@@ -169,8 +165,7 @@ export function ConversationList({
             c={c}
             state={state}
             active={c.id === activeId}
-            label={labelOf(c).label}
-            peer={labelOf(c).peer}
+            label={labelOf(c)}
             onSelect={onSelect}
             onMenu={(x, y) => setMenu({ id: c.id, x, y })}
           />
@@ -190,7 +185,7 @@ export function ConversationList({
                     <button type="button" className="cf-row cf-row--hit" onClick={() => onOpenHit(h)}>
                       <span className="cf-row__main">
                         <span className="cf-row__top">
-                          <span className="cf-row__title">{labelOf(c).label}</span>
+                          <span className="cf-row__title">{labelOf(c)}</span>
                           <span className="cf-row__time">{shortTime(h.ts)}</span>
                         </span>
                         <span className="cf-row__sub">
@@ -225,12 +220,12 @@ export function ConversationList({
   );
 }
 
-function Row({
+/** One conversation. Without `onMenu` (the overview) it has no actions of its own. */
+export function Row({
   c,
   state,
   active,
   label,
-  peer,
   onSelect,
   onMenu,
 }: {
@@ -238,13 +233,12 @@ function Row({
   state: ChatState;
   active: boolean;
   label: string;
-  peer: ConversationSummary['peers'][number] | undefined;
   onSelect: (id: string) => void;
-  onMenu: (x: number, y: number) => void;
+  onMenu?: (x: number, y: number) => void;
 }): ReactNode {
-  const press = useLongPress(onMenu);
+  const press = useLongPress(onMenu ?? (() => undefined));
   const isGroup = c.kind === 'group';
-  const kind = peer && !isGroup ? presenceKind(state.presence[peer.id]) : 'offline';
+  const peer = peerOf(state, c);
   const last = lastShown(state, c.id);
   const typists = typingUsers(state, c.id);
   const song = peer && !isGroup && c.kind !== 'self' ? state.listening[peer.id] : undefined;
@@ -259,22 +253,13 @@ function Row({
     <li className="cf-rowwrap">
       <button
         type="button"
-        {...press}
+        {...(onMenu ? press : {})}
         onClick={() => onSelect(c.id)}
         className={`cf-row${active ? ' is-active' : ''}${unread ? ' is-unread' : ''}${muted ? ' is-muted' : ''}`}
         aria-current={active ? 'true' : undefined}
       >
         <span className="cf-row__avatar">
-          {c.kind === 'self' ? (
-            <SavedMark size={40} />
-          ) : isGroup ? (
-            <GroupMark size={40} image={c.group?.image} channel={c.group?.broadcast} />
-          ) : (
-            <>
-              <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={40} />
-              <PresenceDot kind={kind} />
-            </>
-          )}
+          <ConversationMark c={c} state={state} size={44} />
         </span>
         <span className="cf-row__main">
           <span className="cf-row__top">
@@ -308,11 +293,11 @@ function Row({
                 ) : last ? (
                   preview(last)
                 ) : (
-                  (status ?? (song ? <ListeningLine song={song} /> : 'No messages yet'))
+                  (status ?? (song ? <ListeningLine song={song} /> : isLoaded(state, c.id) ? 'No messages yet' : <span className="cf-row__wait" aria-label="Loading" />))
                 )))
               )}
             </span>
-            {c.settings?.pinned && !unread && <Icon name="pin" size={13} className="cf-row__pin" />}
+            {c.settings?.pinned && !unread && <Icon name="tack" size={13} className="cf-row__pin" />}
             {unread > 0 && (
               <span className={`cf-badge${muted ? ' is-muted' : ''}`} aria-label={`${unread} unread`}>
                 {c.settings?.markedUnread && !unreadCount(state, c.id) ? '' : unread > 99 ? '99+' : unread}
@@ -321,17 +306,19 @@ function Row({
           </span>
         </span>
       </button>
-      <button
-        type="button"
-        className="cf-row__more"
-        aria-label={`Actions for ${label}`}
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          onMenu(r.left - 200, r.bottom + 4);
-        }}
-      >
-        <Icon name="more" size={16} />
-      </button>
+      {onMenu && (
+        <button
+          type="button"
+          className="cf-row__more"
+          aria-label={`Actions for ${label}`}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            onMenu(r.left - 200, r.bottom + 4);
+          }}
+        >
+          <Icon name="more" size={16} />
+        </button>
+      )}
     </li>
   );
 }

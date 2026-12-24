@@ -1,23 +1,25 @@
 import type { ConversationSummary } from '@chatforge/types';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { canManageGroup, canSend, chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
+import { canManageGroup, canSend, chatClient, EDIT_WINDOW_MS, excerpt, firstUnreadSeq, isLoaded, isMuted, ttlLabel, typingUsers, unreadCount, type ChatState, type UiMessage } from '../../lib/chatClient';
 import type { ReplyRef } from '../../lib/chatPayload';
 import { isPlayableVideo, isRenderableImage } from '../../lib/attachments';
 import { callManager } from '../../lib/calls';
 import { searchMessages } from '../../lib/chatSearch';
 import { contactLabel, contactsStore, handleFor, useContacts } from '../../lib/contacts';
+import { readLayout, writeLayout } from '../../lib/appearance';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
-import { loadVerification, type VerificationStatus } from '../../lib/keyVerification';
+import { loadVerification, type VerificationState } from '../../lib/keyVerification';
 import { Banner, IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
-import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
+import { Avatar, presenceKind } from './Avatar';
 import { Bubble, ServiceRow, type Receipt } from './Bubble';
 import { conversationEntries, ReportSheet, TimerSheet } from './ChatActions';
 import { Composer, type MentionCandidate } from './Composer';
 import { ContextMenu } from './ContextMenu';
 import { Menu, Sheet } from '../../ui/Sheet';
-import { ConversationInfo } from './ConversationInfo';
+import { ConversationInfo, type InfoRow } from './ConversationInfo';
+import { ConversationMark } from './ConversationMark';
 import { ExportSheet } from './ExportSheet';
 import { FolderPickSheet } from './Folders';
 import { EmojiPicker } from './EmojiPicker';
@@ -30,6 +32,7 @@ import type { MentionInfo } from './MessageText';
 import { PinnedBar } from './PinnedBar';
 import { replyThreads, RepliesSheet } from './Replies';
 import { ScheduledSheet, whenLabel } from './Schedule';
+import { Seal } from './Seal';
 import { VerifyKeys } from './VerifyKeys';
 
 const QUICK_EMOJI = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
@@ -39,6 +42,8 @@ const GROUP_WINDOW_MS = 5 * 60_000;
 const WINDOW = 150;
 /** Within this distance of the bottom, the view counts as "at the bottom" and follows new messages. */
 const NEAR_BOTTOM_PX = 120;
+/** From this width the conversation pane has room for the info panel beside the messages. */
+const DOCK_FROM_PX = 860;
 
 /**
  * Scroll the thread so `el` sits in its middle. Element.scrollIntoView would also scroll every scrollable ancestor,
@@ -52,7 +57,8 @@ function centerIn(container: HTMLElement, el: HTMLElement, smooth: boolean): voi
 type Row =
   | { type: 'day'; key: string; label: string }
   | { type: 'unread'; key: string; count: number }
-  | { type: 'msg'; key: string; m: UiMessage; cont: boolean };
+  /** `cont`: continues the group above it; `last`: the group ends here (its corner and, in groups, the picture). */
+  | { type: 'msg'; key: string; m: UiMessage; cont: boolean; last: boolean };
 
 function dayLabel(d: Date): string {
   const now = new Date();
@@ -62,7 +68,7 @@ function dayLabel(d: Date): string {
   return d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', ...(d.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' }) });
 }
 
-/** Day separators, the "New messages" divider, plus a `cont` flag for messages that continue the previous one's group. */
+/** Day separators, the "New messages" divider, and where each sender's group of messages starts and ends. */
 function toRows(messages: UiMessage[], unreadFrom: number | null, unread: number): Row[] {
   const rows: Row[] = [];
   let day = '';
@@ -79,7 +85,9 @@ function toRows(messages: UiMessage[], unreadFrom: number | null, unread: number
       prev = undefined;
     }
     const cont = !!prev && !prev.service && !m.service && prev.senderId === m.senderId && m.ts - prev.ts < GROUP_WINDOW_MS && !prev.deleted && !m.deleted;
-    rows.push({ type: 'msg', key: m.id, m, cont });
+    const above = rows.at(-1);
+    if (cont && above?.type === 'msg') above.last = false;
+    rows.push({ type: 'msg', key: m.id, m, cont, last: true });
     prev = m;
   }
   return rows;
@@ -122,6 +130,18 @@ export function Thread({
   const lastCount = useRef(0);
   const [menu, setMenu] = useState<{ seq: number; x: number; y: number } | null>(null);
   const [reactPicker, setReactPicker] = useState<{ seq: number; x: number; y: number } | null>(null);
+  /** The six usual reactions, opened from the button beside a message. */
+  const [quick, setQuick] = useState<{ seq: number; x: number; y: number } | null>(null);
+  const react = (seq: number, emoji: string): void => {
+    void chatClient.sendReaction(convId, seq, emoji);
+    setMenu(null);
+    setQuick(null);
+  };
+  const moreReactions = (at: { seq: number; x: number; y: number }): void => {
+    setReactPicker(at);
+    setMenu(null);
+    setQuick(null);
+  };
   const [replyTo, setReplyTo] = useState<ReplyRef | null>(null);
   const [editing, setEditing] = useState<{ seq: number; text: string } | null>(null);
   const [forwarding, setForwarding] = useState<string[] | null>(null);
@@ -131,7 +151,9 @@ export function Thread({
   const scheduledHere = state.scheduled.filter((s) => s.conversationId === convId);
   const [dragging, setDragging] = useState(false);
   const [verifying, setVerifying] = useState(false);
-  const [verifyStatus, setVerifyStatus] = useState<VerificationStatus>('unverified');
+  /** Null until the number is worked out: "not compared" is an answer, and it must not show before there is one. */
+  const [verification, setVerification] = useState<VerificationState | null>(null);
+  const verifyStatus = verification?.status;
   const [showGroup, setShowGroup] = useState(false);
   const [savingContact, setSavingContact] = useState(false);
   const [limit, setLimit] = useState(WINDOW);
@@ -142,7 +164,11 @@ export function Thread({
   const [hitIndex, setHitIndex] = useState(0);
   const [toast, setToast] = useState<string | null>(null);
   const [viewer, setViewer] = useState<{ index: number; once?: number } | null>(null);
-  const [infoOpen, setInfoOpen] = useState(false);
+  /** The info panel: docked beside the messages where there is room (remembered on this device), else a sheet. */
+  const [roomy, setRoomy] = useState(false);
+  const [docked, setDocked] = useState<boolean>(() => readLayout<boolean>('info', false));
+  const [infoSheet, setInfoSheet] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [moreOpen, setMoreOpen] = useState(false);
   const [timerOpen, setTimerOpen] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
@@ -150,8 +176,13 @@ export function Thread({
   const [exporting, setExporting] = useState(false);
   const moreBtn = useRef<HTMLButtonElement>(null);
   // Where the "New messages" divider sits: fixed when the conversation opens, so it does not move while reading.
-  const [unreadFrom, setUnreadFrom] = useState<number | null>(() => firstUnreadSeq(state, convId));
-  const [unreadAtOpen, setUnreadAtOpen] = useState(() => unreadCount(state, convId));
+  // A chat opened by its address can be on screen before its stored messages are read, so it is placed when they are.
+  const loaded = isLoaded(state, convId);
+  const placeUnread = (): { from: number | null; count: number } | null => (loaded ? { from: firstUnreadSeq(state, convId), count: unreadCount(state, convId) } : null);
+  const [placed, setPlaced] = useState(placeUnread);
+  if (!placed && loaded) setPlaced(placeUnread());
+  const unreadFrom = placed?.from ?? null;
+  const unreadAtOpen = placed?.count ?? 0;
 
   const people = useMemo(() => conversation.peers.map((p) => ({ ...p, ...state.profiles[p.id] })), [conversation.peers, state.profiles]);
   const unread = unreadCount(state, convId);
@@ -211,18 +242,60 @@ export function Thread({
   const rows = useMemo(() => toRows(visible, unreadFrom, unreadAtOpen), [visible, unreadFrom, unreadAtOpen]);
   const hidden = messages.length - visible.length;
 
-  // A new conversation: reset what belongs to the previous one, place the divider, start at it (or the bottom).
+  // At the newest message, stay there when what is above it or below it changes height: a reaction arriving, a photo
+  // opening, the field growing with a long message.
   useEffect(() => {
-    const st = chatClient.getState();
-    setReplyTo(null);
-    setEditing(null);
-    setSearchOpen(false);
-    setQuery('');
-    setLimit(WINDOW);
-    setUnreadFrom(firstUnreadSeq(st, convId));
-    setUnreadAtOpen(unreadCount(st, convId));
-    lastCount.current = 0;
-  }, [convId]);
+    const body = bodyRef.current;
+    const inner = body?.firstElementChild;
+    if (!body || !inner) return;
+    const ro = new ResizeObserver(() => {
+      if (atBottomRef.current) body.scrollTop = body.scrollHeight;
+    });
+    ro.observe(body);
+    ro.observe(inner);
+    return () => ro.disconnect();
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    const measure = (): void => setRoomy(el.clientWidth >= DOCK_FROM_PX);
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    measure();
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => setInfoSheet(false), [convId, roomy]);
+  const toggleInfo = useCallback((): void => {
+    if (!roomy) {
+      setInfoSheet(true);
+      return;
+    }
+    setDocked((d) => {
+      writeLayout('info', !d);
+      return !d;
+    });
+  }, [roomy]);
+
+  // ⌘F searches this chat: the browser's own find only sees the messages drawn so far. Pressed again in the search
+  // field it falls through to the browser. ⌘. opens and closes the info panel.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || document.querySelector('dialog[open]')) return;
+      if (e.key.toLowerCase() === 'f') {
+        const field = rootRef.current?.querySelector<HTMLInputElement>('.cf-tsearch__field');
+        if (field && document.activeElement === field) return;
+        e.preventDefault();
+        setSearchOpen(true);
+        field?.focus();
+      } else if (e.key === '.') {
+        e.preventDefault();
+        toggleInfo();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [toggleInfo]);
 
   const scrollToBottom = useCallback((smooth = false) => {
     const el = bodyRef.current;
@@ -275,8 +348,14 @@ export function Thread({
     lastCount.current = count;
     if (first) {
       const el = unreadFrom !== null ? document.getElementById(`msg-${convId}-${unreadFrom}`) : null;
-      if (el && bodyRef.current) centerIn(bodyRef.current, el, false);
-      else scrollToBottom();
+      if (el && bodyRef.current) {
+        // Set here, not left to the scroll event: until then the follower above would take the list to its end.
+        atBottomRef.current = false;
+        centerIn(bodyRef.current, el, false);
+      } else {
+        atBottomRef.current = true;
+        scrollToBottom();
+      }
       return;
     }
     const last = messages.at(-1);
@@ -355,7 +434,7 @@ export function Thread({
     // Safety numbers are pairwise; a group has no single "the other person" to compare against.
     if (!base || isGroup) return;
     let cancelled = false;
-    void loadVerification(convId, base.id).then((v) => !cancelled && setVerifyStatus(v.status));
+    void loadVerification(convId, base.id).then((v) => !cancelled && setVerification(v));
     return () => {
       cancelled = true;
     };
@@ -415,7 +494,8 @@ export function Thread({
   const canSetTimer = !isGroup || conversation.createdBy === myId;
   const moreEntries: MenuEntry[] = [
     { label: 'Search in chat', icon: 'search', onSelect: () => setSearchOpen(true) },
-    { label: 'Chat info and media', icon: 'info', onSelect: () => setInfoOpen(true) },
+    { label: 'Chat info and media', icon: 'info', onSelect: () => (roomy ? !docked && toggleInfo() : setInfoSheet(true)) },
+    isGroup && { label: conversation.group?.broadcast ? 'Channel members and settings' : 'Members and settings', icon: 'users', onSelect: () => setShowGroup(true) },
     !isSelf && !isGroup && { label: verifyStatus === 'verified' ? 'Safety number (verified)' : 'Verify safety number', icon: 'shield', onSelect: () => setVerifying(true) },
     !isSelf && !isGroup && peer && { label: saved ? 'Remove from contacts' : 'Save to contacts', icon: 'star', hint: saved ? undefined : 'They are not told', onSelect: () => void toggleContact() },
     canSetTimer && {
@@ -446,6 +526,66 @@ export function Thread({
     !isGroup && base && { label: 'Report…', icon: 'flag', danger: true, onSelect: () => setReporting(true) },
   ].filter(Boolean) as MenuEntry[];
 
+  const joinRequests = isGroup && canManageGroup(conversation) ? (conversation.group?.joinRequests?.length ?? 0) : 0;
+  const startCall = (video: boolean): void => {
+    if (base) void callManager.start(convId, base.id, video).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)));
+  };
+  const canCall = !isGroup && !!base && !blocked && !isRequest;
+  const infoActions: InfoRow[] = (
+    [
+      canCall && { icon: 'phone', label: 'Call', onSelect: () => startCall(false) },
+      canCall && { icon: 'video', label: 'Video', onSelect: () => startCall(true) },
+      { icon: 'search', label: 'Search', onSelect: () => (setInfoSheet(false), setSearchOpen(true)) },
+      { icon: 'more', label: 'More', onSelect: () => (setInfoSheet(false), setMoreOpen(true)) },
+    ] as Array<InfoRow | false>
+  ).filter((x): x is InfoRow => !!x);
+  const infoRows: InfoRow[] = (
+    [
+      isGroup && {
+        icon: 'users',
+        label: conversation.group?.broadcast ? 'Members and settings' : 'Members',
+        value: joinRequests ? `${joinRequests} asking to join` : String(conversation.peers.length + 1),
+        ...(joinRequests ? { tone: 'warn' as const } : {}),
+        onSelect: () => setShowGroup(true),
+      },
+      !isGroup &&
+        !isSelf && {
+          icon: 'shield',
+          label: 'Safety number',
+          value: verifyStatus === 'verified' ? 'Verified' : verifyStatus === 'changed' ? 'Changed' : verifyStatus === 'unavailable' ? 'No keys yet' : verifyStatus ? 'Not compared' : 'Checking…',
+          ...(verifyStatus === 'verified' ? { tone: 'ok' as const } : verifyStatus === 'changed' ? { tone: 'warn' as const } : {}),
+          onSelect: () => setVerifying(true),
+        },
+      canSetTimer && { icon: 'timer', label: 'Disappearing messages', value: conversation.messageTtl ? ttlLabel(conversation.messageTtl) : 'Off', onSelect: () => setTimerOpen(true) },
+      { icon: 'folder', label: 'Folders', onSelect: () => setFoldersOpen(true) },
+      !isSelf && !isGroup && peer && !savingContact && { icon: 'star', label: saved ? 'Remove from contacts' : 'Save to contacts', onSelect: () => void toggleContact() },
+      { icon: 'download', label: 'Export chat', onSelect: () => setExporting(true) },
+    ] as Array<InfoRow | false | undefined>
+  ).filter((x): x is InfoRow => !!x);
+
+  const info = (dock: boolean): ReactNode => (
+    <ConversationInfo
+      key={convId}
+      conversation={conversation}
+      state={state}
+      title={title}
+      subtitle={isGroup ? `${conversation.peers.length + 1} ${conversation.group?.broadcast ? 'subscribers' : 'members'}` : undefined}
+      pairwise={!isGroup && !isSelf}
+      verification={verification}
+      actions={infoActions}
+      rows={infoRows}
+      docked={dock}
+      onClose={() => (dock ? toggleInfo() : setInfoSheet(false))}
+      onJump={jumpTo}
+      onVerify={() => setVerifying(true)}
+      onOpenMedia={(seq) => {
+        const i = gallery.findIndex((g) => g.seq === seq);
+        if (i !== -1) setViewer({ index: i });
+      }}
+    />
+  );
+  const showDock = roomy && docked;
+
   const menuEntries: MenuEntry[] =
     menu && menuMsg
       ? [
@@ -463,7 +603,7 @@ export function Thread({
                 editable(menuMsg) ? { label: 'Edit', icon: 'pencil', onSelect: () => setEditing({ seq: menu.seq, text: menuMsg.text }) } : null,
                 menuMsg.text ? { label: 'Copy text', icon: 'copy', onSelect: () => void navigator.clipboard?.writeText(menuMsg.text) } : null,
                 { label: 'Forward', icon: 'forward', onSelect: () => setForwarding([menuMsg.id]) },
-                { label: pins.includes(menu.seq) ? 'Unpin' : 'Pin', icon: 'pin', hint: 'For everyone', onSelect: () => void chatClient.togglePin(convId, menu.seq) },
+                { label: pins.includes(menu.seq) ? 'Unpin' : 'Pin', icon: 'tack', hint: 'For everyone', onSelect: () => void chatClient.togglePin(convId, menu.seq) },
                 { label: menuMsg.starred ? 'Unstar' : 'Star', icon: 'star', hint: 'Only on this device', onSelect: () => chatClient.toggleStar(convId, menu.seq) },
                 menuMsg.attachment ? { label: 'Save file', icon: 'download', onSelect: () => void saveAttachment(menuMsg.attachment!) } : null,
                 menuMsg.sticker && menuMsg.attachment
@@ -484,7 +624,63 @@ export function Thread({
         ]
       : [];
 
+  // One block per day, so a day's chip leaves with its messages instead of staying under the next one's.
+  const days: Row[][] = [];
+  for (const row of rows) {
+    if (row.type === 'day' || !days.length) days.push([]);
+    days.at(-1)!.push(row);
+  }
+  const drawRow = (row: Row): ReactNode =>
+    row.type === 'day' ? (
+      <div key={row.key} className="cf-day">
+        <span>{row.label}</span>
+      </div>
+    ) : row.type === 'unread' ? (
+      <div key={row.key} className="cf-unread-divider" role="separator">
+        <span>{row.count > 0 ? `${row.count} new message${row.count === 1 ? '' : 's'}` : 'New messages'}</span>
+      </div>
+    ) : row.m.service ? (
+      <div key={row.key} data-seq={row.m.seq ?? undefined}>
+        <ServiceRow m={row.m} actor={senderLabel(row.m.senderId)} onJump={jumpTo} nameOf={(id) => (id === myId ? 'you' : senderLabel(id))} />
+      </div>
+    ) : (
+      <div key={row.key} data-seq={row.m.seq ?? undefined}>
+        <Bubble
+          m={row.m}
+          cont={row.cont}
+          last={row.last}
+          avatar={isGroup && !row.m.mine ? (people.find((p) => p.id === row.m.senderId) ?? null) : undefined}
+          who={isGroup && !row.m.mine && !row.cont ? senderLabel(row.m.senderId) : undefined}
+          receipt={receiptOf(row.m)}
+          myId={myId}
+          conversationId={convId}
+          highlight={searchOpen ? query : undefined}
+          flash={flashSeq !== null && row.m.seq === flashSeq}
+          replyName={row.m.replyTo ? senderLabel(row.m.replyTo.senderId) : undefined}
+          resolveMention={resolveWithMe}
+          onMenu={(seq, x, y) => setMenu({ seq, x, y })}
+          onReact={(seq, x, y) => setQuick({ seq, x, y })}
+          onReply={() => {
+            setEditing(null);
+            setReplyTo({ seq: row.m.seq!, text: excerpt(row.m, 120), senderId: row.m.senderId });
+          }}
+          onJump={jumpTo}
+          onInfo={setInfoSeq}
+          onOpenMedia={(seq) => {
+            const i = gallery.findIndex((g) => g.seq === seq);
+            if (i !== -1) setViewer({ index: i });
+          }}
+          onOpenOnce={(seq) => setViewer({ index: 0, once: seq })}
+          onOpenChat={onOpenChat}
+          nameOf={senderLabel}
+          replyCount={row.m.seq !== null ? threads.counts.get(row.m.seq) : undefined}
+          onOpenReplies={setRepliesOf}
+        />
+      </div>
+    );
+
   return (
+    <div className={`cf-threadpane${showDock ? ' has-dock' : ''}`} ref={rootRef}>
     <div
       className="cf-thread"
       // Depth-counted so moving over child elements doesn't flicker the overlay off.
@@ -516,77 +712,57 @@ export function Thread({
           <Icon name="chevronLeft" size={20} />
           <span>Chats</span>
         </button>
-        <span className="cf-topbar__avatar">
-          {isSelf ? (
-            <SavedMark size={38} />
-          ) : isGroup ? (
-            <GroupMark size={38} image={conversation.group?.image} channel={conversation.group?.broadcast} />
-          ) : (
-            <>
-              <Avatar image={peer?.image} label={peer ? peerLabel(peer) : '?'} size={38} />
-              <PresenceDot kind={kind} />
-            </>
-          )}
-        </span>
-        <button type="button" className="cf-topbar__titles" onClick={() => setInfoOpen(true)} title="Chat info and shared media">
-          <span className="cf-topbar__title">{title}</span>
-          <span className="cf-topbar__sub">
-            <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
-            {status && !typingLine && <span>{status}</span>}
-            {song && !typingLine && <ListeningLine song={song} />}
-            {conversation.messageTtl && !typingLine ? (
-              <span className="cf-topbar__timer">
-                <Icon name="timer" size={12} /> {ttlLabel(conversation.messageTtl)}
-              </span>
-            ) : null}
-            {isMuted(conversation) && !typingLine ? (
-              <span className="cf-topbar__timer">
-                <Icon name="bellOff" size={12} /> Muted
-              </span>
-            ) : null}
+        <button type="button" className="cf-topbar__who" onClick={toggleInfo} title="Chat info and shared media" aria-expanded={roomy ? showDock : undefined}>
+          <span className="cf-topbar__avatar">
+            <ConversationMark c={conversation} state={state} size={38} />
+          </span>
+          <span className="cf-topbar__titles">
+            <span className="cf-topbar__title">
+              <span>{title}</span>
+              {verifyStatus === 'verified' && !isGroup && !isSelf && <Icon name="shield" size={14} className="cf-topbar__verified" />}
+            </span>
+            <span className="cf-topbar__sub">
+              <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
+              {status && !typingLine && <span>{status}</span>}
+              {song && !typingLine && <ListeningLine song={song} />}
+              {conversation.messageTtl && !typingLine ? (
+                <span className="cf-topbar__timer">
+                  <Icon name="timer" size={12} /> {ttlLabel(conversation.messageTtl)}
+                </span>
+              ) : null}
+              {isMuted(conversation) && !typingLine ? (
+                <span className="cf-topbar__timer">
+                  <Icon name="bellOff" size={12} /> Muted
+                </span>
+              ) : null}
+            </span>
           </span>
         </button>
         <div className="cf-topbar__actions">
-          {!isGroup && base && !blocked && !isRequest && (
+          {/* A key that changed after it was verified is the one thing here that must not wait in a menu. */}
+          {verifyStatus === 'changed' && !isGroup && (
+            <button type="button" className="cf-chipbtn is-changed" onClick={() => setVerifying(true)}>
+              <Icon name="alert" size={16} />
+              <span>Key changed</span>
+            </button>
+          )}
+          {canCall && (
             <>
-              <IconButton icon="phone" label="Voice call" onClick={() => void callManager.start(convId, base.id, false).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)))} />
-              <IconButton icon="video" label="Video call" onClick={() => void callManager.start(convId, base.id, true).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)))} />
+              <IconButton icon="phone" label="Voice call" onClick={() => startCall(false)} />
+              <IconButton icon="video" label="Video call" onClick={() => startCall(true)} />
             </>
           )}
           {/* On a narrow screen the name needs the room: what is marked cf-topbar__wide is in the More menu too. */}
           <span className="cf-topbar__wide">
-            <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
+            <IconButton icon="search" label="Search in this chat" active={searchOpen} onClick={() => setSearchOpen((s) => !s)} />
+          </span>
+          <span className="cf-topbar__wide cf-topbar__info">
+            <IconButton icon="info" label={showDock ? 'Hide chat info' : 'Chat info'} active={showDock} onClick={toggleInfo} />
+            {joinRequests > 0 && <span className="cf-badge">{joinRequests}</span>}
           </span>
           <button ref={moreBtn} type="button" className="cf-iconbtn" aria-label="More" title="More" onClick={() => setMoreOpen(true)}>
             <Icon name="more" size={18} />
           </button>
-          {isSelf ? null : isGroup ? (
-            <button type="button" className="cf-chipbtn" onClick={() => setShowGroup(true)}>
-              <Icon name="users" size={16} />
-              <span>{conversation.group?.broadcast ? 'Info' : 'Members'}</span>
-              {canManageGroup(conversation) && (conversation.group?.joinRequests?.length ?? 0) > 0 && <span className="cf-badge">{conversation.group!.joinRequests!.length}</span>}
-            </button>
-          ) : (
-            <span className={verifyStatus === 'changed' ? undefined : 'cf-topbar__wide'}>
-              <IconButton
-                icon="star"
-                filled={saved}
-                tone={saved ? 'accent' : undefined}
-                disabled={savingContact || !peer}
-                label={saved ? 'Saved to your contacts — remove' : 'Save to your contacts (they are not notified)'}
-                onClick={() => void toggleContact()}
-              />
-              <button
-                type="button"
-                className={`cf-chipbtn is-${verifyStatus}`}
-                onClick={() => setVerifying(true)}
-                title="Compare safety numbers to confirm nobody is intercepting this chat"
-              >
-                <Icon name={verifyStatus === 'changed' ? 'alert' : 'shield'} size={16} />
-                <span>{verifyStatus === 'verified' ? 'Verified' : verifyStatus === 'changed' ? 'Key changed' : 'Verify'}</span>
-              </button>
-            </span>
-          )}
         </div>
       </header>
 
@@ -620,10 +796,18 @@ export function Thread({
       <div className="cf-thread__viewport">
       <div className="cf-thread__body" ref={bodyRef} onScroll={onScroll}>
         <div className="cf-thread__inner">
-          {messages.length === 0 && (
+          {/* The start of the chat, reached by scrolling up in a long one. */}
+          {loaded && hidden === 0 && (
             <div className="cf-thread__hello">
-              <Icon name="lock" size={18} />
-              <p>Messages here are end-to-end encrypted. Say hi.</p>
+              {!isGroup && !isSelf && base ? (
+                <Seal number={verification?.current ?? null} status={verification?.status} size={148}>
+                  <Avatar image={peer?.image} label={title} size={92} />
+                </Seal>
+              ) : (
+                <ConversationMark c={conversation} state={state} size={92} />
+              )}
+              <p className="cf-thread__hellotitle">{isSelf ? 'Notes to yourself' : title}</p>
+              <p>{isSelf ? 'What you write here is encrypted and only yours.' : isGroup ? 'Only the people in this group can read what is written here.' : `Only you and ${title} can read what is written here.`}</p>
             </div>
           )}
           {hidden > 0 && (
@@ -631,48 +815,11 @@ export function Thread({
               Show earlier messages ({hidden})
             </button>
           )}
-          {rows.map((row) =>
-            row.type === 'day' ? (
-              <div key={row.key} className="cf-day">
-                <span>{row.label}</span>
-              </div>
-            ) : row.type === 'unread' ? (
-              <div key={row.key} className="cf-unread-divider" role="separator">
-                <span>{row.count > 0 ? `${row.count} new message${row.count === 1 ? '' : 's'}` : 'New messages'}</span>
-              </div>
-            ) : row.m.service ? (
-              <div key={row.key} data-seq={row.m.seq ?? undefined}>
-                <ServiceRow m={row.m} actor={senderLabel(row.m.senderId)} onJump={jumpTo} nameOf={(id) => (id === myId ? 'you' : senderLabel(id))} />
-              </div>
-            ) : (
-              <div key={row.key} data-seq={row.m.seq ?? undefined}>
-                <Bubble
-                  m={row.m}
-                  cont={row.cont}
-                  who={isGroup && !row.m.mine && !row.cont ? senderLabel(row.m.senderId) : undefined}
-                  receipt={receiptOf(row.m)}
-                  myId={myId}
-                  conversationId={convId}
-                  highlight={searchOpen ? query : undefined}
-                  flash={flashSeq !== null && row.m.seq === flashSeq}
-                  replyName={row.m.replyTo ? senderLabel(row.m.replyTo.senderId) : undefined}
-                  resolveMention={resolveWithMe}
-                  onMenu={(seq, x, y) => setMenu({ seq, x, y })}
-                  onJump={jumpTo}
-                  onInfo={setInfoSeq}
-                  onOpenMedia={(seq) => {
-                    const i = gallery.findIndex((g) => g.seq === seq);
-                    if (i !== -1) setViewer({ index: i });
-                  }}
-                  onOpenOnce={(seq) => setViewer({ index: 0, once: seq })}
-                  onOpenChat={onOpenChat}
-                  nameOf={senderLabel}
-                  replyCount={row.m.seq !== null ? threads.counts.get(row.m.seq) : undefined}
-                  onOpenReplies={setRepliesOf}
-                />
-              </div>
-            ),
-          )}
+          {days.map((day) => (
+            <div key={day[0]!.key} className="cf-dayblock">
+              {day.map(drawRow)}
+            </div>
+          ))}
           {state.classical.includes(convId) && (
             <Banner icon="lock">
               This chat still uses ChatForge’s earlier encryption. It moves to post-quantum encryption by itself once{' '}
@@ -821,7 +968,7 @@ export function Thread({
           classical={state.classical.includes(convId)}
           onClose={() => {
             setVerifying(false);
-            void loadVerification(convId, base.id).then((v) => setVerifyStatus(v.status));
+            void loadVerification(convId, base.id).then(setVerification);
           }}
         />
       )}
@@ -839,20 +986,7 @@ export function Thread({
         />
       )}
 
-      {infoOpen && (
-        <ConversationInfo
-          conversation={conversation}
-          state={state}
-          title={title}
-          subtitle={isGroup ? `${conversation.peers.length + 1} members` : undefined}
-          onClose={() => setInfoOpen(false)}
-          onJump={jumpTo}
-          onOpenMedia={(seq) => {
-            const i = gallery.findIndex((g) => g.seq === seq);
-            if (i !== -1) setViewer({ index: i });
-          }}
-        />
-      )}
+      {infoSheet && info(false)}
 
       {infoMsg && <MessageInfo m={infoMsg} conversation={conversation} state={state} onClose={() => setInfoSeq(null)} />}
 
@@ -889,6 +1023,12 @@ export function Thread({
         />
       )}
 
+      {quick && (
+        <Sheet label="React" at={{ x: quick.x, y: quick.y }} width={300} onClose={() => setQuick(null)}>
+          <QuickReactions onPick={(e) => react(quick.seq, e)} onMore={() => moreReactions(quick)} />
+        </Sheet>
+      )}
+
       {menu && menuMsg && (
         <ContextMenu
           x={menu.x}
@@ -896,39 +1036,29 @@ export function Thread({
           label="Message actions"
           onClose={() => setMenu(null)}
           header={
-            menuMsg.deleted ? undefined : (
-              <div className="cf-quick" role="group" aria-label="React">
-                {QUICK_EMOJI.map((e) => (
-                  <button
-                    key={e}
-                    type="button"
-                    className="cf-quick__btn"
-                    aria-label={`React with ${e}`}
-                    onClick={() => {
-                      void chatClient.sendReaction(convId, menu.seq, e);
-                      setMenu(null);
-                    }}
-                  >
-                    {e}
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className="cf-quick__btn cf-quick__more"
-                  aria-label="More reactions"
-                  onClick={() => {
-                    setReactPicker({ seq: menu.seq, x: menu.x, y: menu.y });
-                    setMenu(null);
-                  }}
-                >
-                  <Icon name="plusCircle" size={18} />
-                </button>
-              </div>
-            )
+            menuMsg.deleted ? undefined : <QuickReactions onPick={(e) => react(menu.seq, e)} onMore={() => moreReactions(menu)} />
           }
           entries={menuEntries}
         />
       )}
+    </div>
+    {showDock && info(true)}
+    </div>
+  );
+}
+
+/** The six usual reactions in a row, and a way to every other emoji. */
+function QuickReactions({ onPick, onMore }: { onPick: (emoji: string) => void; onMore: () => void }): ReactNode {
+  return (
+    <div className="cf-quick" role="group" aria-label="React">
+      {QUICK_EMOJI.map((e) => (
+        <button key={e} type="button" className="cf-quick__btn" aria-label={`React with ${e}`} onClick={() => onPick(e)}>
+          {e}
+        </button>
+      ))}
+      <button type="button" className="cf-quick__btn cf-quick__more" aria-label="More reactions" onClick={onMore}>
+        <Icon name="plusCircle" size={18} />
+      </button>
     </div>
   );
 }

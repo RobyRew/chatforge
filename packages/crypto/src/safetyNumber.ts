@@ -28,7 +28,7 @@ const CHUNK_BYTES = 5; // 5 bytes → one 5-digit group
  * Iterated hash binding a signature key to the identity that claims it. Hashing the key *with* the
  * id is what stops an attacker replaying a legitimate key under a different account.
  */
-async function fingerprintDigits(signatureKey: Uint8Array, identity: Uint8Array): Promise<string> {
+async function computeFingerprint(signatureKey: Uint8Array, identity: Uint8Array): Promise<string> {
   const version = new Uint8Array([VERSION >> 8, VERSION & 0xff]);
   let digest = concat(version, signatureKey, identity);
   for (let i = 0; i < ITERATIONS; i++) {
@@ -40,6 +40,29 @@ async function fingerprintDigits(signatureKey: Uint8Array, identity: Uint8Array)
     out += chunkToDigits(digest.subarray(i * CHUNK_BYTES, (i + 1) * CHUNK_BYTES));
   }
   return out.slice(0, DIGITS_PER_SIDE);
+}
+
+/**
+ * Fingerprints worked out since this page (or worker) started, by exactly what they are made of: version, key and id.
+ * A chat asks for its number after every message, and 5,200 rounds a side on the worker that also encrypts made each
+ * message wait for them. A substituted key is a different entry, so it is always worked out afresh.
+ */
+const known = new Map<string, Promise<string>>();
+const KNOWN_MAX = 512;
+
+function fingerprintDigits(signatureKey: Uint8Array, identity: Uint8Array): Promise<string> {
+  const id = `${VERSION}:${hex(signatureKey)}:${hex(identity)}`;
+  const had = known.get(id);
+  if (had) return had;
+  const made = computeFingerprint(signatureKey, identity);
+  if (known.size >= KNOWN_MAX) known.delete(known.keys().next().value!);
+  known.set(id, made);
+  made.catch(() => known.delete(id));
+  return made;
+}
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** 5 bytes → 5 decimal digits (big-endian, mod 100000). */

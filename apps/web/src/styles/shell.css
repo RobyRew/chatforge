@@ -1,0 +1,792 @@
+/* The frame around every page: the rail (a tab bar on phones), pages, settings, the command palette. */
+
+/* ============================================================ rail */
+
+.cf-skip {
+  position: absolute;
+  left: 1rem;
+  top: -4rem;
+  z-index: 100;
+  padding: 0.5rem 0.9rem;
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink);
+}
+.cf-skip:focus {
+  top: 1rem;
+}
+
+.cf-rail {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.1rem;
+  width: var(--rail-w);
+  height: 100dvh;
+  padding: 0.9rem 0 0.7rem;
+  background: var(--ground);
+}
+.cf-rail__brand {
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  color: inherit;
+}
+.cf-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 31%;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.cf-rail__list {
+  display: grid;
+  gap: 0.25rem;
+  width: 100%;
+  margin: 0;
+  padding: 0 0.4rem;
+  list-style: none;
+}
+.cf-rail__foot {
+  margin-top: auto;
+}
+.cf-rail__item {
+  display: grid;
+  justify-items: center;
+  gap: 0.18rem;
+  width: 100%;
+  padding: 0.25rem 0 0.3rem;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 600 0.6875rem/1.2 var(--g-font);
+  text-decoration: none;
+  cursor: pointer;
+  transition: color 0.15s var(--rw-ease);
+  -webkit-tap-highlight-color: transparent;
+}
+.cf-rail__icon {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 3rem;
+  height: 1.95rem;
+  border-radius: 999px;
+  transition: background 0.18s var(--rw-ease);
+}
+.cf-rail__item:hover {
+  color: var(--ink);
+}
+.cf-rail__item:hover .cf-rail__icon {
+  background: var(--rw-fill);
+}
+.cf-rail__item[data-on] {
+  color: var(--ink);
+}
+.cf-rail__item[data-on] .cf-rail__icon {
+  background: var(--rw-fill-3);
+}
+.cf-rail__me[data-on] .cf-rail__icon {
+  background: transparent;
+}
+.cf-rail__me[data-on='inside'] {
+  color: var(--ink-3);
+}
+.cf-rail__me .cf-avatar {
+  transition: box-shadow 0.15s var(--rw-ease);
+}
+.cf-rail__me:is([data-on='here'], [data-menu]) .cf-avatar {
+  box-shadow:
+    0 0 0 2px var(--ground),
+    0 0 0 4px var(--ink);
+}
+.cf-rail__icon > .cf-badge {
+  position: absolute;
+  top: -3px;
+  left: calc(50% + 4px);
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  font-size: 0.64rem;
+  box-shadow: 0 0 0 2px var(--ground);
+}
+.cf-rail :is(a, button):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Five tabs along the bottom on phones; what does not fit is in the account menu under "You". */
+@media (max-width: 759px) {
+  .cf-rail {
+    position: fixed;
+    inset: auto 0 0 0;
+    flex-direction: row;
+    gap: 0;
+    width: auto;
+    height: calc(var(--tabs-h) + env(safe-area-inset-bottom));
+    padding: 0 0.35rem env(safe-area-inset-bottom);
+    border-top: 1px solid var(--hair-soft);
+    background: var(--panel);
+  }
+  .cf-rail__brand,
+  .cf-rail__wide {
+    display: none;
+  }
+  .cf-rail__list {
+    display: flex;
+    flex: 4;
+    gap: 0;
+    padding: 0;
+  }
+  .cf-rail__list > li {
+    flex: 1;
+  }
+  .cf-rail__foot {
+    flex: 1;
+    margin: 0;
+  }
+  .cf-rail__item {
+    padding: 0.35rem 0;
+  }
+  .cf-rail__me .cf-avatar {
+    width: 24px !important;
+    height: 24px !important;
+    font-size: 9px !important;
+  }
+  .cf-rail__icon > .cf-badge {
+    box-shadow: 0 0 0 2px var(--panel);
+  }
+  /* Overview, Settings and Admin have no tab of their own here: they are reached through this one. */
+  .cf-rail__me[data-on='inside'] {
+    color: var(--ink);
+  }
+  .cf-rail__me[data-on] .cf-avatar {
+    box-shadow:
+      0 0 0 2px var(--panel),
+      0 0 0 4px var(--ink);
+  }
+  /* A conversation has the whole screen. */
+  body:has(.cf-chat[data-focus='thread']) .cf-rail {
+    display: none;
+  }
+}
+
+.cf-theme {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 2px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--rw-well);
+}
+.cf-theme button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 2rem;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 0.8rem/1 var(--g-font);
+  cursor: pointer;
+}
+.cf-theme button:hover {
+  color: var(--ink);
+}
+.cf-theme button[aria-checked='true'] {
+  background: var(--rw-thumb);
+  box-shadow: var(--rw-thumb-sh);
+  color: var(--ink);
+}
+.cf-theme button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.cf-menu__top {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 0.3rem;
+  padding: 0.4rem 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--hair-soft);
+}
+.cf-menu__who {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.2rem;
+}
+.cf-menu__who > span:last-child {
+  display: grid;
+  min-width: 0;
+}
+.cf-menu__who strong,
+.cf-menu__who small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-menu__who strong {
+  font-size: 0.92rem;
+  font-weight: 650;
+}
+.cf-menu__who small {
+  color: var(--ink-3);
+  font-size: 0.78rem;
+}
+
+/* ============================================================ pages */
+
+.cf-frame {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 100dvh;
+}
+.cf-main {
+  flex: 1;
+  width: 100%;
+  max-width: var(--site-max);
+  margin-inline: auto;
+  padding: 0 var(--gutter);
+}
+/* The chat fills its frame edge to edge. */
+.cf-main:has(> .cf-chat-host) {
+  max-width: none;
+  padding: 0;
+}
+.cf-frame:has(.cf-chat-host) .cf-foot,
+body:has(chat-converter-app:not([data-view='start'])) .cf-foot {
+  display: none;
+}
+@media (max-width: 759px) {
+  .cf-frame {
+    padding-bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom));
+  }
+  .cf-frame:has(.cf-chat-host) {
+    min-height: 0;
+    padding-bottom: 0;
+  }
+}
+
+.cf-page {
+  display: grid;
+  gap: 1rem;
+  max-width: var(--read-max);
+  margin-inline: auto;
+  padding-bottom: 2rem;
+}
+.cf-page--narrow {
+  max-width: 32rem;
+  padding-top: clamp(1.5rem, 14vh, 8rem);
+}
+.cf-page--wide {
+  max-width: 76rem;
+}
+.cf-page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: clamp(1.5rem, 4vw, 2.75rem) 0 0.75rem;
+}
+.cf-page-head__text {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.cf-page-head__title {
+  margin: 0;
+  font-size: clamp(1.6rem, 2.6vw, 2rem);
+  font-weight: 700;
+  letter-spacing: -0.026em;
+  line-height: 1.15;
+}
+.cf-lead {
+  max-width: 44rem;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 0.975rem;
+  line-height: 1.55;
+}
+.cf-page-head__actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+/* Signed out, no access, nothing here: a short statement and what to do next, straight on the page. */
+.cf-notice {
+  display: grid;
+  gap: 0.9rem;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.cf-notice .cf-tile {
+  width: 48px;
+  height: 48px;
+  border-radius: 15px;
+  background: var(--rw-fill-2);
+  color: var(--ink);
+}
+.cf-notice__title {
+  margin: 0.4rem 0 0;
+  font-size: clamp(1.5rem, 5vw, 2rem);
+  font-weight: 700;
+  letter-spacing: -0.026em;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+.cf-notice__text {
+  color: var(--ink-2);
+  font-size: 1rem;
+  line-height: 1.6;
+}
+.cf-notice__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.cf-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 2rem;
+  width: 100%;
+  max-width: var(--site-max);
+  margin: 1.5rem auto 0;
+  padding: 1.1rem var(--gutter) 1.4rem;
+  color: var(--ink-3);
+  font-size: 0.8125rem;
+}
+.cf-foot__privacy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0;
+}
+.cf-foot__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1.1rem;
+}
+.cf-foot__links a {
+  color: var(--ink-2);
+  text-decoration: none;
+}
+.cf-foot__links a:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* ============================================================ convert */
+
+.cf-hero {
+  display: grid;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 54rem;
+  margin-inline: auto;
+  padding: clamp(1.75rem, 7vh, 4.5rem) 0 clamp(1.25rem, 3vh, 2rem);
+}
+.cf-hero h1 {
+  margin: 0;
+  font-size: clamp(2.1rem, 5.2vw, 3.25rem);
+  font-weight: 700;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+  text-wrap: balance;
+}
+.cf-hero__lead {
+  max-width: 40rem;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+.cf-app-host {
+  padding-bottom: 0.25rem;
+}
+/* Once an export is open the page is the app: no hero, and the frame fills the window. */
+body:has(chat-converter-app:not([data-view='start'])) .cf-hero {
+  display: none;
+}
+body:has(chat-converter-app:not([data-view='start'])) .cf-main {
+  max-width: none;
+  padding: 0.5rem 0.5rem 0 0;
+}
+@media (max-width: 759px) {
+  body:has(chat-converter-app:not([data-view='start'])) .cf-main {
+    padding: 0;
+  }
+}
+
+/* ============================================================ settings and admin */
+
+.cf-settings {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+}
+.cf-settings__nav {
+  display: flex;
+  gap: 0.25rem;
+  margin-inline: calc(-1 * var(--gutter));
+  padding: 0 var(--gutter);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cf-settings__link {
+  text-decoration: none;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.5rem;
+  padding: 0 0.85rem;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s var(--rw-ease);
+}
+.cf-settings__link:hover {
+  background: var(--rw-fill);
+  color: var(--ink);
+}
+.cf-settings__link[aria-current='page'] {
+  background: var(--rw-fill-3);
+  color: var(--ink);
+}
+.cf-settings__head {
+  padding: 0.25rem 0 0.15rem;
+}
+.cf-settings__head > h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.cf-settings__head > p {
+  margin: 0.15rem 0 0;
+  color: var(--ink-2);
+  font-size: 0.92rem;
+}
+.cf-settings__cards {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+@media (min-width: 900px) {
+  .cf-settings {
+    grid-template-columns: 12.5rem minmax(0, 1fr);
+    gap: 2rem;
+  }
+  .cf-settings__nav {
+    position: sticky;
+    top: 1.5rem;
+    flex-direction: column;
+    gap: 2px;
+    margin: 0 0 0 -0.85rem;
+    padding: 0;
+    overflow: visible;
+  }
+  .cf-settings__link {
+    width: 100%;
+  }
+}
+
+/* Appearance: the choices are drawn, not named. */
+.cf-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(5.4rem, 1fr));
+  gap: 0.5rem;
+}
+.cf-swatch {
+  display: grid;
+  gap: 0.45rem;
+  justify-items: center;
+  padding: 0.6rem 0.4rem 0.5rem;
+  border: 1px solid var(--hair);
+  border-radius: 14px;
+  background: transparent;
+  color: var(--ink-2);
+  font: 600 0.78rem/1.2 var(--g-font);
+  cursor: pointer;
+}
+.cf-swatch:hover {
+  background: var(--rw-fill);
+}
+.cf-swatch > span {
+  width: 3.1rem;
+  height: 1.6rem;
+  border-radius: 13px 13px 4px 13px;
+  background: var(--mine);
+}
+.cf-swatch[aria-checked='true'] {
+  border-color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--ink);
+  color: var(--ink);
+}
+.cf-swatch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.cf-preview {
+  display: grid;
+  gap: 0.2rem;
+  padding: 1rem;
+  border-radius: 14px;
+  background: var(--cf-sheet);
+  box-shadow: inset 0 0 0 1px var(--hair-soft);
+}
+.cf-optrow {
+  display: grid;
+  gap: 0.5rem;
+}
+.cf-optrow > span {
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+/* ============================================================ overview */
+
+.cf-over {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+}
+@media (min-width: 900px) {
+  .cf-over {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+}
+.cf-over__col {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+.cf-over .cf-row {
+  border-radius: 0;
+  padding-inline: 1rem;
+}
+.cf-over .cf-card__rows > ul {
+  padding-block: 0.25rem;
+}
+.cf-over__none {
+  margin: 0;
+  padding: 1rem;
+  color: var(--ink-2);
+  font-size: 0.9rem;
+}
+.cf-steps {
+  display: grid;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+}
+.cf-steps a,
+.cf-steps div {
+  display: flex;
+  align-items: center;
+  gap: 0.8rem;
+  padding: 0.65rem 1rem;
+  color: var(--ink);
+  text-decoration: none;
+}
+.cf-steps a:hover {
+  background: var(--rw-fill);
+}
+.cf-steps span {
+  display: grid;
+  flex: 1;
+  gap: 0.05rem;
+  min-width: 0;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.cf-steps small {
+  color: var(--ink-3);
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+.cf-steps .cf-icon {
+  color: var(--ink-3);
+}
+.cf-steps .is-done > .cf-icon:first-child {
+  color: var(--cf-ok);
+}
+
+/* ============================================================ command palette */
+
+.cf-cmd {
+  width: min(38rem, calc(100vw - 2rem));
+  max-width: none;
+  max-height: none;
+  margin: min(14vh, 8rem) auto auto;
+  padding: 0;
+  overflow: visible;
+  border: 0;
+  background: none;
+  color: var(--ink);
+}
+.cf-cmd::backdrop {
+  background: var(--rw-scrim);
+}
+.cf-cmd[open] {
+  animation: cf-pop 0.16s var(--rw-ease);
+}
+.cf-cmd__box {
+  display: flex;
+  flex-direction: column;
+  max-height: min(34rem, 72vh);
+  overflow: hidden;
+  border-radius: 18px;
+  background: var(--panel);
+  box-shadow:
+    0 0 0 1px var(--hair),
+    0 28px 80px -16px rgb(var(--shadow-rgb) / 0.6);
+}
+.cf-cmd__field {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0 1rem;
+  border-bottom: 1px solid var(--hair-soft);
+  color: var(--ink-3);
+}
+.cf-cmd__field > input {
+  flex: 1;
+  min-width: 0;
+  height: 3.5rem;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 1.0625rem;
+}
+.cf-cmd__field > input::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+.cf-cmd__list {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.35rem 0.5rem 0.6rem;
+}
+.cf-cmd__head {
+  margin: 0;
+  padding: 0.7rem 0.6rem 0.3rem;
+  color: var(--ink-3);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.cf-cmd__row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  min-height: 2.75rem;
+  padding: 0.3rem 0.6rem;
+  border-radius: 11px;
+  cursor: pointer;
+}
+.cf-cmd__row[aria-selected='true'] {
+  background: var(--rw-fill-2);
+}
+.cf-cmd__glyph,
+.cf-cmd__mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  color: var(--ink-2);
+}
+.cf-cmd__label {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  font-size: 0.93rem;
+  font-weight: 550;
+}
+.cf-cmd__label small {
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 0.82rem;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-cmd__detail {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 0.78rem;
+}
+.cf-cmd__none {
+  margin: 0;
+  padding: 1.5rem 0.75rem;
+  color: var(--ink-2);
+  font-size: 0.92rem;
+  text-align: center;
+}
+
+kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.35rem;
+  height: 1.35rem;
+  padding: 0 0.35rem;
+  border-radius: 6px;
+  background: var(--rw-fill-2);
+  color: var(--ink-2);
+  font: 600 0.72rem/1 var(--g-font);
+}
+.cf-keys {
+  display: grid;
+  gap: 1.1rem;
+}
+.cf-keys h3 {
+  margin: 0 0 0.3rem;
+  font-size: 0.85rem;
+  font-weight: 650;
+}
+.cf-keys dl {
+  margin: 0;
+}
+.cf-keys dl > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  min-height: 2.1rem;
+}
+.cf-keys dt {
+  display: flex;
+  order: 2;
+  gap: 0.2rem;
+}
+.cf-keys dd {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 0.875rem;
+}

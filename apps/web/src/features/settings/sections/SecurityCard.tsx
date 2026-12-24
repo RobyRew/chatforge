@@ -7,7 +7,6 @@ export function SecurityCard(): ReactNode {
   // Password, passkeys, social logins and 2FA are all owned by Logto's hosted account UI.
   return (
     <Card
-      icon="key"
       title="Sign-in and security"
       description="Your password, passkeys, connected social logins and two-factor authentication are managed in your account."
       actions={

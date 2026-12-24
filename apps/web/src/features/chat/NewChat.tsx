@@ -45,7 +45,7 @@ export function NewChat({ onCreated, onClose }: { onCreated: (conversationId: st
     );
 
   return (
-    <Sheet label="New conversation" title="New conversation" onClose={onClose}>
+    <Sheet label="New chat" title="New conversation" onClose={onClose}>
       <Segmented<'dm' | 'group' | 'channel'>
         label="Conversation type"
         value={mode}

@@ -590,7 +590,7 @@ the converter's own redesign.
 and so on chat-converter.robyrew.com, is still the blue-tinted Obsidian; ChatForge's neutral dark lives in its own
 `styles.css`. `--cc-mine` is internal to the element, so a rename there would bring back accent-tinted own bubbles
 in the converter preview.
-**Status:** Accepted.
+**Status:** Accepted. The shell, chat layout and theme switch were replaced by ADR-0050.
 **Amended 2026-11-11:** `@robyrew/web-config` is pinned at v0.3.1, which pins `@robyrew/ui` v0.3.3, whose dark
 palette is the neutral greys ChatForge had declared (ui `935edcc`). `styles.css` no longer re-declares the house
 tokens; its dark block keeps `--cf-mine` and `--cf-glow`, ChatForge's own fills that would otherwise mix in the
@@ -1193,6 +1193,35 @@ process holds the streams and songs; a second one would need to share them. A re
 On narrow screens the chat header moved search, save contact and verify into the More menu to give the name and this line room; the verify button stays when a key changed.
 **Status:** Accepted. Replaces the status part of ADR-0025.
 
+## ADR-0050 — The web app redrawn: navigation rail, chat as the main surface, addressable state (2026-12-24) · Accepted
+
+**Context:** The owner asked for a redesign that is modern, professional and quick to use. The ADR-0033 interface was the converter's app frame with chat
+added inside it: a site header above a framed app, the theme switch in that header, uppercase labels and an icon tile on every card, a contact's details behind
+menus, and no address for an open chat, so a reload or Back lost it.
+**Decision:**
+- **Frame** (`src/app/`): a rail with labelled icons at the left, a tab bar below 760 px. The site header is gone; the theme and the other display preferences are
+  in Settings → Appearance (`lib/appearance.ts`: colour of own bubbles, text size, spacing, per browser). `lib/session.ts` reads `/api/me` once for the whole app
+  and remembers only whether the last answer was signed in, to draw the same rail while the next one is out.
+- **Chat:** two panes from 680 px, a list whose width can be dragged or set with the arrow keys, and a third pane with the chat's info from 860 px of thread
+  width (a sheet below that). The open chat, a message in it, a vault item and New chat are in the URL hash (`#c=`, `&m=`, `#v=`, `#new`), which never reaches
+  the server. No chat opens by itself, so nothing is marked as read that nobody looked at. Each chat mounts its own `Thread`: with one shared thread the reset
+  ran after the first messages had been marked as read, and the "new messages" line could be missing.
+- **The seal** (`features/chat/Seal.tsx`): the 60 digits of the safety number as a ring of 60 marks around the contact's picture, grey until the number has been
+  compared, green after, amber when it changed. It carries the same information as the digits; comparing is still done with the digits. While the number is being
+  worked out the interface says "Checking…", not "Not compared".
+- **Keyboard:** ⌘K / Ctrl K goes to any chat, page or action, `?` lists the shortcuts, ⌥↑/↓ changes chat, ⌘F searches the chat, ⌘. shows or hides its info.
+  Reply and react buttons appear beside a message under the pointer; on touch, dragging a message to the right replies.
+- **Dark stays neutral** (owner's call in ADR-0033): own bubbles are grey in the dark theme and blue in the light one unless a colour is chosen.
+- **Styles** are split into `styles/shell.css` and `styles/chat.css` in the components layer; rules without a user were removed from `styles.css`.
+- **Start-up:** stored messages, pins and drafts are read in one go as soon as the server says the device is approved, before the key upkeep and catch-up requests.
+- **Safety-number fingerprints are kept in memory** by version, key and id (`packages/crypto/src/safetyNumber.ts`). Each took 5,200 hash rounds after every
+  message, on the worker that also encrypts. The derivation is unchanged, and a test pins one number.
+- **Demo data for design work:** `npm run dev:demo -w @chatforge/api` seeds people and chats; see `docs/development.md`.
+
+**Consequences:** The protocol, the API routes and the database are unchanged. Links to `/settings` and `/admin` sections are hashes now. The converter element keeps
+its own interface; ChatForge restyles its start screen and labels from outside, so a class renamed there loses that styling.
+**Status:** Accepted. Replaces the shell, chat layout and theme-switch parts of ADR-0033.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1267,4 +1296,5 @@ against (2026-06-01):
 - [x] **ADR-0047 — post-quantum messages** — X-Wing (X25519 + ML-KEM-768) + AES-256 MLS suite for every new group, KeyPackages stored by suite, existing chats moved through their old group (offers, first group in `seq` order, same members and signature keys), padding, banner while a chat is classical. Migration `0022`.
 - [x] **ADR-0048 — sealed call media** — AES-256-GCM per frame in `worker/media.worker.ts`, a secret from each side in the sealed signals, VP8/Opus, no fallback.
 - [x] **ADR-0049 — listening status** — `listening` frame, now service by address or Spotify's API, cover route, settings card; migration `0023`. See `docs/integrations.md`.
+- [x] **ADR-0050 — interface redesign** — rail and tab bar, resizable list, docked chat info, seal, ⌘K palette, chats in the URL, Settings → Appearance, stored messages shown before the start-up requests.
 - [ ] Roadmap next: group calls (needs an SFU decision; it shares the relay's allowance, ADR-0046); server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

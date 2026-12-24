@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { BrandMark } from '../../app/Rail';
 import { ACCOUNT_URL, signIn, useSession } from '../../lib/authClient';
 import { Loading } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
@@ -42,9 +43,7 @@ export function AuthPanel(): ReactNode {
   return (
     <section className="rw-card cf-auth">
       <div className="cf-auth__who">
-        <span className="cf-brand__mark cf-brand__mark--lg" aria-hidden="true">
-          <Icon name="message" size={24} />
-        </span>
+        <BrandMark size={52} />
         <div>
           <p className="cf-auth__name">Sign in to ChatForge</p>
           <p className="cf-auth__email">One account for the converter’s Vault and encrypted chat.</p>

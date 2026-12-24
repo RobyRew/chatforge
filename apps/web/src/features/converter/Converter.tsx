@@ -2,7 +2,6 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { defineChatConverter, type ChatConverterElement } from '@robyrew/chat-converter/ui';
 import '@robyrew/chat-converter/ui/styles.css';
-import { Icon } from '../../ui/Icon';
 import { SaveToVault } from './SaveToVault';
 
 defineChatConverter();
@@ -17,7 +16,7 @@ const CONVERSATION_EVENTS = ['cc-imported', 'cc-opened', 'cc-change'] as const;
  * Save to Vault.
  *
  * The page follows chat-converter's site: a hero over the element's start screen, and once an export is open
- * (`data-view` other than `start`) the hero goes and the element's frame fills the screen under the header.
+ * (`data-view` other than `start`) the hero goes and the element's frame fills the window beside the rail.
  * The element reads the house colour tokens the page defines, so it matches the rest of ChatForge.
  *
  * The element is created here rather than rendered as JSX: it moves `slot="actions"` children into its
@@ -54,15 +53,11 @@ export function Converter(): ReactNode {
   return (
     <div className="cf-convert">
       <section className="cf-hero">
-        <p className="cf-hero__eyebrow">
-          <Icon name="lock" size={14} /> Private · runs in your browser
-        </p>
-        <h1>
-          Move your chats <span className="cf-hero__grad">between apps</span>
-        </h1>
+        <h1>Move your chats between apps</h1>
         <p className="cf-hero__lead">
-          Open a Telegram, WhatsApp, Instagram, Facebook, Snapchat, VSCO or Hinge export, edit it, and convert it on
-          this device. Signed in, you can keep an end-to-end encrypted copy in your Vault.
+          Open an export from Telegram, WhatsApp, Instagram, Facebook, Snapchat, VSCO or Hinge, edit it and convert it.
+          It all runs in your browser: the files stay on this device. Signed in, you can keep an encrypted copy in your
+          Vault.
         </p>
       </section>
       <div ref={mount} className="cf-app-host" />

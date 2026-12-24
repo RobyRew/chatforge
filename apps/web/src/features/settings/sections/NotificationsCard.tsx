@@ -22,7 +22,6 @@ export function NotificationsCard(): ReactNode {
   };
   return (
     <Card
-      icon="bell"
       title="Browser notifications"
       description="Get notified of new messages when ChatForge isn’t focused."
       actions={<Switch label="Browser notifications" checked={on} disabled={busy} onChange={() => void toggle()} />}
@@ -62,7 +61,6 @@ export function PushCard(): ReactNode {
   };
   return (
     <Card
-      icon="bell"
       title="Notifications when ChatForge is closed"
       description="A notice that a message or call arrived, with no content: the server cannot read your messages, so neither can the push service."
       actions={<Switch label="Notifications when closed" checked={on} disabled={busy} onChange={() => void toggle()} />}

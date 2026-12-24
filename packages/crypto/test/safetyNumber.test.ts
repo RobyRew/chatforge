@@ -31,8 +31,18 @@ describe('safety number', () => {
     expect(asMallory).not.toBe(asBob);
   });
 
-  it('is stable across calls', async () => {
-    expect(await safetyNumber(alice, bob)).toBe(await safetyNumber(alice, bob));
+  // A fixed number, not two calls compared: fingerprints are kept in memory, and a changed derivation would show every
+  // verified contact as changed.
+  it('is the same number as before', async () => {
+    expect(await safetyNumber(alice, bob)).toBe('466667043447123479022871788796933577910775712467338525694809');
+    expect(await safetyNumber(alice, bob)).toBe('466667043447123479022871788796933577910775712467338525694809');
+  });
+
+  it('sees a key that changed in the same buffer', async () => {
+    const peer = { identity: utf8('bob'), signatureKey: key(2) };
+    const before = await safetyNumber(alice, peer);
+    peer.signatureKey.fill(9);
+    expect(await safetyNumber(alice, peer)).not.toBe(before);
   });
 });
 

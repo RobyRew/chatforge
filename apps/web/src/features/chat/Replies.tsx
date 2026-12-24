@@ -84,7 +84,7 @@ export function RepliesSheet({
         <strong>{nameOf(m.senderId)}</strong>
         <time>
           {new Date(m.ts).toLocaleString([], {
-            hour: '2-digit',
+            hour: 'numeric',
             minute: '2-digit',
             day: 'numeric',
             month: 'short',

@@ -39,7 +39,6 @@ export function UsersSection({ me }: AdminSectionProps): ReactNode {
 
   return (
     <Card
-      icon="users"
       title="Users"
       description={`${users.length} ${users.length === 1 ? 'account' : 'accounts'}`}
       flush
@@ -207,7 +206,7 @@ function UserRow(props: {
           {canWrite &&
             !isSelf &&
             (u.status === 'active' ? (
-              <button type="button" className={`${ui.btn} ${ui.sm} ${ui.danger}`} disabled={busy} onClick={() => run(() => api.admin.setStatus(u.id, 'suspended'), onChanged)}>
+              <button type="button" className={`${ui.btn} ${ui.sm}`} disabled={busy} onClick={() => run(() => api.admin.setStatus(u.id, 'suspended'), onChanged)}>
                 Suspend
               </button>
             ) : (

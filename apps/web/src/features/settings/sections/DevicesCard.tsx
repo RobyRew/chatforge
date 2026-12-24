@@ -7,7 +7,7 @@ import { Card, ErrorText, ui } from '../../../ui/kit';
 function when(ms: number | null): string {
   if (!ms) return 'not yet';
   const d = new Date(ms);
-  return d.toDateString() === new Date().toDateString() ? `today ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : d.toLocaleDateString();
+  return d.toDateString() === new Date().toDateString() ? `today ${d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : d.toLocaleDateString();
 }
 
 /**
@@ -51,20 +51,20 @@ export function DevicesCard(): ReactNode {
 
   if (!state.device) {
     return (
-      <Card icon="monitor" title="Devices" description="Open Chat once in this browser to set it up as one of your devices.">
+      <Card title="Devices" description="Open Chat once in this browser to set it up as one of your devices.">
         <p className="cf-form__note">Not set up yet.</p>
       </Card>
     );
   }
   if (!state.device.approved) {
     return (
-      <Card icon="monitor" title="Devices" description="This browser is waiting to be linked.">
+      <Card title="Devices" description="This browser is waiting to be linked.">
         <p className="cf-form__note">Open Chat here to see its code, and enter it on a device you already use.</p>
       </Card>
     );
   }
   return (
-    <Card icon="monitor" title="Devices" description="Every browser you chat in, each with its own encryption keys. Removing one stops it reading anything new.">
+    <Card title="Devices" description="Every browser you chat in, each with its own encryption keys. Removing one stops it reading anything new.">
       <ul className="cf-devices">
         {(devices ?? []).map((d) => (
           <li key={d.id}>

@@ -23,7 +23,7 @@ export function ChatPrivacyCard(): ReactNode {
     });
 
   return (
-    <Card icon="eye" title="Who can see what" description="Applies to all your chats. The server enforces it, not only this app.">
+    <Card title="Who can see what" description="Applies to all your chats. The server enforces it, not only this app.">
       {p && (
         <div className="cf-privacy">
           <div className="cf-privacy__row">
@@ -85,7 +85,7 @@ export function BlockedCard(): ReactNode {
   const load = (): void => run(async () => setList(await api.chat.listBlocked()));
   useEffect(() => load(), []); // eslint-disable-line react-hooks/exhaustive-deps
   return (
-    <Card icon="block" title="Blocked people" description="They are not told. Their messages do not reach you, and they see nothing of your status.">
+    <Card title="Blocked people" description="They are not told. Their messages do not reach you, and they see nothing of your status.">
       {list && list.length === 0 && <p className="cf-form__note">Nobody. Block someone from the ⋯ menu of your chat with them.</p>}
       {list && list.length > 0 && (
         <ul className="cf-blocklist">

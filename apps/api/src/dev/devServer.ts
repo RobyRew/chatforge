@@ -27,6 +27,7 @@ import { user } from '../db/schema';
 import { startFollowing } from '../integrations/nowService';
 import { MemoryBlobStore, setBlobStore } from '../storage/blobStore';
 import { stores } from '../stores';
+import { demoPlan, seedDemo } from './demo';
 
 if (process.env.NODE_ENV === 'production') throw new Error('src/dev/devServer.ts is for local development only');
 
@@ -56,6 +57,7 @@ for (const u of DEV_USERS) {
   stores.sessions.set(`dev:${u.id}`, u.id);
 }
 setBlobStore(new MemoryBlobStore());
+if (process.env.DEV_DEMO) await seedDemo(db);
 
 const app = createApp();
 const dev = new Hono();
@@ -83,6 +85,12 @@ dev.get('/api/dev/login', (c) => {
   if (!known.has(id)) return c.text('unknown dev user', 400);
   setCookie(c, DEV_COOKIE, id, { path: '/', httpOnly: true, sameSite: 'Lax' });
   return c.redirect(safeReturnTo(c.req.query('returnTo')), 302);
+});
+
+// The demo account's messages (see demo.ts); 404 unless the server started with DEV_DEMO=1.
+dev.get('/api/dev/demo', (c) => {
+  const plan = demoPlan();
+  return plan ? c.json(plan) : c.json({ error: 'start the dev server with DEV_DEMO=1' }, 404);
 });
 
 dev.get('/api/auth/sign-out', (c) => {

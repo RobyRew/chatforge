@@ -15,7 +15,7 @@ function localInput(ms: number): string {
 /** "Today 21:00", "Tomorrow 09:00", "Sat 28 Nov 14:30". */
 export function whenLabel(ms: number, now = Date.now()): string {
   const d = new Date(ms);
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const day = new Date(now);
   if (d.toDateString() === day.toDateString()) return `Today ${time}`;
   day.setDate(day.getDate() + 1);
@@ -37,7 +37,7 @@ export function quickTimes(now = Date.now()): Array<{ label: string; at: number 
     { label: 'In 1 hour', at: now + 3_600_000 },
     { label: whenLabel(evening, now), at: evening },
     { label: whenLabel(at(1, 9), now), at: at(1, 9) },
-    { label: `Monday ${new Date(at(monday, 9)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`, at: at(monday, 9) },
+    { label: `Monday ${new Date(at(monday, 9)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`, at: at(monday, 9) },
   ];
   // Soonest first (late in the evening, tomorrow morning comes before tomorrow evening); a Monday that is tomorrow is
   // offered once.

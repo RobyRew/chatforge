@@ -39,7 +39,6 @@ export function RolesSection(): ReactNode {
 
   return (
     <Card
-      icon="layers"
       title="Roles"
       description="Built-in roles plus your own; a role is a set of permissions."
       flush

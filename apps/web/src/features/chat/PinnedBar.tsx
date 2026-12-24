@@ -30,7 +30,7 @@ export function PinnedBar({ pins, messages, onJump, onUnpin }: { pins: number[];
         <span className="cf-pinned__bars" aria-hidden="true">
           {present.length > 1 && present.slice(-4).map((m) => <i key={m.id} className={m.id === current.id ? 'is-on' : undefined} />)}
         </span>
-        <Icon name="pin" size={15} />
+        <Icon name="tack" size={16} />
         <span className="cf-pinned__text">
           <strong>{present.length > 1 ? `Pinned message ${at + 1} of ${present.length}` : 'Pinned message'}</strong>
           <span>{excerpt(current, 90) || 'Message'}</span>

@@ -82,7 +82,7 @@ const ago = (ts: number): string => {
   const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
   if (s < 60) return 'just now';
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
-  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 };
 
 /**
@@ -109,7 +109,7 @@ export function LocationCard({ m, conversationId }: { m: UiMessage; conversation
         <small>
           {loc.acc !== undefined ? `Within ${loc.acc} m` : ''}
           {live && loc.updatedAt ? `${loc.acc !== undefined ? ' · ' : ''}updated ${ago(loc.updatedAt)}` : ''}
-          {active ? ` · until ${new Date(loc.live!).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+          {active ? ` · until ${new Date(loc.live!).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : ''}
         </small>
         {m.mine && active && m.seq !== null && (
           <button type="button" className="cf-linkbtn" onClick={() => void chatClient.stopLiveLocation(conversationId, m.seq!)}>

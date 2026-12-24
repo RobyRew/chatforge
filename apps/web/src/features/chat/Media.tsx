@@ -16,7 +16,7 @@ export async function saveAttachment(att: AttachmentRef): Promise<void> {
 }
 
 /** Decrypts on demand and reports the blob: URL, its loading state and any error. */
-function useDecrypted(att: AttachmentRef | undefined, auto: boolean): { url: string | null; error: string | null; loading: boolean; load: () => void } {
+export function useDecrypted(att: AttachmentRef | undefined, auto: boolean): { url: string | null; error: string | null; loading: boolean; load: () => void } {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -347,6 +347,8 @@ export function Lightbox({
     const d = ref.current;
     if (!d) return;
     if (!d.open) d.showModal();
+    // The viewer itself, not its first button: Escape and the arrows work at once and no button starts ringed.
+    d.focus();
     // `close` is dispatched asynchronously; React's development double mount reopens the dialog in between, so only a
     // close that left it shut counts (the same guard as ui/Sheet).
     const closed = (): void => {
@@ -373,6 +375,7 @@ export function Lightbox({
     <dialog
       ref={ref}
       className="cf-lightbox"
+      tabIndex={-1}
       aria-label="Media viewer"
       onClick={(e) => {
         if (e.target === e.currentTarget || (e.target as HTMLElement).classList.contains('cf-lightbox__stage')) ref.current?.close();

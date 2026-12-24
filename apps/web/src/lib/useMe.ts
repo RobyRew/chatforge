@@ -1,34 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
-import { api, ApiError, type Me } from './api';
-import { useSession } from './authClient';
+import { useCallback } from 'react';
+import type { Me } from './api';
+import { refreshSession, useSessionState } from './session';
 
 /**
- * Current user + **server-computed** effective permissions (from /api/me). `null` when signed out.
- * Re-fetches whenever the session changes (login/logout), so permission-gated UI such as the navbar
- * Admin link updates live. The server is always the real gate — this only drives UX.
+ * Current user + **server-computed** effective permissions (from /api/me). `null` when signed out. The server is
+ * always the real gate; this only drives what is shown.
  */
 export function useMe(): { me: Me | null; loading: boolean; refresh: () => Promise<void>; can: (perm: string) => boolean } {
-  const { data, isPending } = useSession();
-  const sessionId = data?.user?.id ?? null;
-  const [me, setMe] = useState<Me | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      setMe(await api.me());
-    } catch (e) {
-      if (!(e instanceof ApiError)) throw e;
-      setMe(null); // 401 (signed out) or other
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (isPending) return; // wait for the session cookie to resolve first
-    void refresh();
-  }, [sessionId, isPending, refresh]);
-
-  return { me, loading: loading || isPending, refresh, can: (perm: string) => !!me?.permissions.includes(perm) };
+  const { me, loading } = useSessionState();
+  const can = useCallback((perm: string) => !!me?.permissions.includes(perm), [me]);
+  return { me, loading, refresh: refreshSession, can };
 }

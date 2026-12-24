@@ -37,7 +37,6 @@ export function ReportsSection(): ReactNode {
 
   return (
     <Card
-      icon="flag"
       title="Reports"
       description="What people reported, with only the messages they chose to attach."
       actions={

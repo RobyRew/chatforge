@@ -1,0 +1,2243 @@
+/* The chat page: list, conversation, messages, composer, the info panel and the seal. */
+
+/* ============================================================ frame */
+
+.cf-chat-host {
+  container: cf-chat / inline-size;
+  height: 100dvh;
+}
+.cf-chat {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: 100%;
+  overflow: hidden;
+}
+.cf-pane {
+  position: relative;
+  display: none;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.cf-pane--thread {
+  z-index: 1;
+  background: var(--cf-sheet);
+}
+.cf-chat[data-focus='list'] .cf-pane--list,
+.cf-chat[data-focus='thread'] .cf-pane--thread {
+  display: flex;
+}
+/* One pane at a time: the list leaves room for the tab bar. */
+@container cf-chat (max-width: 679px) {
+  .cf-pane--list .cf-pane__scroll {
+    padding-bottom: calc(var(--tabs-h) + env(safe-area-inset-bottom) + 1rem);
+  }
+}
+@container cf-chat (min-width: 680px) {
+  .cf-chat {
+    grid-template-columns: min(var(--list-w, 336px), 42cqi) minmax(0, 1fr);
+  }
+  .cf-chat .cf-pane--list,
+  .cf-chat .cf-pane--thread {
+    display: flex;
+  }
+  /* The conversation is a sheet lying on the ground the rail and the list share. */
+  .cf-chat .cf-pane--thread {
+    margin: 8px 8px 8px 0;
+    overflow: hidden;
+    border-radius: 16px;
+    box-shadow:
+      0 0 0 1px var(--cf-sheet-line),
+      var(--rw-e1);
+  }
+  .cf-back {
+    display: none !important;
+  }
+}
+.cf-handle {
+  position: absolute;
+  inset: 0 -4px 0 auto;
+  z-index: 6;
+  display: none;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.cf-handle::after {
+  content: '';
+  position: absolute;
+  inset: 50% 3px auto;
+  height: 2.5rem;
+  border-radius: 3px;
+  background: var(--ink-3);
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity 0.15s var(--rw-ease);
+}
+.cf-handle:hover::after,
+.cf-handle:active::after,
+.cf-handle:focus-visible::after {
+  opacity: 1;
+}
+.cf-handle:focus-visible {
+  outline: none;
+}
+.cf-handle:focus-visible::after {
+  background: var(--accent);
+}
+@container cf-chat (min-width: 680px) {
+  .cf-handle {
+    display: block;
+  }
+}
+
+/* ============================================================ list */
+
+.cf-pane__head {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 3.75rem;
+  padding: 0.6rem 0.75rem 0.35rem 1rem;
+}
+.cf-pane__title {
+  margin: 0;
+  font-size: 1.375rem;
+  font-weight: 700;
+  letter-spacing: -0.022em;
+}
+.cf-pane__sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  color: var(--ink-3);
+  font-size: 0.78rem;
+}
+.cf-pane__headactions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.15rem;
+  margin-left: auto;
+}
+.cf-newbtn {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-left: 0.3rem;
+  border: 0;
+  border-radius: 11px;
+  background: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+}
+.cf-newbtn:hover {
+  background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+}
+.cf-pane__search {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0 0.75rem 0.5rem;
+  padding: 0 0.45rem 0 0.75rem;
+  border-radius: 12px;
+  background: var(--rw-fill-2);
+  color: var(--ink-3);
+}
+.cf-pane__search:focus-within {
+  background: var(--panel);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.cf-pane__searchfield {
+  flex: 1;
+  min-width: 0;
+  height: 2.375rem;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.92rem;
+}
+.cf-pane__searchfield::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+.cf-pane__kbd {
+  display: inline-flex;
+  gap: 2px;
+  padding: 0.2rem;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  cursor: pointer;
+}
+@media (hover: none) {
+  .cf-pane__kbd {
+    display: none;
+  }
+}
+.cf-pane__note {
+  padding: 0 0.75rem 0.5rem;
+}
+.cf-pane__scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 0.5rem 0.75rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rw-fill-3) transparent;
+}
+
+/* Stories scroll away with the list; the filters stay. */
+.cf-storybar {
+  display: flex;
+  gap: 0.35rem;
+  margin-inline: -0.5rem;
+  padding: 0.35rem 0.75rem 0.5rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.cf-storybar__item {
+  display: grid;
+  flex: none;
+  justify-items: center;
+  gap: 0.3rem;
+  width: 4.1rem;
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
+}
+.cf-storybar__ring {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 1.5px var(--rw-fill-3);
+}
+.cf-storybar__ring.is-new {
+  box-shadow: inset 0 0 0 2.5px var(--accent);
+}
+.cf-storybar__ring.is-none {
+  box-shadow: none;
+}
+.cf-storybar__plus {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--ground);
+  color: var(--on-accent);
+}
+.cf-storybar__name {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 0.74rem;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-filters {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  gap: 0.15rem;
+  /* Two pixels short of the pane's edge, where the conversation's hairline is. */
+  margin: 0 calc(2px - 0.5rem) 0.25rem -0.5rem;
+  padding: 0.25rem 0.5rem 0.4rem;
+  overflow-x: auto;
+  background: var(--ground);
+  scrollbar-width: none;
+}
+.cf-filter {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 1.9rem;
+  padding: 0 0.7rem;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cf-filter:hover {
+  background: var(--rw-fill);
+  color: var(--ink);
+}
+.cf-filter[aria-pressed='true'] {
+  background: var(--rw-fill-3);
+  color: var(--ink);
+}
+.cf-filter--icon {
+  margin-left: auto;
+  padding: 0 0.5rem;
+  color: var(--ink-3);
+}
+.cf-filter__count {
+  color: var(--ink-3);
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
+.cf-filter[aria-pressed='true'] .cf-filter__count {
+  color: var(--ink-2);
+}
+
+.cf-listentry,
+.cf-listback {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 2.6rem;
+  padding: 0 0.65rem 0 calc(0.65rem + 13px);
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-listentry > span:nth-of-type(1) {
+  flex: 1;
+  padding-left: 0.8rem;
+}
+.cf-listback {
+  padding-left: 0.4rem;
+  color: var(--ink);
+  font-weight: 650;
+}
+.cf-listentry:hover,
+.cf-listback:hover {
+  background: var(--rw-fill);
+}
+.cf-listentry__count {
+  color: var(--ink-3);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.cf-list-note {
+  margin: 0.25rem 0.65rem 0.6rem;
+  color: var(--ink-2);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+.cf-list-head {
+  margin: 0.75rem 0.65rem 0.25rem;
+  color: var(--ink-3);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.cf-list-none {
+  margin: 0;
+  padding: 0.6rem 0.65rem;
+  color: var(--ink-3);
+  font-size: 0.88rem;
+  list-style: none;
+}
+.cf-list-empty {
+  display: grid;
+  justify-items: start;
+  gap: 0.6rem;
+  margin: 0;
+  padding: 0.85rem 0.65rem;
+  color: var(--ink-2);
+  font-size: 0.9rem;
+  line-height: 1.55;
+  list-style: none;
+}
+.cf-list-empty p {
+  margin: 0;
+}
+.cf-list-empty a {
+  color: var(--accent);
+}
+
+.cf-rows {
+  display: grid;
+  gap: 1px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cf-rowwrap {
+  position: relative;
+}
+.cf-row,
+.cf-row__hit {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-width: 0;
+  padding: 0.5rem 0.65rem;
+  border: 0;
+  border-radius: 13px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
+.cf-row:hover,
+.cf-row--split:hover {
+  background: var(--rw-fill);
+}
+/* The open chat's row takes the sheet's surface, so the two read as one thing. */
+.cf-row.is-active {
+  background: var(--cf-sheet);
+  box-shadow:
+    0 0 0 1px var(--cf-sheet-line),
+    var(--rw-e1);
+}
+.cf-row--split {
+  position: relative;
+  gap: 0;
+  padding: 0;
+}
+.cf-row__hit {
+  flex: 1;
+  background: transparent !important;
+}
+.cf-row__avatar {
+  position: relative;
+  display: grid;
+  flex: none;
+}
+.cf-row__main {
+  display: grid;
+  flex: 1;
+  gap: 0.1rem;
+  min-width: 0;
+}
+.cf-row__top {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+.cf-row__title {
+  overflow: hidden;
+  font-size: 0.94rem;
+  font-weight: 600;
+  letter-spacing: -0.006em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-row.is-unread .cf-row__title {
+  font-weight: 700;
+}
+.cf-row__emoji {
+  flex: none;
+  font-size: 0.85rem;
+}
+.cf-row__time {
+  flex: none;
+  margin-left: auto;
+  padding-left: 0.3rem;
+  color: var(--ink-3);
+  font-size: 0.75rem;
+}
+.cf-row.is-unread:not(.is-muted) .cf-row__time {
+  color: var(--accent);
+  font-weight: 600;
+}
+.cf-row__bottom {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  min-height: 1.25rem;
+}
+.cf-row__sub {
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 0.845rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-row__bottom > .cf-row__sub {
+  flex: 1;
+  min-width: 0;
+}
+.cf-row.is-unread .cf-row__sub {
+  color: var(--ink-2);
+}
+.cf-row__sub.is-typing {
+  color: var(--accent);
+}
+.cf-row__draft {
+  color: var(--cf-warn);
+  font-weight: 600;
+}
+.cf-row__glyph,
+.cf-row__pin {
+  flex: none;
+  color: var(--ink-3);
+}
+.cf-row.is-muted .cf-row__title {
+  color: var(--ink-2);
+}
+.cf-row--hit .cf-row__sub {
+  display: -webkit-box;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.cf-row__tools {
+  position: absolute;
+  inset: 0 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 0.1rem;
+  padding: 0 0.35rem 0 1.5rem;
+  border-radius: 0 13px 13px 0;
+  background: linear-gradient(90deg, transparent, var(--cf-hover) 1.25rem);
+  opacity: 0;
+  transition: opacity 0.15s var(--rw-ease);
+}
+.cf-row--split:hover .cf-row__tools,
+.cf-row--split:focus-within .cf-row__tools {
+  opacity: 1;
+}
+.cf-row__more {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.5rem;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 24px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--rw-fill-2);
+  color: var(--ink-2);
+  opacity: 0;
+  cursor: pointer;
+}
+.cf-row__more:hover {
+  color: var(--ink);
+}
+.cf-rowwrap:hover .cf-row__more,
+.cf-row__more:focus-visible {
+  opacity: 1;
+}
+/* The button takes the time's place, not a spot on top of it. */
+@media (hover: hover) {
+  .cf-rowwrap:has(.cf-row__more):hover .cf-row__time,
+  .cf-rowwrap:has(.cf-row__more:focus-visible) .cf-row__time {
+    visibility: hidden;
+  }
+}
+@media (hover: none) {
+  .cf-row__more {
+    display: none;
+  }
+  .cf-row__tools {
+    position: static;
+    padding-left: 0;
+    background: none;
+    opacity: 1;
+  }
+}
+[data-density='compact'] .cf-row,
+[data-density='compact'] .cf-row__hit {
+  padding-block: 0.28rem;
+}
+[data-density='compact'] .cf-row__avatar > .cf-avatar {
+  width: 34px !important;
+  height: 34px !important;
+  font-size: 13px !important;
+}
+
+.cf-badge {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.72rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.cf-badge.is-muted {
+  background: var(--rw-fill-3);
+  color: var(--ink-2);
+}
+.cf-badge:empty {
+  width: 10px;
+  min-width: 10px;
+  height: 10px;
+  padding: 0;
+}
+/* Only being there is worth a mark: an offline dot on every picture said nothing. */
+.cf-presence {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 13px;
+  height: 13px;
+  border: 2.5px solid var(--ground);
+  border-radius: 999px;
+  background: var(--cf-ok);
+}
+.cf-presence.is-away {
+  background: var(--cf-warn);
+}
+.cf-presence.is-offline {
+  display: none;
+}
+.cf-row.is-active .cf-presence,
+.cf-topbar .cf-presence {
+  border-color: var(--cf-sheet);
+}
+
+.cf-tabpane {
+  display: grid;
+  gap: 0.35rem;
+}
+.cf-tabpane__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0 0.25rem 0.5rem 0.5rem;
+}
+.cf-tabpane__hint {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+.cf-tabpane > .cf-inline-form {
+  padding: 0 0.3rem 0.35rem;
+}
+
+/* The list's shape while the session is read. */
+.cf-skel {
+  gap: 0.35rem;
+  padding: 1rem;
+}
+.cf-skel > *,
+.cf-skel i,
+.cf-skel em {
+  display: block;
+}
+.cf-skel__title,
+.cf-skel__field,
+.cf-skel i,
+.cf-skel em {
+  border-radius: 8px;
+  background: var(--rw-fill);
+}
+.cf-skel__title {
+  width: 5.5rem;
+  height: 1.5rem;
+}
+.cf-skel__field {
+  height: 2.375rem;
+  margin: 0.75rem 0;
+  border-radius: 12px;
+}
+.cf-skel .cf-skel__row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.45rem 0;
+}
+.cf-skel i {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+}
+.cf-skel b {
+  display: grid;
+  flex: 1;
+  gap: 0.45rem;
+}
+.cf-skel em {
+  height: 0.7rem;
+}
+
+.cf-empty {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  justify-items: center;
+  gap: 0.4rem;
+  padding: 2rem;
+  text-align: center;
+}
+.cf-empty__title {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.cf-empty__text {
+  max-width: 24rem;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 0.94rem;
+  line-height: 1.55;
+}
+.cf-empty__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
+.cf-empty__kbd {
+  display: inline-flex;
+  gap: 2px;
+}
+@media (hover: none) {
+  .cf-empty__kbd {
+    display: none;
+  }
+}
+
+/* ============================================================ conversation */
+
+.cf-threadpane {
+  container: cf-thread / inline-size;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.cf-thread {
+  /* The reading column: the messages, the composer and what sits between them share its edges. */
+  --col: 48rem;
+  --edge: max(1rem, calc((100% - var(--col)) / 2));
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.cf-topbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  min-height: 3.75rem;
+  padding: 0.4rem 0.75rem;
+  border-bottom: 1px solid var(--hair-soft);
+}
+.cf-topbar__who {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.75rem;
+  min-width: 0;
+  padding: 0.25rem 0.5rem 0.25rem 0.35rem;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-topbar__who:hover {
+  background: var(--rw-fill);
+}
+.cf-topbar__avatar {
+  position: relative;
+  display: grid;
+  flex: none;
+}
+.cf-topbar__titles {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.cf-topbar > .cf-topbar__titles {
+  margin-right: auto;
+}
+.cf-topbar__title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1rem;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-topbar__title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cf-topbar__verified {
+  color: var(--cf-ok);
+}
+.cf-topbar__sub {
+  display: flex;
+  gap: 0.75rem;
+  margin: 0;
+  overflow: hidden;
+  color: var(--ink-3);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.cf-topbar__sub > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cf-topbar__sub > span:first-child {
+  flex: none;
+}
+.cf-topbar__sub > .is-online {
+  color: var(--cf-ok);
+}
+.cf-topbar__sub > .is-typing {
+  color: var(--accent);
+}
+.cf-topbar__timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+}
+.cf-topbar__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.1rem;
+}
+.cf-topbar__actions > span {
+  position: relative;
+  display: inline-flex;
+}
+.cf-topbar__info > .cf-badge {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  background: var(--cf-warn);
+  color: var(--ground);
+  font-size: 0.66rem;
+}
+.cf-topbar .cf-iconbtn[aria-pressed='true'] {
+  background: var(--rw-fill-3);
+  color: var(--ink);
+}
+.cf-back {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  margin-left: -0.4rem;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+.cf-back > span {
+  display: none;
+}
+.cf-back:hover {
+  background: var(--rw-fill);
+}
+.cf-chipbtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  height: 34px;
+  margin-right: 0.25rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 10px;
+  background: var(--rw-fill-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cf-chipbtn.is-changed {
+  background: color-mix(in oklab, var(--cf-warn) 18%, transparent);
+  color: var(--cf-warn);
+}
+.cf-linkpick {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--ink-3);
+}
+.cf-linkpick .rw-field {
+  width: auto;
+  max-width: 14rem;
+  padding: 0.32rem 1.8rem 0.32rem 0.6rem;
+  font-size: 0.84rem;
+}
+@container cf-thread (max-width: 519px) {
+  .cf-topbar__actions > .cf-topbar__wide {
+    display: none;
+  }
+  .cf-chipbtn > span {
+    display: none;
+  }
+  .cf-chipbtn {
+    width: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+}
+@container cf-chat (max-width: 519px) {
+  .cf-linkpick > .cf-icon {
+    display: none;
+  }
+  .cf-linkpick .rw-field {
+    max-width: 8.5rem;
+  }
+}
+
+.cf-tsearch,
+.cf-pinned {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.3rem var(--edge);
+  border-bottom: 1px solid var(--hair-soft);
+  color: var(--ink-3);
+}
+.cf-tsearch__field {
+  flex: 1;
+  min-width: 0;
+  height: 2.25rem;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.92rem;
+}
+.cf-tsearch__count {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+.cf-tsearch .cf-iconbtn:nth-last-child(2) .cf-icon {
+  transform: rotate(90deg);
+}
+.cf-pinned__main {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 0.6rem;
+  min-width: 0;
+  margin-left: -0.4rem;
+  padding: 0.3rem 0.4rem;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-3);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-pinned__main:hover {
+  background: var(--rw-fill);
+}
+.cf-pinned__bars {
+  display: grid;
+  gap: 2px;
+  align-self: stretch;
+  width: 3px;
+}
+.cf-pinned__bars:empty {
+  display: none;
+}
+.cf-pinned__bars > i {
+  border-radius: 2px;
+  background: var(--rw-fill-3);
+}
+.cf-pinned__bars > i.is-on {
+  background: var(--accent);
+}
+.cf-pinned__text {
+  display: flex;
+  gap: 0.6rem;
+  min-width: 0;
+  font-size: 0.86rem;
+}
+.cf-pinned__text > strong {
+  flex: none;
+  color: var(--ink);
+  font-weight: 600;
+}
+.cf-pinned__text > span {
+  overflow: hidden;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cf-thread__viewport {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.cf-thread__body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rw-fill-3) transparent;
+}
+.cf-thread__inner {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  padding: 0.75rem var(--edge) 1rem;
+}
+/* A short chat sits on the composer, where the next message will appear. */
+.cf-thread__inner > :first-child {
+  margin-top: auto;
+}
+.cf-thread__inner > .cf-banner,
+.cf-thread__inner > .cf-loading {
+  margin-block: 0.75rem;
+}
+.cf-thread__hello {
+  display: grid;
+  justify-items: center;
+  gap: 0.35rem;
+  margin-block: auto;
+  padding: 2rem 0;
+  text-align: center;
+}
+.cf-thread__hello p {
+  max-width: 24rem;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+.cf-thread__hello .cf-thread__hellotitle {
+  margin-top: 0.6rem;
+  color: var(--ink);
+  font-size: 1.25rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+/* The date of what is on screen stays at the top while its day scrolls by. */
+.cf-dayblock {
+  display: flex;
+  flex-direction: column;
+}
+.cf-day {
+  position: sticky;
+  top: 0.35rem;
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  padding: 1rem 0 0.35rem;
+  pointer-events: none;
+}
+.cf-day > span {
+  padding: 0.24rem 0.75rem;
+  border-radius: 999px;
+  background: var(--cf-sheet);
+  box-shadow: 0 0 0 1px var(--hair-soft);
+  color: var(--ink-2);
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+.cf-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin: 1rem 0 0.35rem;
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+.cf-unread-divider::before,
+.cf-unread-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: color-mix(in oklab, var(--accent) 45%, transparent);
+}
+.cf-service {
+  display: flex;
+  justify-content: center;
+  padding: 0.7rem 0 0.35rem;
+}
+.cf-service > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  max-width: min(92%, 32rem);
+  color: var(--ink-3);
+  font-size: 0.8rem;
+}
+.cf-service button {
+  overflow: hidden;
+  max-width: 16rem;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.cf-earlier {
+  align-self: center;
+  margin: 0.75rem 0;
+  padding: 0.4rem 0.95rem;
+  border: 0;
+  border-radius: 10px;
+  background: var(--rw-fill-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cf-earlier:hover {
+  background: var(--rw-fill-3);
+}
+
+/* On its own (not above a menu) the reactions row is the whole popover. */
+.cf-sheet:has(.cf-sheet__body > .cf-quick) .cf-sheet__body {
+  padding: 0.3rem;
+}
+.cf-sheet__body > .cf-quick {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* ============================================================ messages */
+
+.cf-msg {
+  position: relative;
+  padding-top: 0.6rem;
+}
+.cf-msg.is-cont {
+  padding-top: 0.14rem;
+}
+[data-density='compact'] .cf-msg {
+  padding-top: 0.35rem;
+}
+[data-density='compact'] .cf-msg.is-cont {
+  padding-top: 0.1rem;
+}
+.cf-msg__line {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  gap: 0.4rem;
+  touch-action: pan-y;
+  transform: translateX(var(--swipe, 0));
+  transition: transform 0.18s var(--rw-ease);
+}
+.cf-msg--out .cf-msg__line {
+  flex-direction: row-reverse;
+}
+.cf-msg__swipe {
+  position: absolute;
+  top: 50%;
+  left: -2.4rem;
+  display: grid;
+  place-items: center;
+  width: 1.9rem;
+  height: 1.9rem;
+  margin-top: -0.95rem;
+  border-radius: 999px;
+  background: var(--rw-fill-2);
+  color: var(--ink-2);
+  opacity: 0;
+}
+.cf-msg__line.is-armed > .cf-msg__swipe {
+  background: var(--accent);
+  color: var(--on-accent);
+  opacity: 1;
+}
+.cf-msg__avatar {
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
+.cf-msg.has-avatar > :not(.cf-msg__line) {
+  margin-left: calc(28px + 0.4rem);
+}
+
+/* Own messages carry the one strong colour. The tokens are set again inside, so everything a bubble can hold (a
+   quote, a poll, a voice note, a link) keeps its own rules and still reads on it. */
+.cf-bubble {
+  position: relative;
+  min-width: 0;
+  max-width: min(76%, 34rem);
+  padding: 0.45rem 0.8rem;
+  border-radius: 18px;
+  /* The page's hairlines disappear on a raised fill. */
+  --hair: color-mix(in oklab, var(--cf-ink) 18%, transparent);
+  --hair-soft: color-mix(in oklab, var(--cf-ink) 10%, transparent);
+  background: var(--cf-raised);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  -webkit-touch-callout: none;
+}
+.cf-msg--out .cf-bubble {
+  --ink: #fff;
+  --ink-2: rgb(255 255 255 / 0.88);
+  --ink-3: rgb(255 255 255 / 0.84);
+  --accent: #fff;
+  --on-accent: var(--mine);
+  --accent-soft: rgb(255 255 255 / 0.16);
+  --panel: var(--mine);
+  --hair: rgb(255 255 255 / 0.4);
+  --hair-soft: rgb(255 255 255 / 0.2);
+  --rw-fill: rgb(255 255 255 / 0.1);
+  --rw-fill-2: rgb(255 255 255 / 0.15);
+  --rw-fill-3: rgb(255 255 255 / 0.24);
+  /* Darker, not lighter, under a quote: white text keeps its contrast. */
+  --cf-quote: rgb(0 0 0 / 0.18);
+  --cf-quote-on: rgb(0 0 0 / 0.28);
+  --cf-ok: #a9f0cb;
+  --cf-warn: #ffdf9e;
+  --cf-error: #ffd3d6;
+  background: var(--mine);
+}
+/* A group of messages is one shape: tight corners inside it, the open corner on the last. */
+.cf-msg--in.is-cont .cf-bubble {
+  border-top-left-radius: 6px;
+}
+.cf-msg--out.is-cont .cf-bubble {
+  border-top-right-radius: 6px;
+}
+.cf-msg--in .cf-bubble {
+  border-bottom-left-radius: 6px;
+}
+.cf-msg--out .cf-bubble {
+  border-bottom-right-radius: 6px;
+}
+.cf-msg.is-pending .cf-bubble {
+  opacity: 0.6;
+}
+.cf-msg.is-flash .cf-bubble {
+  animation: cf-flash 1.5s var(--rw-ease);
+}
+.cf-msg--in.is-mention .cf-bubble {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.cf-bubble__who {
+  margin: 0 0 0.05rem;
+  color: oklch(var(--who-l) 0.12 var(--who-hue, 220));
+  font-size: 0.82rem;
+  font-weight: 650;
+}
+.cf-bubble__text {
+  margin: 0;
+  font-size: 0.95rem;
+  line-height: 1.42;
+  white-space: pre-wrap;
+}
+.cf-bubble__text a {
+  color: var(--accent);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+.cf-bubble__text u {
+  text-underline-offset: 2px;
+}
+.cf-bubble__text code {
+  padding: 0.05rem 0.3rem;
+  border-radius: 5px;
+  background: var(--rw-fill-2);
+  font: 0.85em var(--g-mono);
+}
+.cf-bubble__time {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.2rem;
+  margin-top: 0.1rem;
+  color: var(--ink-3);
+  font-size: 0.7rem;
+  line-height: 1rem;
+  white-space: nowrap;
+}
+/* The time ends the last line of text. A spacer of its width (set by Bubble.tsx) wraps with the words, so a full
+   last line pushes the time onto one of its own instead of running under it. */
+.cf-bubble.is-inline > .cf-bubble__time {
+  position: absolute;
+  right: 0.7rem;
+  bottom: 0.35rem;
+  margin: 0;
+}
+.cf-bubble.is-inline .cf-bubble__text > p:last-child::after,
+.cf-bubble.is-inline > p.cf-bubble__text::after {
+  content: '';
+  display: inline-block;
+  width: var(--meta-w);
+  height: 0.8rem;
+}
+.cf-bubble.is-inline .cf-bubble__text > :last-child:not(p) {
+  margin-bottom: 1.1rem;
+}
+.cf-ticks {
+  display: inline-flex;
+}
+.cf-ticks.is-failed {
+  color: var(--cf-error);
+}
+/* Read: the two ticks in full strength; sent and delivered stay quiet. */
+.cf-msg--out .cf-ticks.is-read {
+  color: var(--cf-read);
+}
+.cf-bubble__reply,
+.cf-bubble__story {
+  position: relative;
+  display: grid;
+  width: 100%;
+  margin: 0.1rem 0 0.35rem;
+  padding: 0.35rem 0.65rem 0.35rem 0.8rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: 10px;
+  background: var(--cf-quote, var(--rw-fill-2));
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.84rem;
+  text-align: left;
+}
+.cf-bubble__reply {
+  cursor: pointer;
+}
+.cf-bubble__reply::before,
+.cf-bubble__story::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--accent);
+}
+.cf-bubble__reply:hover {
+  background: var(--cf-quote-on, var(--rw-fill-3));
+}
+.cf-bubble__replywho {
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 650;
+}
+.cf-bubble__replytext {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-bubble.is-card {
+  width: min(76%, 23rem);
+}
+/* One to three emoji: no bubble. */
+.cf-bubble:has(> .cf-bubble__text--emoji):not(:has(> .cf-bubble__reply, > .cf-bubble__fwd, > .cf-bubble__who)) {
+  padding-inline: 0.2rem;
+  background: transparent;
+}
+.cf-msg--out .cf-bubble:is(.is-sticker, .is-deleted, :has(> .cf-bubble__text--emoji):not(:has(> .cf-bubble__reply, > .cf-bubble__fwd))) {
+  --ink: var(--cf-ink);
+  --ink-2: var(--cf-ink-2);
+  --ink-3: var(--cf-ink-3);
+  --cf-read: var(--cf-accent);
+  color: var(--ink);
+}
+
+/* Photos and videos run to the bubble's edge; alone they are the bubble, and the time lies on them. */
+.cf-media {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-width: 8rem;
+  max-width: 100%;
+  min-height: 5rem;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 14px;
+  background: var(--rw-fill-2);
+  color: inherit;
+  cursor: pointer;
+}
+.cf-bubble.is-photo {
+  max-width: min(76%, 22rem);
+  padding: 4px;
+}
+.cf-bubble.is-photo > :not(.cf-media, .cf-bubble__time) {
+  margin-inline: 0.5rem;
+}
+.cf-bubble.is-photo > .cf-bubble__reply {
+  width: calc(100% - 1rem);
+}
+.cf-bubble.is-photo > .cf-bubble__who {
+  margin-block: 0.25rem;
+}
+.cf-bubble.is-photo > .cf-bubble__text {
+  margin-block: 0.4rem 0.3rem;
+}
+.cf-bubble.is-photo.is-inline > .cf-bubble__time {
+  bottom: 0.55rem;
+}
+.cf-bubble.is-photo:not(.is-inline) > .cf-bubble__time {
+  position: absolute;
+  right: 0.6rem;
+  bottom: 0.6rem;
+  margin: 0;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.58);
+  color: #fff;
+}
+.cf-bubble.is-photo:not(.is-inline) .cf-ticks.is-read {
+  color: #9dc0ff;
+}
+.cf-bubble.is-bare {
+  padding: 0;
+  background: none !important;
+}
+.cf-bubble.is-bare > .cf-media {
+  border-radius: 18px;
+}
+.cf-msg--in .cf-bubble.is-bare > .cf-media {
+  border-bottom-left-radius: 6px;
+}
+.cf-msg--out .cf-bubble.is-bare > .cf-media {
+  border-bottom-right-radius: 6px;
+}
+.cf-media__thumb {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(10px);
+  transform: scale(1.1);
+}
+.cf-media__img {
+  position: relative;
+  display: block;
+  max-width: 100%;
+  max-height: 24rem;
+  object-fit: cover;
+}
+.cf-media.has-box .cf-media__img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+}
+.cf-media__spin {
+  position: relative;
+}
+.cf-media__play {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.58);
+  color: #fff;
+}
+.cf-media__badge {
+  position: absolute;
+  left: 0.5rem;
+  top: 0.5rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.58);
+  color: #fff;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+/* React, reply and the rest, beside the message under the pointer. */
+.cf-msg__tools {
+  display: flex;
+  flex: none;
+  align-self: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s var(--rw-ease);
+}
+.cf-msg__tools > button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.cf-msg__tools > button:hover {
+  background: var(--rw-fill-2);
+  color: var(--ink);
+}
+.cf-msg__line:hover > .cf-msg__tools,
+.cf-msg__tools:focus-within {
+  opacity: 1;
+}
+@media (hover: none) {
+  .cf-msg__tools {
+    display: none;
+  }
+  .cf-bubble,
+  .cf-bubble.is-photo {
+    max-width: min(84%, 34rem);
+  }
+}
+.cf-reactions {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-top: -0.35rem;
+  padding-inline: 0.5rem;
+}
+.cf-msg--out .cf-reactions {
+  justify-content: flex-end;
+}
+.cf-reaction {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 1.6rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 999px;
+  background: var(--cf-raised);
+  box-shadow: 0 0 0 2px var(--cf-sheet);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+.cf-reaction > span {
+  font-size: 0.75rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.cf-reaction.is-mine {
+  background: color-mix(in oklab, var(--accent) 24%, var(--cf-sheet));
+  color: var(--ink);
+}
+.cf-msg__replies {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  width: fit-content;
+  margin-top: 0.25rem;
+  padding: 0.2rem 0.65rem;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cf-msg__replies:hover {
+  background: var(--rw-fill);
+}
+.cf-msg--out .cf-msg__replies {
+  margin-left: auto;
+}
+.cf-msg.is-failed .cf-bubble {
+  box-shadow: 0 0 0 1.5px var(--rw-danger);
+}
+.cf-msg__failed {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  margin-top: 0.3rem;
+  color: var(--cf-error);
+  font-size: 0.82rem;
+}
+.cf-msg__failed button {
+  padding: 0.1rem 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.cf-typing {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.6rem;
+  color: var(--ink-3);
+  font-size: 0.82rem;
+}
+.cf-typing__dots {
+  display: inline-flex;
+  gap: 3px;
+  padding: 0.65rem 0.75rem;
+  border-radius: 18px 18px 18px 6px;
+  background: var(--cf-raised);
+}
+.cf-typing__dots > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ink-3);
+  animation: cf-dot 1.2s ease-in-out infinite;
+}
+.cf-typing__dots > i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.cf-typing__dots > i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.cf-tobottom {
+  position: absolute;
+  right: max(1rem, calc((100% - 48rem) / 2 - 3.5rem));
+  bottom: 0.75rem;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--cf-raised);
+  box-shadow:
+    0 0 0 1px var(--hair-soft),
+    var(--rw-e2);
+  color: var(--ink);
+  cursor: pointer;
+}
+.cf-tobottom__badge {
+  position: absolute;
+  top: -7px;
+  right: -4px;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+}
+.cf-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 1rem;
+  z-index: 6;
+  max-width: calc(100% - 2rem);
+  padding: 0.55rem 1rem;
+  border-radius: 12px;
+  background: var(--cf-ink);
+  color: var(--cf-sheet);
+  font-size: 0.86rem;
+  font-weight: 550;
+  transform: translateX(-50%);
+  box-shadow: var(--rw-e3);
+}
+
+/* ============================================================ composer */
+
+.cf-composer {
+  position: relative;
+  flex: none;
+  padding: 0.25rem var(--edge) calc(0.85rem + env(safe-area-inset-bottom));
+}
+.cf-composer__box {
+  border-radius: 22px;
+  background: var(--cf-field);
+  box-shadow: inset 0 0 0 1px var(--hair);
+  transition: box-shadow 0.15s var(--rw-ease);
+}
+.cf-composer__box:focus-within {
+  box-shadow: inset 0 0 0 1.5px var(--ink-3);
+}
+.cf-composer__row {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.15rem;
+  padding: 4px;
+}
+.cf-composer__row > .cf-iconbtn {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+}
+.cf-composer__fieldwrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.cf-composer__field {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  max-height: 160px;
+  padding: 0.5rem 2.6rem 0.5rem 0.4rem;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.95rem;
+  line-height: 1.4;
+  resize: none;
+  scrollbar-width: thin;
+}
+.cf-composer__field::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+/* A 16 px field: iOS zooms the page into anything smaller. */
+@media (pointer: coarse) {
+  .cf-composer__field,
+  .cf-pane__searchfield,
+  .cf-tsearch__field {
+    font-size: max(16px, 1rem);
+  }
+}
+.cf-composer__emoji {
+  position: absolute;
+  right: 0.15rem;
+  bottom: 2px;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.cf-composer__emoji:hover {
+  background: var(--rw-fill-2);
+  color: var(--ink);
+}
+.cf-composer__reply {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0.4rem 0.4rem 0;
+  padding: 0.35rem 0.3rem 0.35rem 0.9rem;
+  overflow: hidden;
+  border-radius: 16px 16px 10px 10px;
+  background: var(--rw-fill);
+}
+.cf-composer__reply::before {
+  content: '';
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 3px;
+  background: var(--accent);
+}
+.cf-composer__reply > .cf-icon {
+  color: var(--accent);
+}
+.cf-composer__replytext {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  font-size: 0.86rem;
+}
+.cf-composer__replytext > strong {
+  font-weight: 600;
+}
+.cf-composer__replytext > span {
+  overflow: hidden;
+  color: var(--ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-composer__error {
+  margin: 0.4rem 0.75rem 0;
+  color: var(--cf-error);
+  font-size: 0.82rem;
+}
+.cf-send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  cursor: pointer;
+  transition:
+    background 0.15s var(--rw-ease),
+    transform 0.1s var(--rw-ease);
+}
+.cf-send:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--accent) 88%, var(--ink));
+}
+.cf-send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+.cf-send--mic {
+  background: transparent;
+  color: var(--ink-2);
+}
+.cf-send--mic:hover:not(:disabled) {
+  background: var(--rw-fill-2);
+  color: var(--ink);
+}
+.cf-send--wait {
+  width: auto;
+  min-width: 38px;
+  padding: 0 0.6rem;
+  background: var(--rw-fill-2);
+  color: var(--ink-2);
+  font-size: 0.82rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+.cf-mentions {
+  position: absolute;
+  left: var(--edge);
+  bottom: calc(100% + 0.25rem);
+  z-index: 8;
+  width: min(22rem, calc(100% - 2rem));
+  margin: 0;
+  padding: 0.3rem;
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow:
+    0 0 0 1px var(--hair),
+    var(--rw-e3);
+  list-style: none;
+}
+.cf-mentions__row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.5rem;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9rem;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-mentions__row.is-on,
+.cf-mentions__row:hover {
+  background: var(--rw-fill-2);
+}
+.cf-mentions__row small {
+  margin-left: auto;
+  color: var(--ink-3);
+}
+.cf-scheduledbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0 var(--edge) 0.4rem;
+  padding: 0.45rem 0.8rem;
+  border: 0;
+  border-radius: 12px;
+  background: var(--rw-fill-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-scheduledbar:hover {
+  background: var(--rw-fill-3);
+}
+.cf-request,
+.cf-blockedbar {
+  margin: 0 var(--edge) 0.75rem;
+  padding: 0.85rem 1rem;
+  border-radius: 16px;
+  background: var(--rw-fill-2);
+  color: var(--ink-2);
+  font-size: 0.9rem;
+  line-height: 1.5;
+}
+.cf-request {
+  display: grid;
+  gap: 0.75rem;
+}
+.cf-request p {
+  margin: 0;
+}
+.cf-request strong {
+  color: var(--ink);
+}
+.cf-request__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.4rem;
+}
+.cf-blockedbar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+}
+
+/* ============================================================ chat info and the seal */
+
+.cf-dock {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 20.5rem;
+  min-height: 0;
+  border-left: 1px solid var(--hair-soft);
+}
+.cf-dock__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 3.75rem;
+  padding: 0.4rem 0.75rem 0.4rem 1.1rem;
+}
+.cf-dock__head > h2 {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 650;
+}
+.cf-dock__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.25rem 1rem 1.25rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--rw-fill-3) transparent;
+}
+.cf-cinfo {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+}
+.cf-cinfo__head {
+  display: grid;
+  justify-items: center;
+  gap: 0.1rem;
+  text-align: center;
+}
+.cf-cinfo__seal {
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+.cf-cinfo__seal:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.cf-cinfo__title {
+  margin: 0.6rem 0 0;
+  font-size: 1.2rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+.cf-cinfo__sub,
+.cf-cinfo__status,
+.cf-cinfo__about {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 0.88rem;
+}
+.cf-cinfo__status,
+.cf-cinfo__about {
+  margin-top: 0.3rem;
+  color: var(--ink-2);
+  line-height: 1.5;
+}
+.cf-cinfo__actions {
+  display: flex;
+  gap: 0.4rem;
+}
+.cf-cinfo__actions > button {
+  display: grid;
+  flex: 1;
+  justify-items: center;
+  gap: 0.25rem;
+  padding: 0.6rem 0 0.5rem;
+  border: 0;
+  border-radius: 12px;
+  background: var(--rw-fill-2);
+  color: var(--ink);
+  font: 600 0.76rem/1.2 var(--g-font);
+  cursor: pointer;
+}
+.cf-cinfo__actions > button:hover {
+  background: var(--rw-fill-3);
+}
+.cf-cinfo__rows {
+  display: grid;
+  margin: 0 -0.5rem;
+  padding: 0;
+  list-style: none;
+}
+.cf-cinfo__rows button {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 2.6rem;
+  padding: 0 0.5rem;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.9rem;
+  text-align: left;
+  cursor: pointer;
+}
+.cf-cinfo__rows button:hover {
+  background: var(--rw-fill);
+}
+.cf-cinfo__rows span {
+  flex: 1;
+}
+.cf-cinfo__rows .cf-icon {
+  color: var(--ink-3);
+}
+.cf-cinfo__rows small {
+  color: var(--ink-3);
+  font-size: 0.82rem;
+}
+.cf-cinfo__rows small.is-ok {
+  color: var(--cf-ok);
+}
+.cf-cinfo__rows small.is-warn {
+  color: var(--cf-warn);
+}
+.cf-cinfo__none {
+  margin: 1rem 0;
+  color: var(--ink-3);
+  font-size: 0.88rem;
+  text-align: center;
+}
+.cf-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 3px;
+  overflow: hidden;
+  border-radius: 12px;
+}
+.cf-grid__tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: var(--rw-fill-2);
+  color: var(--ink-3);
+  cursor: pointer;
+}
+.cf-grid__tile > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.cf-grid__tile > img.is-preview {
+  filter: blur(6px);
+  transform: scale(1.15);
+}
+.cf-grid__badge {
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  padding: 0 0.35rem;
+  border-radius: 6px;
+  background: rgb(0 0 0 / 0.6);
+  color: #fff;
+  font-size: 0.7rem;
+}
+.cf-cinfo__list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.cf-cinfo__list > li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  min-height: 2.75rem;
+  padding: 0.25rem 0.35rem;
+  border-radius: 10px;
+  color: var(--ink-3);
+}
+.cf-cinfo__list > li:hover {
+  background: var(--rw-fill);
+}
+.cf-cinfo__name {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 0.88rem;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cf-cinfo__name small {
+  color: var(--ink-3);
+  font-size: 0.78rem;
+}
+.cf-cinfo__jump {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 0.88rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cf-seal {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--ink-3);
+}
+.cf-seal > svg {
+  position: absolute;
+  inset: 0;
+}
+.cf-seal line {
+  stroke: currentColor;
+  stroke-width: 2.3;
+  stroke-linecap: round;
+}
+/* Marking it verified runs once around the ring, from the top. */
+.cf-seal.is-swept line {
+  transition: stroke 0.25s var(--rw-ease);
+  transition-delay: calc(var(--i) * 9ms);
+}
+.cf-seal__inside {
+  display: grid;
+  place-items: center;
+}
+.cf-seal.is-verified {
+  color: var(--cf-ok);
+}
+.cf-seal.is-changed {
+  color: var(--cf-warn);
+}
+.cf-seal.is-unavailable > svg,
+.cf-seal.is-checking > svg {
+  opacity: 0.6;
+}
+.cf-verify {
+  display: grid;
+  justify-items: center;
+  padding: 0.5rem 0;
+}
+.cf-safety {
+  margin: 0;
+  color: var(--ink);
+  font: 500 1.05rem/1.9 var(--g-mono);
+  letter-spacing: 0.08em;
+  text-align: center;
+  white-space: pre-wrap;
+  user-select: all;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cf-seal.is-swept line,
+  .cf-msg__line {
+    transition: none;
+  }
+}
+
+/* The preview line of a chat whose messages are still being read from this device. */
+.cf-row__wait {
+  display: inline-block;
+  width: 58%;
+  height: 0.7em;
+  border-radius: 999px;
+  background: var(--rw-fill-2);
+}
+
+/* Fingers need more than the 26 px a mouse is happy with. */
+@media (pointer: coarse) {
+  .cf-reaction,
+  .cf-msg__replies {
+    min-height: 32px;
+    padding-inline: 0.6rem;
+  }
+}

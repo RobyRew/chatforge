@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "dev:local": "tsx watch src/dev/devServer.ts",
+    "dev:demo": "DEV_DEMO=1 tsx src/dev/devServer.ts",
     "start": "tsx src/server.ts",
     "typecheck": "tsc --noEmit",
     "lint": "tsc --noEmit",

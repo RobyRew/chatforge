@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { Icon, type IconName } from './Icon';
+import { Icon } from './Icon';
 
 /**
  * Class names for the house controls (@robyrew/ui's controls.css): fields are a recessed fill with an accent
@@ -20,21 +20,16 @@ export const ui = {
   accentPill: 'rw-badge rw-badge--accent',
 };
 
-/**
- * A grouped content card (`.rw-card`): optional icon tile, title, description and actions over its body. Opaque,
- * as content is in the house language; glass is only for the floating header.
- */
+/** A grouped content card (`.rw-card`): title, description and actions over its body. */
 export function Card({
   title,
   description,
-  icon,
   actions,
   children,
   flush,
 }: {
   title?: ReactNode;
   description?: ReactNode;
-  icon?: IconName;
   actions?: ReactNode;
   children?: ReactNode;
   /** Rows that run to the card's edges (lists, tables) instead of padded content. */
@@ -44,11 +39,6 @@ export function Card({
     <section className="rw-card cf-card">
       {(title || actions) && (
         <header className="cf-card__head">
-          {icon && (
-            <span className="cf-tile" aria-hidden="true">
-              <Icon name={icon} size={17} />
-            </span>
-          )}
           <div className="cf-card__titles">
             {title && <h3 className="cf-card__title">{title}</h3>}
             {description && <p className="cf-card__desc">{description}</p>}

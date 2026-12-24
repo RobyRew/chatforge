@@ -63,7 +63,6 @@ export function BackupCard({ me }: SettingsSectionProps): ReactNode {
 
   return (
     <Card
-      icon="archive"
       title="Chat backup and transfer"
       description="Your chat keys and history exist only in this browser. A backup is one encrypted file you keep; restore it to move this device, history included, to another browser."
     >

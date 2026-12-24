@@ -97,17 +97,11 @@ export function IconButton({
   );
 }
 
-/** A page's heading: an eyebrow with an icon, the title, an optional lead and actions on the right. */
-export function PageHead({ eyebrow, icon, title, lead, actions }: { eyebrow?: string; icon?: IconName; title: ReactNode; lead?: ReactNode; actions?: ReactNode }): ReactNode {
+/** A page's heading: the title, an optional lead and actions on the right. */
+export function PageHead({ title, lead, actions }: { title: ReactNode; lead?: ReactNode; actions?: ReactNode }): ReactNode {
   return (
     <header className="cf-page-head">
       <div className="cf-page-head__text">
-        {eyebrow && (
-          <p className="cf-eyebrow">
-            {icon && <Icon name={icon} size={15} />}
-            {eyebrow}
-          </p>
-        )}
         <h1 className="cf-page-head__title">{title}</h1>
         {lead && <p className="cf-lead">{lead}</p>}
       </div>
@@ -116,7 +110,7 @@ export function PageHead({ eyebrow, icon, title, lead, actions }: { eyebrow?: st
   );
 }
 
-/** A centred card for empty, signed-out and no-access states. */
+/** Signed out, no access, nothing here: a statement and what to do next. */
 export function Notice({ icon = 'info', title, children, actions }: { icon?: IconName; title: string; children?: ReactNode; actions?: ReactNode }): ReactNode {
   return (
     <section className="rw-card cf-notice">

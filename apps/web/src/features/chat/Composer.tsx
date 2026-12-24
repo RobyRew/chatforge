@@ -322,6 +322,7 @@ export function Composer({
           ))}
         </ul>
       )}
+      <div className="cf-composer__box">
       {editing && (
         <div className="cf-composer__reply is-edit">
           <Icon name="pencil" size={15} />
@@ -427,6 +428,7 @@ export function Composer({
             <Icon name={editing ? 'check' : 'send'} size={18} />
           </button>
         )}
+      </div>
       </div>
       {sendMenu && (
         <Sheet label="Send options" at={sendMenu} width={250} onClose={() => setSendMenu(null)}>

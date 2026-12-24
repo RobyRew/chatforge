@@ -11,7 +11,6 @@ export function AuditSection(): ReactNode {
 
   return (
     <Card
-      icon="list"
       title="Audit log"
       description="Every admin action, newest first."
       flush

@@ -6,7 +6,7 @@ import { Card } from '../../../ui/kit';
 export function DisplayPrefCard(): ReactNode {
   const [as, setAs] = useState<DisplayAs>(getDisplayAs());
   return (
-    <Card icon="users" title="Show people as" description="How other people are labelled in your chats; applies as you navigate.">
+    <Card title="Show people as" description="How other people are labelled in your chats; applies as you navigate.">
       <Segmented<DisplayAs>
         label="Show people as"
         value={as}

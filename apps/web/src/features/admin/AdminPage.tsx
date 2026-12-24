@@ -1,12 +1,14 @@
-import { useState, type ReactNode } from 'react';
+import { Link, useRouterState } from '@tanstack/react-router';
+import type { ReactNode } from 'react';
 import { signIn } from '../../lib/authClient';
 import { useMe } from '../../lib/useMe';
-import { Loading, Notice, PageHead, Segmented } from '../../ui/controls';
+import { Loading, Notice, PageHead } from '../../ui/controls';
+import { Icon } from '../../ui/Icon';
 import { ADMIN_SECTIONS } from './registry';
 
 export function AdminPage(): ReactNode {
   const { me, loading } = useMe();
-  const [active, setActive] = useState<string | null>(null);
+  const active = useRouterState({ select: (s) => s.location.hash });
 
   if (loading) {
     return (
@@ -47,20 +49,20 @@ export function AdminPage(): ReactNode {
 
   return (
     <div className="cf-page cf-page--wide">
-      <PageHead
-        eyebrow="Admin"
-        icon="shield"
-        title="Admin console"
-        lead={
-          <>
-            {me.email} · role <code className="cf-code">{me.role}</code>
-          </>
-        }
-      />
-      <div className="cf-admin-tabs">
-        <Segmented role="tab" label="Admin sections" value={current.id} onChange={setActive} options={sections.map((s) => ({ value: s.id, label: s.label }))} />
+      <PageHead title="Admin" />
+      <div className="cf-settings">
+        <nav aria-label="Admin sections" className="cf-settings__nav">
+          {sections.map((x) => (
+            <Link key={x.id} to="/admin" hash={x.id} hashScrollIntoView={false} activeOptions={{ includeHash: true }} resetScroll={false} aria-current={x.id === current.id ? 'page' : undefined} className="cf-settings__link">
+              <Icon name={x.icon} size={18} />
+              {x.label}
+            </Link>
+          ))}
+        </nav>
+        <div className="cf-settings__cards">
+          <Active me={me} />
+        </div>
       </div>
-      <Active me={me} />
     </div>
   );
 }

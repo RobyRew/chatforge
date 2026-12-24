@@ -40,7 +40,6 @@ export function VaultPassphraseCard(): ReactNode {
 
   return (
     <Card
-      icon="key"
       title="Vault passphrase"
       description="Encrypts saved chats so they open on any of your devices."
       actions={

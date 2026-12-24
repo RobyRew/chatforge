@@ -15,7 +15,7 @@ export function FlagsSection(): ReactNode {
   const set = (flag: string, enabled: boolean): void => run(async () => void (await api.admin.setFlag(flag, enabled)), load);
 
   return (
-    <Card icon="zap" title="Feature flags" description="Switch features on or off for everyone." flush>
+    <Card title="Feature flags" description="Switch features on or off for everyone." flush>
       <ul className="cf-list">
         {Object.entries(flags).map(([flag, enabled]) => (
           <li key={flag} className="cf-list__row">

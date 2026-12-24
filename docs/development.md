@@ -15,6 +15,17 @@ needed: no Docker, no Postgres, no Logto.
 
 Then start the web app (`npm run dev:web`, port 4321; it proxies `/api` and `/ws` to `:8787`).
 
+### A full account to look at
+
+`npm run dev:demo -w @chatforge/api` starts the same server with about thirty people, groups and a channel around Alice, and no file watcher (a restart would drop
+the in-memory database). Sign in as Alice, then fill this browser with the matching messages from the console:
+
+```js
+await import('/src/dev/demo.ts')
+```
+
+Those chats have no encryption keys, so they show "No keys yet" and cannot be written to. For sending, calls and safety numbers use two people, as below.
+
 ### Two people at once
 
 Each browser host has its own cookie jar and IndexedDB. Sign in as one person on `http://localhost:4321` and as

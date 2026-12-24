@@ -14,7 +14,7 @@ const ROWS: Array<{ what: string; how: string; e2e: boolean }> = [
 /** Explains the guarantees — and the limits — in plain language, where people will look for them. */
 export function PrivacyCard(): ReactNode {
   return (
-    <Card icon="shield" title="Privacy & encryption" description="What this server can and cannot see." flush>
+    <Card title="Privacy & encryption" description="What this server can and cannot see." flush>
       <dl className="cf-facts">
         {ROWS.map(({ what, how, e2e }) => (
           <div key={what} className="cf-facts__row">

@@ -21,7 +21,7 @@ export function conversationEntries(c: ConversationSummary, opts: { unread: numb
   const muted = isMuted(c);
   const isDm = c.kind !== 'group';
   return [
-    { label: s?.pinned ? 'Unpin' : 'Pin to top', icon: 'pin', onSelect: () => run(chatClient.setPinned(c.id, !s?.pinned)) },
+    { label: s?.pinned ? 'Unpin' : 'Pin to top', icon: 'tack', onSelect: () => run(chatClient.setPinned(c.id, !s?.pinned)) },
     muted
       ? { label: 'Unmute', icon: 'bell', onSelect: () => run(chatClient.setMuted(c.id, null)) }
       : { label: 'Mute for 8 hours', icon: 'bellOff', onSelect: () => run(chatClient.setMuted(c.id, Date.now() + 8 * HOUR)) },

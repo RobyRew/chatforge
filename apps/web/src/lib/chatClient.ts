@@ -286,6 +286,11 @@ export interface SendFileOptions {
   sticker?: boolean;
 }
 
+/** Whether a chat's stored messages have been read yet; until then "empty" is not known. */
+export function isLoaded(state: ChatState, conversationId: string): boolean {
+  return state.ready || !!state.messages[conversationId];
+}
+
 /** Unread messages from others in a conversation, from this device's cache. */
 export function unreadCount(state: ChatState, conversationId: string): number {
   const read = state.myRead[conversationId] ?? 0;
@@ -447,6 +452,9 @@ class ChatClient {
       });
       // Linked devices (ADR-0045): this browser is one of my devices, with its own MLS leaves.
       const device = await this.ensureDevice();
+      // What this device already holds, before the key upkeep and the catch-up below: those are many requests one after
+      // another, and until this ran every chat looked empty. A device waiting for approval shows nothing yet.
+      if (device.approved) await this.showStored();
       await chatWorker.init(me.id, device.id);
       let serverCount = await api.chat.keyPackageCount();
       // KeyPackages on the server whose private halves this browser does not hold cannot be joined: a peer
@@ -481,10 +489,7 @@ class ChatClient {
         });
       }
       this.outdatedOff ??= onChatDbOutdated(() => this.emit({ error: 'ChatForge was updated in another tab. Reload this page to keep chatting.' }));
-      for (const c of this.allConversations()) {
-        await this.loadLocal(c.id);
-        await this.showCached(c.id);
-      }
+      await this.showStored(); // chats that arrived since, or all of them on a device approved just now
       void api.chat
         .getStorySettings()
         .then((storySettings) => this.emit({ storySettings }))
@@ -591,6 +596,26 @@ class ChatClient {
     } finally {
       this.joining.delete(key);
     }
+  }
+
+  /** Chats whose stored messages have been read since the page opened. */
+  private readonly read = new Set<string>();
+
+  /** Read the stored messages, pins and drafts of every chat not read yet, and show them in one go. */
+  private async showStored(): Promise<void> {
+    // Not "has no messages yet": one that got a message meanwhile (stored as well) would never show its history.
+    const missing = this.allConversations().filter((c) => !this.read.has(c.id));
+    if (!missing.length) return;
+    const now = Date.now();
+    const found = await Promise.all(missing.map(async (c) => ({ id: c.id, local: await getConvState(c.id).catch(() => undefined), stored: await getMessages(c.id) })));
+    const messages = { ...this.state.messages };
+    const local = { ...this.state.local };
+    for (const r of found) {
+      this.read.add(r.id);
+      messages[r.id] = this.fromStore(r.id, r.stored, now);
+      local[r.id] ??= { pins: r.local?.pins ?? [], ...(r.local?.draft ? { draft: r.local.draft } : {}) };
+    }
+    this.emit({ messages, local });
   }
 
   private async loadLocal(conversationId: string): Promise<void> {
@@ -713,16 +738,16 @@ class ChatClient {
 
   /** Render what this device already decrypted (expired disappearing messages are deleted instead). */
   private async showCached(conversationId: string): Promise<void> {
-    const now = Date.now();
-    const stored = await getMessages(conversationId);
+    this.setMessages(conversationId, this.fromStore(conversationId, await getMessages(conversationId), Date.now()));
+  }
+
+  /** Stored messages as the screen wants them; the ones past their time are deleted instead. */
+  private fromStore(conversationId: string, stored: StoredMessage[], now: number): UiMessage[] {
     for (const m of stored) if (m.expiresAt && m.expiresAt <= now) void dbDeleteMessage(conversationId, m.seq).catch(() => undefined);
-    this.setMessages(
-      conversationId,
-      stored
-        .filter((m) => !m.expiresAt || m.expiresAt > now)
-        .map((m) => this.toUi(conversationId, m))
-        .sort(byTime),
-    );
+    return stored
+      .filter((m) => !m.expiresAt || m.expiresAt > now)
+      .map((m) => this.toUi(conversationId, m))
+      .sort(byTime);
   }
 
   /** Disappearing messages: drop every decrypted copy whose time is up, from memory and IndexedDB. */

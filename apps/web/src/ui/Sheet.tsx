@@ -12,6 +12,8 @@ export interface SheetProps {
   onClose: () => void;
   /** Wide screens: hang from this element (a menu button). */
   anchor?: HTMLElement | null;
+  /** Hang beside the anchor (its right edge) instead of under it, for the rail's menus. */
+  side?: boolean;
   /** Wide screens: open at a pointer position (a context menu). */
   at?: { x: number; y: number };
   /** Width of a popover or panel on wide screens, in px. */
@@ -25,7 +27,7 @@ export interface SheetProps {
  * narrow ones a sheet from the bottom edge. Render it to open it; `onClose` runs on Escape, a backdrop click or
  * the close button, and the parent then stops rendering it.
  */
-export function Sheet({ label, title, onClose, anchor, at, width, children }: SheetProps): ReactNode {
+export function Sheet({ label, title, onClose, anchor, side, at, width, children }: SheetProps): ReactNode {
   const ref = useRef<HTMLDialogElement>(null);
   const inner = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -38,7 +40,14 @@ export function Sheet({ label, title, onClose, anchor, at, width, children }: Sh
     const dialog = ref.current;
     if (!dialog) return;
     if (!dialog.open) dialog.showModal();
-    if (mode === 'popover') place(dialog, anchor, at);
+    // Placed again when its content grows or the window changes size: placed once, a menu ran off a smaller window.
+    const settle = (): void => {
+      if (mode === 'popover') place(dialog, anchor, at, side);
+    };
+    settle();
+    const sized = new ResizeObserver(settle);
+    sized.observe(dialog);
+    window.addEventListener('resize', settle);
     // A field marked data-autofocus takes focus (a form); otherwise the sheet itself does, so opening by pointer
     // does not ring the first button.
     (dialog.querySelector<HTMLElement>('[data-autofocus]') ?? inner.current)?.focus({ preventScroll: true });
@@ -50,6 +59,8 @@ export function Sheet({ label, title, onClose, anchor, at, width, children }: Sh
     dialog.addEventListener('close', closed);
     return () => {
       dialog.removeEventListener('close', closed);
+      sized.disconnect();
+      window.removeEventListener('resize', settle);
       if (dialog.open) dialog.close();
     };
     // Opened once per mount; the anchor and position are read when it opens.
@@ -84,15 +95,20 @@ export function Sheet({ label, title, onClose, anchor, at, width, children }: Sh
 }
 
 /** Puts a popover under its anchor (or above it, without room), or at a pointer position, inside the viewport. */
-function place(dialog: HTMLDialogElement, anchor?: HTMLElement | null, at?: { x: number; y: number }): void {
+function place(dialog: HTMLDialogElement, anchor?: HTMLElement | null, at?: { x: number; y: number }, side = false): void {
   const w = dialog.offsetWidth;
   const h = dialog.offsetHeight;
   const gap = 6;
   let left: number;
   let top: number;
-  if (anchor) {
+  if (anchor && side) {
     const r = anchor.getBoundingClientRect();
-    left = r.right - w;
+    left = r.right + gap;
+    top = r.bottom - h;
+  } else if (anchor) {
+    const r = anchor.getBoundingClientRect();
+    // Grow towards the middle of the window: a menu from the left half opened over the chat list.
+    left = (r.left + r.right) / 2 < window.innerWidth / 2 ? r.left : r.right - w;
     top = r.bottom + gap + h <= window.innerHeight - 8 ? r.bottom + gap : r.top - gap - h;
   } else if (at) {
     left = at.x;

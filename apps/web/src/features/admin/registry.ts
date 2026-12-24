@@ -4,6 +4,7 @@ import { FlagsSection } from './sections/FlagsSection';
 import { ReportsSection } from './sections/ReportsSection';
 import { RolesSection } from './sections/RolesSection';
 import { UsersSection } from './sections/UsersSection';
+import type { IconName } from '../../ui/Icon';
 import type { AdminSectionProps } from './types';
 
 /**
@@ -13,15 +14,16 @@ import type { AdminSectionProps } from './types';
 export interface AdminSection {
   id: string;
   label: string;
+  icon: IconName;
   /** Permission required to see this tab (effective permission, from /api/me). */
   permission: string;
   Component: ComponentType<AdminSectionProps>;
 }
 
 export const ADMIN_SECTIONS: AdminSection[] = [
-  { id: 'users', label: 'Users', permission: 'users:read', Component: UsersSection },
-  { id: 'roles', label: 'Roles', permission: 'roles:manage', Component: RolesSection },
-  { id: 'flags', label: 'Feature flags', permission: 'flags:write', Component: FlagsSection },
-  { id: 'reports', label: 'Reports', permission: 'reports:review', Component: ReportsSection },
-  { id: 'audit', label: 'Audit log', permission: 'audit:read', Component: AuditSection },
+  { id: 'users', label: 'Users', icon: 'users', permission: 'users:read', Component: UsersSection },
+  { id: 'roles', label: 'Roles', icon: 'key', permission: 'roles:manage', Component: RolesSection },
+  { id: 'flags', label: 'Feature flags', icon: 'flag', permission: 'flags:write', Component: FlagsSection },
+  { id: 'reports', label: 'Reports', icon: 'alert', permission: 'reports:review', Component: ReportsSection },
+  { id: 'audit', label: 'Audit log', icon: 'list', permission: 'audit:read', Component: AuditSection },
 ];

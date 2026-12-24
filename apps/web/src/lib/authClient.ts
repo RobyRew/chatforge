@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import type { Me } from './api';
+import { useSessionState } from './session';
 
 /**
  * Logto (Traditional Web) session client. The API owns the session — the browser only ever holds
@@ -13,16 +14,6 @@ const API_URL = import.meta.env.VITE_API_URL ?? '';
 /** Logto's hosted account UI — where password, passkeys, social logins and 2FA are managed. */
 export const ACCOUNT_URL = 'https://auth.robyrew.com';
 
-export interface SessionUser {
-  id: string;
-  email: string;
-  name: string;
-  username: string | null;
-  role: string;
-  status: 'active' | 'suspended';
-  permissions: string[];
-}
-
 /** Begin sign-in: full-page redirect to Logto (via the API), returning to `returnTo` (or here). */
 export function signIn(returnTo?: string): void {
   const rt = returnTo ?? window.location.pathname + window.location.search;
@@ -34,30 +25,8 @@ export function signOut(): void {
   window.location.href = `${API_URL}/api/auth/sign-out`;
 }
 
-/**
- * Drop-in replacement for better-auth's `useSession`: resolves the current user from `/api/me`
- * (cookie-authenticated). `data` is `{ user }` when signed in, else `null`. Because auth actions are
- * full-page redirects, a one-shot fetch on mount is enough — no client-side auth store needed.
- */
-export function useSession(): { data: { user: SessionUser } | null; isPending: boolean } {
-  const [data, setData] = useState<{ user: SessionUser } | null>(null);
-  const [isPending, setPending] = useState(true);
-  useEffect(() => {
-    let alive = true;
-    fetch(`${API_URL}/api/me`, { credentials: 'include' })
-      .then((r) => (r.ok ? (r.json() as Promise<{ user: SessionUser }>) : null))
-      .then((j) => {
-        if (alive) setData(j?.user ? { user: j.user } : null);
-      })
-      .catch(() => {
-        if (alive) setData(null);
-      })
-      .finally(() => {
-        if (alive) setPending(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, []);
-  return { data, isPending };
+/** The current session, or `null` when signed out; the same shared value `useMe()` reads (lib/session.ts). */
+export function useSession(): { data: { user: Me } | null; isPending: boolean } {
+  const { me, loading } = useSessionState();
+  return { data: me ? { user: me } : null, isPending: loading };
 }

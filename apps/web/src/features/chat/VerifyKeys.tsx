@@ -4,6 +4,7 @@ import { confirmVerification, loadVerification, type VerificationState } from '.
 import { Banner, Loading } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import { Sheet } from '../../ui/Sheet';
+import { Seal } from './Seal';
 
 /**
  * Safety-number panel. The number is derived from both parties' MLS signature keys, so comparing it
@@ -44,7 +45,7 @@ export function VerifyKeys({
   };
 
   return (
-    <Sheet label="Verify encryption keys" title="Verify encryption keys" onClose={onClose}>
+    <Sheet label="Safety number" title="Safety number" onClose={onClose}>
       {!state && <Loading label="Computing…" />}
 
       {state?.status === 'unavailable' && <Banner>No encryption keys for this chat on this device yet. Send or receive a message first, then try again.</Banner>}
@@ -61,9 +62,15 @@ export function VerifyKeys({
             <Banner tone="ok">Verified{state.verifiedAt ? ` on ${new Date(state.verifiedAt).toLocaleDateString()}` : ''}. This code still matches.</Banner>
           )}
 
+          <div className="cf-verify">
+            <Seal key={state.current} number={state.current} status={state.status} size={168}>
+              <Icon name={state.status === 'verified' ? 'check' : state.status === 'changed' ? 'alert' : 'lock'} size={34} />
+            </Seal>
+          </div>
+
           <p className="cf-sheet__lead">
             Compare this code with {peerLabel} in person, on a call, or over another app you already trust. If you both see the same 60 digits,
-            nobody is in the middle.
+            nobody is in the middle. The ring is the same 60 digits drawn as marks, so it looks alike on both sides.
           </p>
 
           <pre className="cf-safety">{formatSafetyNumber(state.current)}</pre>

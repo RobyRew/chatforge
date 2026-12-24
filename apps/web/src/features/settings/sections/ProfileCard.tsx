@@ -106,7 +106,7 @@ export function ProfileCard({ me, onSaved }: { me: Me; onSaved: () => Promise<vo
         </div>
       </section>
 
-      <Card icon="contact" title="Details" description="Shown to the people you chat with.">
+      <Card title="Details" description="Shown to the people you chat with.">
         <form
           className="cf-form"
           onSubmit={(e) => {
