@@ -468,15 +468,25 @@ chatModule.delete('/conversations/:id/join-requests/:userId', requirePermission(
 
 /** How long minted TURN credentials stay valid. */
 const TURN_TTL_S = 12 * 3600;
+/** Relay credentials one person may ask for in an hour: one per call made or answered, and one per five minutes of it. */
+const ICE_PER_HOUR = 60;
 
 /**
  * ICE servers for WebRTC calls. Only what the operator configured: by default none, so no third-party STUN server
- * learns the addresses of people calling (calls then connect only where a direct path exists). With a coturn
+ * learns the addresses of people calling (calls then connect only where a direct path exists). With Cloudflare's relay
+ * configured it is the only one offered, ten minutes per credential and under a monthly cap (calls/relay.ts). With a coturn
  * `static-auth-secret`, TURN credentials follow coturn's REST convention: username `<expiry>:<userId>`, password
  * base64(HMAC-SHA1(secret, username)).
  */
 chatModule.get('/ice', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
+  c.header('Cache-Control', 'no-store');
+  const { getRelay } = await import('../calls/relay');
+  const relay = getRelay();
+  if (relay) {
+    if (!take(`ice:${me.id}`, ICE_PER_HOUR, 3_600_000)) return c.json({ error: 'Too many calls in the last hour. Try again later.' }, 429);
+    return c.json(await relay.ice());
+  }
   const { loadEnv } = await import('../env');
   const env = loadEnv();
   const iceServers: IceConfig['iceServers'] = [];
@@ -487,8 +497,7 @@ chatModule.get('/ice', requirePermission('chat:use'), async (c) => {
     const credential = createHmac('sha1', env.turnSecret).update(username).digest('base64');
     iceServers.push({ urls: env.turnUrls, username, credential });
   }
-  c.header('Cache-Control', 'no-store');
-  return c.json({ iceServers } satisfies IceConfig);
+  return c.json({ iceServers, ttl: TURN_TTL_S } satisfies IceConfig);
 });
 
 // ── Blocking ─────────────────────────────────────────────────────────────────

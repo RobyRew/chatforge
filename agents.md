@@ -933,7 +933,7 @@ posts, no channels, no invite links. Telegram, WhatsApp, Signal and Discord all 
   tabs can exercise a real call (this is how calls were exercised for this change).
 
 **Consequences:** without a TURN server, calls between most separate networks will not connect; deploying coturn
-is an infrastructure task outside this repository. Group calls are not implemented (a mesh would not scale on the
+is an infrastructure task outside this repository (relay since ADR-0046: Cloudflare). Group calls are not implemented (a mesh would not scale on the
 2 GB VPS; an SFU is a separate decision).
 **Status:** Accepted.
 
@@ -1073,6 +1073,53 @@ than adding one. Fixed while testing: a send whose `delivered` was lost after th
 device sync no longer waits on its own commit while holding the conversation's queue.
 **Status:** Accepted.
 
+## ADR-0046 — Calls relayed by Cloudflare Realtime TURN, capped at 990 GB a month (2026-12-24) · Accepted
+
+**Context:** ADR-0041 left calls without a reachable relay: coturn runs on the VPS, but the hosting provider's
+firewall drops its ports, so two people behind strict NATs could not be connected. Cloudflare relays on ports 80 and
+443 too and gives 1,000 GB of egress a month, then bills $0.05 per GB. It has no spending limit, and the owner's rule
+is that nothing here may ever be billed.
+**Decision:**
+- **Cloudflare's TURN and STUN replace `STUN_URLS`/`TURN_URLS`** when `CF_ACCOUNT_ID`, `CF_TURN_KEY_ID`,
+  `CF_TURN_KEY_SECRET` and `CF_ANALYTICS_TOKEN` are all set; with any of them missing there is no relay, because a
+  relay whose usage cannot be read would have no cap. coturn stays available to a deployment that prefers it.
+- **The cap is code** (`apps/api/src/calls/relay.ts`) and a constant, not a setting. `GET /api/chat/ice` reads the
+  account's TURN and SFU egress (GraphQL, `callsTurnUsageAdaptiveGroups` + `callsUsageAdaptiveGroups`: they share the free
+  1,000 GB) and mints a credential only while
+  `used + 0.25 GB/s × (age of the reading + 15 minutes) < 990 GB`. With a fresh reading that stops at 765 GB. The
+  fifteen minutes are five for Cloudflare's figures to catch up (two and a half were measured on 2026-12-24; its FAQ
+  says 30 seconds) and the ten a credential handed out now can go on for.
+- **Every reading asks a different question** (a random name is excluded from the sum): Cloudflare answers a repeated
+  usage query from a cache, 0.16 MB for over ten minutes after the figure had passed 14 MB, and ending the range at the
+  current second did not get past it. A cached figure would have blinded the cap.
+- **The month is the last 31 days (UTC, today included)**, not the calendar month: the day Cloudflare's billing month starts on is
+  then irrelevant, since any such month up to today lies inside that window.
+- **A credential lives ten minutes and a relayed call renews it** (`renewRelay` in `apps/web/src/lib/calls.ts`): at half
+  its life the caller asks for a new one, restarts ICE and marks the offer `renew`, and the other side takes one too.
+  Media changes over when the new path is up. Past the cap there is no renewal, so a call still on the relay ends when
+  its credential does. A call on a direct path renews nothing.
+- **Expiry is the cut-off, not revocation.** The first version handed out four-hour credentials and revoked them at the
+  threshold. Cloudflare answered 204, and on 2026-12-24 a revoked credential went on carrying traffic that was counted,
+  and opening new connections, for over four minutes; an expired one stopped. Nothing about credentials is stored.
+- **Unreadable usage is never taken as zero.** The formula ages the last reading at the worst rate, so with an empty
+  month the relay runs on for under an hour without figures; after a restart with none at all it hands out nothing.
+- **Past the cap the answer is STUN only** (Cloudflare does not bill STUN): calls still connect where a direct path
+  exists. `iceTransportPolicy` stays `all`, so a relay is used only when a direct path fails.
+- **The UDP relay is named by its IPv4 address**, looked up for each credential: a browser's handshake packet (1,236
+  bytes in TURN framing) does not fit through an IPv6 tunnel limited to 1,280 bytes, such as Tailscale's; ICE's small
+  checks pass there and the call hung at "connecting". An answered call now gives up after 30 seconds without a
+  connection.
+- At most 60 credentials an hour per person: a call takes one, and one more per five minutes on the relay. The browser
+  no longer caches the answer.
+
+**Consequences:** Cloudflare sees the addresses, ports and times of people calling (it already fronts the site) and
+forwards media it cannot decrypt; no user id is sent to it. The cap rests on two
+assumptions: that traffic does not exceed 2 Gbit/s and that Cloudflare's figures are not more than five minutes behind.
+Other projects in the same Cloudflare account that use its TURN or SFU count against this cap, but only this
+relay is stopped by it.
+One person can use up the month's allowance for everyone; that costs nothing, and calls fall back to direct paths.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1143,4 +1190,5 @@ against (2026-06-01):
 - [x] **ADR-0043 — organising and sending** — chat folders (server-stored document, tabs), slow mode (server-enforced, `refused` frame, client holds and resends), send without sound, send later (device-held, encrypted when due), stickers (device collection, sent encrypted), reply threads (from `replyTo`), outdated-tab notice. Migration `0018`.
 - [x] **ADR-0044 — stories** — one story conversation per person (24 h, owner-only posting, no pushes), audience from story settings with a server connection check, viewers kept apart (summaries, peers, receipts), views from read receipts, replies to the DM. Migration `0019`.
 - [x] **ADR-0045 — linked devices** — a device per browser with its own MLS leaves, approval by code from an existing device, every device added in one commit, sender device on messages, removal revokes and removes leaves, safety numbers over all devices. Migration `0020`.
-- [ ] Roadmap next: group calls (needs an SFU decision), a reachable TURN relay; server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.
+- [x] **ADR-0046 — call relay with a cap** — Cloudflare Realtime TURN behind `GET /api/chat/ice`, ten-minute credentials that a relayed call renews, 990 GB over the last 31 days enforced by `calls/relay.ts` (no credentials from 765 GB read, unreadable usage counts at the worst rate).
+- [ ] Roadmap next: group calls (needs an SFU decision; it shares the relay's allowance, ADR-0046); server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

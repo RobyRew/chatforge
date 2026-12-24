@@ -190,6 +190,10 @@ video).
   `STUN_URLS` / `TURN_URLS` / `TURN_SECRET` makes calls work across NATs; TURN credentials are minted per request
   (coturn REST: `<expiry>:<userId>`, HMAC-SHA1) and valid for 12 hours. A TURN server relays encrypted media; it
   cannot decrypt it.
+- **Cloudflare's relay** can take coturn's place (`apps/api/src/calls/relay.ts`, ADR-0046): credentials of ten
+  minutes, handed out while the account's relay traffic of the last 31 days leaves room under 990 GB, and renewed by the
+  call as it goes. Near the cap browsers get STUN only: calls on the relay end with their credential, and direct paths
+  stay. Usage that cannot be read counts as traffic at the worst rate assumed.
 - When a call ends, the caller writes it into the conversation as an encrypted `call` message (voice/video,
   duration, ended/missed/declined/busy/failed), shown on both sides.
 - Chat — and with it incoming calls — runs on every page while signed in (`ChatRuntime` in the app shell).
@@ -354,6 +358,7 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Call signaling (offers, answers, ICE candidates) | **No** | Sealed with an MLS-exported key; relayed live, never stored |
 | That a call is being set up between two members, and when | **Yes** | The relay sees signal frames pass between them |
 | Call audio and video | **No** | Peer to peer under DTLS-SRTP; a TURN relay, if configured, forwards ciphertext |
+| Addresses of people calling, and when, with Cloudflare's relay on | **Cloudflare** | It answers STUN and forwards ciphertext; it gets no user id, and the server keeps no record of relay credentials |
 | Call history entries | **No** | An encrypted message like any other |
 | Push subscriptions; that a message or call notification was sent, and when | **Yes** | The push service (Google, Mozilla, Apple, Microsoft) sees that too; the payload is encrypted to the browser and carries no content |
 | Chat backups | **No** | A file sealed with the person's passphrase; it never reaches the server |

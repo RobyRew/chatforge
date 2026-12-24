@@ -43,6 +43,12 @@ const server = serve({ fetch: app.fetch, port: env.port }, (info) => {
   console.log(`chatforge-api listening on http://localhost:${info.port}`);
 });
 
+// A relay without its cap is no relay (calls/relay.ts), so a partial set of settings turns it off.
+if (process.env.CF_TURN_KEY_ID && !env.cloudflareRelay) {
+  // eslint-disable-next-line no-console
+  console.warn('[calls] relay: off, CF_ACCOUNT_ID, CF_TURN_KEY_SECRET or CF_ANALYTICS_TOKEN is not set');
+}
+
 // Disappearing messages: blank what expired, every minute (chat/expiry.ts).
 void import('./chat/expiry').then(({ startExpirySweeper }) => startExpirySweeper(new DrizzleChatRepo()));
 

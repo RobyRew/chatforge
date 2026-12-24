@@ -60,6 +60,11 @@ services:
       STUN_URLS: ${STUN_URLS:-}
       TURN_URLS: ${TURN_URLS:-}
       TURN_SECRET: ${TURN_SECRET:-}
+      # Calls through Cloudflare's relay, capped at 990 GB a month (all four, or off). Replaces the three above.
+      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
+      CF_TURN_KEY_ID: ${CF_TURN_KEY_ID:-}
+      CF_TURN_KEY_SECRET: ${CF_TURN_KEY_SECRET:-}
+      CF_ANALYTICS_TOKEN: ${CF_ANALYTICS_TOKEN:-}
       # Web Push (content-free notifications when the app is closed). Generate with `npm run vapid -w @chatforge/api`.
       VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
       VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}

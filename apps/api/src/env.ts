@@ -24,8 +24,19 @@ export interface Env {
   turnUrls: string[];
   /** Calls: coturn's `static-auth-secret`, to mint time-limited TURN credentials. */
   turnSecret: string;
+  /** Calls: Cloudflare Realtime TURN under a monthly cap (calls/relay.ts). All four set, or null. */
+  cloudflareRelay: CloudflareRelayEnv | null;
   /** Web Push (VAPID). All three set, or push is off. */
   vapid: { publicKey: string; privateKey: string; subject: string } | null;
+}
+
+export interface CloudflareRelayEnv {
+  accountId: string;
+  /** The TURN key's id and secret: mints and revokes relay credentials. */
+  keyId: string;
+  keySecret: string;
+  /** API token with only "Account Analytics: Read": reads how much the relay has carried. */
+  analyticsToken: string;
 }
 
 export interface S3Env {
@@ -64,6 +75,7 @@ export function loadEnv(): Env {
     stunUrls: urlList(process.env.STUN_URLS, /^stuns?:/),
     turnUrls: urlList(process.env.TURN_URLS, /^turns?:/),
     turnSecret: process.env.TURN_SECRET ?? '',
+    cloudflareRelay: cloudflareRelay(),
     vapid:
       process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY && /^(mailto:|https:\/\/)/.test(process.env.VAPID_SUBJECT ?? '')
         ? { publicKey: process.env.VAPID_PUBLIC_KEY, privateKey: process.env.VAPID_PRIVATE_KEY, subject: process.env.VAPID_SUBJECT! }
@@ -72,6 +84,12 @@ export function loadEnv(): Env {
   if (process.env.DATABASE_URL) env.databaseUrl = process.env.DATABASE_URL;
   if (process.env.ADMIN_EMAIL) env.adminEmail = process.env.ADMIN_EMAIL.trim().toLowerCase();
   return env;
+}
+
+/** All four settings, or null: a relay whose usage cannot be read would have no cap, so a partial set is no relay. */
+function cloudflareRelay(): CloudflareRelayEnv | null {
+  const { CF_ACCOUNT_ID: accountId, CF_TURN_KEY_ID: keyId, CF_TURN_KEY_SECRET: keySecret, CF_ANALYTICS_TOKEN: analyticsToken } = process.env;
+  return accountId && keyId && keySecret && analyticsToken ? { accountId, keyId, keySecret, analyticsToken } : null;
 }
 
 function positiveInt(raw: string | undefined, fallback: number): number {

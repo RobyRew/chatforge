@@ -7,7 +7,8 @@
  * it cannot swap a fingerprint to sit in the middle.
  *
  * ICE servers come from the server's configuration only (`/api/chat/ice`). With none configured, calls connect where a
- * direct path exists (the same network, or open NATs); a TURN server is needed for the rest.
+ * direct path exists (the same network, or open NATs); a TURN server is needed for the rest. A call that runs through one
+ * renews its credential on the way (`renewRelay`).
  */
 import type { IceConfig } from '@chatforge/types';
 import { api } from './api';
@@ -42,7 +43,8 @@ export interface CallState {
 }
 
 type Signal =
-  | { k: 'offer'; id: string; sdp: string; video: boolean; re?: boolean }
+  /** `re`: a change to a running call. `renew`: it moves to new relay credentials, so the other side takes one too. */
+  | { k: 'offer'; id: string; sdp: string; video: boolean; re?: boolean; renew?: boolean }
   | { k: 'answer'; id: string; sdp: string; re?: boolean }
   | { k: 'ice'; id: string; c: RTCIceCandidateInit }
   | { k: 'ringing'; id: string }
@@ -54,15 +56,31 @@ type Signal =
 
 /** An unanswered call gives up after this long. */
 const RING_MS = 45_000;
+/** An answered call that is still not connected after this long has no way through between the two networks. */
+const CONNECT_MS = 30_000;
+const NO_PATH = 'The call could not connect between these two networks.';
 /** A connection that drops is given this long to come back before the call ends. */
 const RECONNECT_MS = 12_000;
 const FAKE_MEDIA_KEY = 'chatforge:fakeMedia';
 
-let iceCache: { at: number; config: IceConfig } | null = null;
+/** Asked for at every call, since a relay credential lives for minutes. Without an answer the call still tries the direct path. */
+function iceConfig(): Promise<IceConfig> {
+  return api.chat.ice().catch(() => ({ iceServers: [] }));
+}
 
-async function iceServers(): Promise<RTCIceServer[]> {
-  if (!iceCache || Date.now() - iceCache.at > 10 * 60_000) iceCache = { at: Date.now(), config: await api.chat.ice().catch(() => ({ iceServers: [] })) };
-  return iceCache.config.iceServers;
+/** How often a call checks whether its relay credential is due, and how long an unanswered renewal waits for its next try. */
+const RENEW_CHECK_MS = 30_000;
+const RENEW_RETRY_MS = 60_000;
+
+/** Whether media may pass through a relay on either side. Only a pair of plainly direct addresses says it does not. */
+async function isRelayed(pc: RTCPeerConnection): Promise<boolean> {
+  const stats = new Map<string, Record<string, unknown>>();
+  (await pc.getStats()).forEach((s: { id: string }) => stats.set(s.id, s as unknown as Record<string, unknown>));
+  const all = [...stats.values()];
+  const selected = all.find((s) => s.type === 'transport')?.selectedCandidatePairId as string | undefined;
+  const pair = selected ? stats.get(selected) : all.find((s) => s.type === 'candidate-pair' && s.selected === true);
+  const direct = (id: unknown): boolean => ['host', 'srflx'].includes(String(stats.get(String(id))?.candidateType));
+  return !(pair && direct(pair.localCandidateId) && direct(pair.remoteCandidateId));
 }
 
 function fakeMediaWanted(): boolean {
@@ -179,6 +197,12 @@ class CallManager {
   private screen: MediaStreamTrack | null = null;
   /** True while this side renegotiates (adding a camera or a screen to a call). */
   private renegotiating = false;
+  private renewTimer: ReturnType<typeof setInterval> | null = null;
+  /** When this side's relay credential is due for renewal, and the interval between renewals: half a credential's life. */
+  private renewAt = Infinity;
+  private renewEvery = Infinity;
+  /** True while a renewal is under way: addresses belonging to the new round wait until its description is in place. */
+  private renewing = false;
 
   constructor() {
     chatClient.onSignal((conversationId, from, plaintext) => void this.onSignal(conversationId, from, plaintext));
@@ -241,7 +265,7 @@ class CallManager {
     const { callId, phase } = this.state;
     if (phase !== 'incoming' || !callId || !this.pendingOffer) return;
     this.ringer.stop();
-    if (this.ringTimer) clearTimeout(this.ringTimer);
+    this.limitConnecting();
     this.set({ phase: 'connecting', cameraOff: !video });
     this.send({ k: 'handled', id: callId }, chatClient.myId ?? undefined);
     try {
@@ -358,19 +382,57 @@ class CallManager {
     await this.renegotiate();
   }
 
-  private async renegotiate(): Promise<void> {
+  /**
+   * Move a relayed call to new relay credentials before the present ones die: they live ten minutes, which is what the
+   * relay's monthly cap rests on. The caller starts it, both sides take a credential, and media changes over when the new
+   * path is up. With no new credential to be had, the call goes on for as long as the old one lives.
+   */
+  private async renewRelay(): Promise<void> {
+    const pc = this.pc;
+    if (!pc || !this.state.caller || this.state.phase !== 'active' || Date.now() < this.renewAt) return;
+    if (pc.signalingState !== 'stable' && !this.renewing) return;
+    if (!(await isRelayed(pc)) || !(await this.takeNewServers(pc))) return;
+    this.renewAt = Date.now() + RENEW_RETRY_MS;
+    this.renewing = true;
+    pc.restartIce();
+    await this.renegotiate(true);
+  }
+
+  private async takeNewServers(pc: RTCPeerConnection): Promise<boolean> {
+    const ice = await iceConfig();
+    if (pc !== this.pc || !ice.ttl) return false;
+    pc.setConfiguration({ iceServers: ice.iceServers });
+    this.dueAfter(ice);
+    return true;
+  }
+
+  private dueAfter(ice: IceConfig): void {
+    this.renewEvery = ice.ttl ? ice.ttl * 500 : Infinity;
+    this.renewAt = Date.now() + this.renewEvery;
+  }
+
+  private async renegotiate(renew = false): Promise<void> {
     const pc = this.pc;
     const { callId } = this.state;
     if (!pc || !callId) return;
     this.renegotiating = true;
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    this.send({ k: 'offer', id: callId, sdp: offer.sdp ?? '', video: true, re: true });
+    this.send({ k: 'offer', id: callId, sdp: offer.sdp ?? '', video: true, re: true, ...(renew ? { renew } : {}) });
+  }
+
+  /** Answered: give up if the two sides do not reach each other. ICE can pass while the media handshake never ends. */
+  private limitConnecting(): void {
+    if (this.ringTimer) clearTimeout(this.ringTimer);
+    this.ringTimer = setTimeout(() => this.finish('failed', this.state.caller === true, NO_PATH), CONNECT_MS);
   }
 
   private async makePc(): Promise<RTCPeerConnection> {
-    const pc = new RTCPeerConnection({ iceServers: await iceServers() });
+    const ice = await iceConfig();
+    const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
     this.pc = pc;
+    this.dueAfter(ice);
+    this.renewTimer = setInterval(() => void this.renewRelay().catch(() => undefined), RENEW_CHECK_MS);
     const remote = new MediaStream();
     this.set({ remote });
     pc.onicecandidate = (e) => {
@@ -388,13 +450,14 @@ class CallManager {
     pc.onconnectionstatechange = () => {
       const s = pc.connectionState;
       if (s === 'connected') {
+        if (this.ringTimer) clearTimeout(this.ringTimer);
         if (this.dropTimer) clearTimeout(this.dropTimer);
         this.dropTimer = null;
         if (this.state.phase !== 'active') this.set({ phase: 'active', startedAt: this.state.startedAt ?? Date.now() });
       } else if (s === 'disconnected') {
         this.dropTimer ??= setTimeout(() => this.finish('ended', true), RECONNECT_MS);
       } else if (s === 'failed') {
-        this.finish(this.state.startedAt ? 'ended' : 'failed', true, this.state.startedAt ? undefined : 'The call could not connect. A TURN server may be needed between these networks.');
+        this.finish(this.state.startedAt ? 'ended' : 'failed', true, this.state.startedAt ? undefined : NO_PATH);
       }
     };
     return pc;
@@ -425,8 +488,14 @@ class CallManager {
           // Both sides renegotiating at once (glare): the caller's offer wins, the callee's waits for it.
           if (this.renegotiating && st.caller) return;
           this.renegotiating = false;
-          // The other side added a camera or a screen.
-          await this.pc.setRemoteDescription({ type: 'offer', sdp: s.sdp });
+          // The other side added a camera or a screen, or renews the relay credentials.
+          if (s.renew) {
+            this.renewing = true;
+            await this.takeNewServers(this.pc);
+            if (!this.pc) return;
+          }
+          await this.pc.setRemoteDescription({ type: 'offer', sdp: s.sdp }).finally(() => (this.renewing = false));
+          await this.flushIce();
           const answer = await this.pc.createAnswer();
           await this.pc.setLocalDescription(answer);
           this.send({ k: 'answer', id: s.id, sdp: answer.sdp ?? '', re: true });
@@ -450,16 +519,21 @@ class CallManager {
         await this.pc.setRemoteDescription({ type: 'answer', sdp: s.sdp });
         if (s.re) {
           this.renegotiating = false;
+          if (this.renewing) {
+            this.renewing = false;
+            this.renewAt = Date.now() + this.renewEvery;
+            await this.flushIce();
+          }
           return;
         }
         this.ringer.stop();
-        if (this.ringTimer) clearTimeout(this.ringTimer);
+        this.limitConnecting();
         this.set({ phase: 'connecting' });
         await this.flushIce();
         return;
       case 'ice':
         if (!same) return;
-        if (this.pc?.remoteDescription) await this.pc.addIceCandidate(s.c).catch(() => undefined);
+        if (this.pc?.remoteDescription && !this.renewing) await this.pc.addIceCandidate(s.c).catch(() => undefined);
         else this.queuedIce.push(s.c);
         return;
       case 'ringing':
@@ -491,9 +565,12 @@ class CallManager {
     if (this.ringTimer) clearTimeout(this.ringTimer);
     if (this.dropTimer) clearTimeout(this.dropTimer);
     if (this.resendTimer) clearInterval(this.resendTimer);
+    if (this.renewTimer) clearInterval(this.renewTimer);
     this.ringTimer = null;
     this.dropTimer = null;
     this.resendTimer = null;
+    this.renewTimer = null;
+    this.renewing = false;
     this.ringer.stop();
     for (const t of this.state.local?.getTracks() ?? []) t.stop();
     this.screen?.stop();

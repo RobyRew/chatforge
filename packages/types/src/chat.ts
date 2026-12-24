@@ -97,6 +97,8 @@ export type SendRefusal = 'slow_mode' | 'admins_only';
 /** ICE servers for calls, from the server's configuration (none by default: no third party sees call addresses). */
 export interface IceConfig {
   iceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+  /** Seconds a credential in `iceServers` lives; a relayed call asks for a new one before then. */
+  ttl?: number;
 }
 
 export interface ConversationPeer {

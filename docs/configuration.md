@@ -114,6 +114,24 @@ or NATs that allow it) and no third-party STUN server learns who is calling. Bet
 networks a TURN server is needed. A coturn on the VPS needs UDP/TCP 3478 (and 5349 for TLS) plus its relay port
 range open; it relays media it cannot decrypt (DTLS-SRTP). Values without the expected scheme are ignored.
 
+### Cloudflare's relay, capped
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `CF_ACCOUNT_ID` | all four | The Cloudflare account that owns the TURN key |
+| `CF_TURN_KEY_ID` | all four | The TURN key's id (`uid`) |
+| `CF_TURN_KEY_SECRET` | all four | The TURN key's secret, shown once when it is created |
+| `CF_ANALYTICS_TOKEN` | all four | An API token with only *Account Analytics: Read* on that account |
+
+With all four set, Cloudflare Realtime TURN replaces the three settings above; with any missing the relay is off and
+the API logs a warning. Cloudflare bills relay traffic above 1,000 GB a month and offers no spending limit, so the API
+keeps one: 990 GB over the last 31 days, a constant in `apps/api/src/calls/relay.ts`. From 765 GB read it
+hands out no relay credentials; those in use expire within ten minutes, and calls keep their direct path. ADR-0046 has the reasoning and the assumptions. The
+usage read covers the whole Cloudflare account, its SFU included, but the cap can only stop this relay.
+
+The API logs `[calls] relay: …` when it stops, when a usage reading fails and when Cloudflare refuses a request. To
+switch the relay off at once, delete the TURN key at Cloudflare and empty the variables.
+
 ## Notifications while closed (Web Push)
 
 | Variable | Required | Meaning |
