@@ -527,6 +527,7 @@ chatModule.post('/blocks', requirePermission('chat:use'), async (c) => {
   // They stop seeing my presence now, not only from their next refresh: plain "offline", no last seen.
   const { broadcastTo } = await import('../chat/broadcast');
   broadcastTo(target, { t: 'presence', userId: me.id, online: false, state: 'offline' });
+  broadcastTo(target, { t: 'listening', userId: me.id, song: null });
   return c.json({ ok: true }, 201);
 });
 
@@ -648,7 +649,9 @@ chatModule.patch('/privacy', requirePermission('chat:use'), async (c) => {
       patch[k] = body[k] as boolean;
     }
   }
-  return c.json({ privacy: await getChatRepo().setPrivacy(me.id, patch) });
+  const privacy = await getChatRepo().setPrivacy(me.id, patch);
+  if (patch.presenceVisibility) (await import('../chat/broadcast')).visibilityChanged(me.id);
+  return c.json({ privacy });
 });
 
 // ── Reports ──────────────────────────────────────────────────────────────────

@@ -384,6 +384,7 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | Email, display name, username, bio, status | **Yes** | Profile data; needed to render a peer list |
 | **Avatar images** | **Yes — plaintext** | Deliberate: they're profile data like a display name. Encrypting them would make them unrenderable to peers for no real gain. Recorded as ADR-0024 |
 | Presence / typing / read and delivery receipts | **Yes** | Routing signals; receipts are stored as per-member positions (how far each member has received and read) |
+| The song someone is listening to, if they linked a source | **Yes** | In memory only, passed to whoever may see their online status ([integrations.md](integrations.md)) |
 | Edits, pins, mentions, forwards | **No** | They are encrypted control frames or payload fields; the server sees another ciphertext row |
 | Mute, archive, pin, marked unread, message-request state | **Yes** | Per-member settings that must follow the account across devices |
 | Chat folders (names, rules, which chats are in them) | **Yes** | So they follow the account to every device; the chats themselves were already known |

@@ -24,6 +24,7 @@ import { EmojiPicker } from './EmojiPicker';
 import { ForwardSheet } from './ForwardSheet';
 import { GroupPanel } from './GroupPanel';
 import { Lightbox, saveAttachment } from './Media';
+import { ListeningLine } from './ListeningTo';
 import { MessageInfo } from './MessageInfo';
 import type { MentionInfo } from './MessageText';
 import { PinnedBar } from './PinnedBar';
@@ -407,6 +408,7 @@ export function Thread({
           : presence?.lastSeenAt
             ? `Last seen ${new Date(presence.lastSeenAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`
             : 'Offline');
+  const song = !isGroup && peer ? state.listening[peer.id] : undefined;
   const status = !isGroup && (peer?.statusEmoji || peer?.statusText) ? `${peer?.statusEmoji ?? ''} ${peer?.statusText ?? ''}`.trim() : null;
   const isRequest = conversation.settings?.accepted === false;
   const blocked = !isGroup && !!base && state.blocked.includes(base.id);
@@ -414,6 +416,8 @@ export function Thread({
   const moreEntries: MenuEntry[] = [
     { label: 'Search in chat', icon: 'search', onSelect: () => setSearchOpen(true) },
     { label: 'Chat info and media', icon: 'info', onSelect: () => setInfoOpen(true) },
+    !isSelf && !isGroup && { label: verifyStatus === 'verified' ? 'Safety number (verified)' : 'Verify safety number', icon: 'shield', onSelect: () => setVerifying(true) },
+    !isSelf && !isGroup && peer && { label: saved ? 'Remove from contacts' : 'Save to contacts', icon: 'star', hint: saved ? undefined : 'They are not told', onSelect: () => void toggleContact() },
     canSetTimer && {
       label: 'Disappearing messages',
       icon: 'timer',
@@ -529,6 +533,7 @@ export function Thread({
           <span className="cf-topbar__sub">
             <span className={typingLine ? 'is-typing' : kind === 'online' && !isGroup ? 'is-online' : undefined}>{subtitle}</span>
             {status && !typingLine && <span>{status}</span>}
+            {song && !typingLine && <ListeningLine song={song} />}
             {conversation.messageTtl && !typingLine ? (
               <span className="cf-topbar__timer">
                 <Icon name="timer" size={12} /> {ttlLabel(conversation.messageTtl)}
@@ -548,7 +553,10 @@ export function Thread({
               <IconButton icon="video" label="Video call" onClick={() => void callManager.start(convId, base.id, true).catch((e: unknown) => setToast(e instanceof Error ? e.message : String(e)))} />
             </>
           )}
-          <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
+          {/* On a narrow screen the name needs the room: what is marked cf-topbar__wide is in the More menu too. */}
+          <span className="cf-topbar__wide">
+            <IconButton icon="search" label="Search in this chat" onClick={() => setSearchOpen((s) => !s)} />
+          </span>
           <button ref={moreBtn} type="button" className="cf-iconbtn" aria-label="More" title="More" onClick={() => setMoreOpen(true)}>
             <Icon name="more" size={18} />
           </button>
@@ -559,7 +567,7 @@ export function Thread({
               {canManageGroup(conversation) && (conversation.group?.joinRequests?.length ?? 0) > 0 && <span className="cf-badge">{conversation.group!.joinRequests!.length}</span>}
             </button>
           ) : (
-            <>
+            <span className={verifyStatus === 'changed' ? undefined : 'cf-topbar__wide'}>
               <IconButton
                 icon="star"
                 filled={saved}
@@ -577,7 +585,7 @@ export function Thread({
                 <Icon name={verifyStatus === 'changed' ? 'alert' : 'shield'} size={16} />
                 <span>{verifyStatus === 'verified' ? 'Verified' : verifyStatus === 'changed' ? 'Key changed' : 'Verify'}</span>
               </button>
-            </>
+            </span>
           )}
         </div>
       </header>

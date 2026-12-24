@@ -21,6 +21,8 @@ export const user = pgTable('user', {
   about: text('about'),
   statusEmoji: text('status_emoji'),
   statusText: text('status_text'),
+  /** Host of this person's own now service, the source of their listening status (integrations/nowService.ts). */
+  nowHost: text('now_host'),
   /** Who sees this person online and their last seen: 'everyone' | 'contacts' (people they saved) | 'nobody'. */
   presenceVisibility: text('presence_visibility').notNull().default('everyone'),
   /** Who may add this person to a group: 'everyone' | 'contacts'. */

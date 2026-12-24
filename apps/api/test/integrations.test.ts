@@ -94,7 +94,7 @@ describe('integrations routes', () => {
   it('reports the integration as unavailable when not configured', async () => {
     const res = await req('/api/integrations', 'GET', OWNER);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ spotify: { available: false, connected: false } });
+    expect(await res.json()).toEqual({ spotify: { available: false, connected: false }, now: { host: null }, song: null });
   });
 
   it('refuses to start a flow that cannot complete', async () => {

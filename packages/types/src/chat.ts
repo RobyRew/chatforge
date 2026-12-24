@@ -74,11 +74,26 @@ export type ClientFrame = z.infer<typeof ClientFrameSchema>;
 
 export type PresenceState = 'online' | 'away' | 'offline';
 
+/** What someone is listening to right now (ADR-0049). */
+export interface Listening {
+  title: string;
+  artist: string;
+  /** The song on open.spotify.com. */
+  url?: string;
+  /** The cover's id, for GET /api/integrations/cover/:id. */
+  cover?: string;
+  /** When the song would have begun, played without a stop (epoch ms), with its length: enough to draw its progress. */
+  startedAt?: number;
+  durationMs?: number;
+}
+
 export type ServerFrame =
   | { t: 'message'; conversationId: string; id: string; senderId: string; senderDevice?: string; seq: number; ciphertext: string; createdAt: number; expiresAt?: number }
   | { t: 'delivered'; conversationId: string; clientId: string; seq: number; expiresAt?: number }
   | { t: 'typing'; conversationId: string; userId: string }
   | { t: 'presence'; userId: string; online: boolean; state?: PresenceState; lastSeenAt?: number }
+  // A song began, or stopped (null). Only to those who may see the person online.
+  | { t: 'listening'; userId: string; song: Listening | null }
   | { t: 'read'; conversationId: string; userId: string; seq: number }
   // Delivery receipt: `userId` has received everything up to `seq`.
   | { t: 'recv'; conversationId: string; userId: string; seq: number }

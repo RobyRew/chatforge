@@ -76,7 +76,7 @@ See [storage.md](storage.md) for how blobs actually work and how to back them up
 
 | Variable | Required | Meaning |
 |---|---|---|
-| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | no | Enables the "now playing" status. Blank = the integration reports itself unavailable and its routes answer 503 |
+| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | no | Lets people connect their Spotify account as the source of their listening status. Blank = its routes answer 503. Linking a now service needs no setting |
 
 The redirect URI in the Spotify dashboard must be `<APP_BASE_URL>/api/integrations/spotify/callback`,
 matched exactly. Tokens are encrypted at rest with a key derived from `LOGTO_APP_SECRET` — **rotating

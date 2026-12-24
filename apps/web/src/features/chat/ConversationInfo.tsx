@@ -9,6 +9,7 @@ import { Icon } from '../../ui/Icon';
 import { Sheet } from '../../ui/Sheet';
 import { Avatar, GroupMark } from './Avatar';
 import { shortTime } from './ConversationList';
+import { ListeningCard } from './ListeningTo';
 import { saveAttachment } from './Media';
 
 type Tab = 'media' | 'files' | 'voice' | 'links';
@@ -82,6 +83,7 @@ export function ConversationInfo({
             </p>
           )}
         </div>
+        {profile && state.listening[profile.id] && <ListeningCard song={state.listening[profile.id]!} />}
         <Segmented<Tab>
           label="Shared"
           value={tab}

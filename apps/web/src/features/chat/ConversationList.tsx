@@ -11,6 +11,7 @@ import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avata
 import { conversationEntries } from './ChatActions';
 import { ContextMenu, useLongPress } from './ContextMenu';
 import { FolderPickSheet } from './Folders';
+import { ListeningLine, PlayingBars } from './ListeningTo';
 
 /** "14:05" today, the weekday within a week, otherwise the date. */
 export function shortTime(ts: number): string {
@@ -246,6 +247,7 @@ function Row({
   const kind = peer && !isGroup ? presenceKind(state.presence[peer.id]) : 'offline';
   const last = lastShown(state, c.id);
   const typists = typingUsers(state, c.id);
+  const song = peer && !isGroup && c.kind !== 'self' ? state.listening[peer.id] : undefined;
   const unread = badgeCount(state, c);
   const muted = isMuted(c);
   const draft = !active ? state.local[c.id]?.draft : undefined;
@@ -283,6 +285,11 @@ function Row({
                 {peer.statusEmoji}
               </span>
             )}
+            {song && (last || typists.length > 0) && (
+              <span className="cf-row__glyph" title={`Listening to ${song.title}${song.artist ? ` · ${song.artist}` : ''}`}>
+                <PlayingBars label={`Listening to ${song.title}`} />
+              </span>
+            )}
             {c.messageTtl ? <Icon name="timer" size={12} className="cf-row__glyph" /> : null}
             {muted && <Icon name="bellOff" size={12} className="cf-row__glyph" />}
             {last && <span className="cf-row__time">{shortTime(last.ts)}</span>}
@@ -301,7 +308,7 @@ function Row({
                 ) : last ? (
                   preview(last)
                 ) : (
-                  (status ?? 'No messages yet')
+                  (status ?? (song ? <ListeningLine song={song} /> : 'No messages yet'))
                 )))
               )}
             </span>

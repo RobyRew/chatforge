@@ -1,9 +1,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import type { Listening } from '@chatforge/types';
 import { loadEnv } from '../env';
+import { songOf } from './listening';
 import { openToken, sealToken } from './tokenCrypto';
 
 /**
- * Spotify "now playing" — reads the current track and publishes it as the user's chat status.
+ * Spotify "now playing" — reads the current track, which becomes the user's listening status (listening.ts).
  *
  * Read-only: the only scope requested is `user-read-currently-playing`, so this can see what is
  * playing and nothing else — it cannot control playback, read the library, or modify the account.
@@ -133,16 +135,11 @@ export async function refresh(sealedRefreshToken: string): Promise<StoredTokens>
 
 // ── now playing ─────────────────────────────────────────────────────────────
 
-export interface NowPlaying {
-  track: string;
-  artist: string;
-}
-
 /**
  * The currently playing track, or null when nothing is playing. `null` is a normal, frequent
  * answer (Spotify returns 204 when idle) — not an error.
  */
-export async function nowPlaying(sealedAccessToken: string): Promise<NowPlaying | null> {
+export async function nowPlaying(sealedAccessToken: string): Promise<Listening | null> {
   const res = await fetch(NOW_PLAYING_URL, {
     headers: { Authorization: `Bearer ${openToken(sealedAccessToken)}` },
     signal: AbortSignal.timeout(10_000),
@@ -152,12 +149,15 @@ export async function nowPlaying(sealedAccessToken: string): Promise<NowPlaying 
   if (!res.ok) throw new Error(`spotify now-playing failed (${res.status})`);
   const body = (await res.json()) as {
     is_playing?: boolean;
+    progress_ms?: number;
     currently_playing_type?: string;
-    item?: { name?: string; artists?: Array<{ name?: string }> } | null;
+    item?: { id?: string; name?: string; duration_ms?: number; artists?: Array<{ name?: string }>; album?: { images?: Array<{ url?: string; width?: number }> } } | null;
   };
   if (!body.is_playing || body.currently_playing_type !== 'track' || !body.item?.name) return null;
   const artist = (body.item.artists ?? []).map((a) => a.name).filter(Boolean).join(', ');
-  return { track: body.item.name, artist };
+  const { id, name, duration_ms, album } = body.item;
+  const cover = (album?.images ?? []).find((i) => (i.width ?? 0) <= 300)?.url;
+  return songOf({ title: name, artist, url: `https://open.spotify.com/track/${id}`, cover, progressMs: body.progress_ms, durationMs: duration_ms });
 }
 
 /** Signals that the access token needs refreshing. */
@@ -165,10 +165,4 @@ export class UnauthorizedError extends Error {
   constructor() {
     super('spotify access token rejected');
   }
-}
-
-/** The status line we publish. Bounded so it can't overflow the profile field. */
-export function statusTextFor(np: NowPlaying): string {
-  const s = np.artist ? `${np.track} — ${np.artist}` : np.track;
-  return s.slice(0, 100);
 }

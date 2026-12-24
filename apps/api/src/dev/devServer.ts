@@ -24,6 +24,7 @@ import { ensureBuiltinRoles } from '../db/bootstrap';
 import { setDb } from '../db/index';
 import { openPglite } from '../db/pglite';
 import { user } from '../db/schema';
+import { startFollowing } from '../integrations/nowService';
 import { MemoryBlobStore, setBlobStore } from '../storage/blobStore';
 import { stores } from '../stores';
 
@@ -109,6 +110,7 @@ const server = serve({ fetch: dev.fetch, port: PORT }, (info) => {
 });
 
 startExpirySweeper(new DrizzleChatRepo(), 15_000);
+startFollowing();
 
 createChatGateway({
   server: server as unknown as Server,

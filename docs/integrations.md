@@ -1,25 +1,56 @@
-# Integrations — Spotify "now playing"
+# Integrations: listening status
 
-Optional. With no credentials configured the routes answer `503` and nothing else changes.
+What someone is listening to on Spotify, shown to the people they chat with while it plays: a line in the chat's header, moving bars in the
+chat list, and a card with cover, progress and a link in the chat info. Optional, per person, under **Settings → Integrations**.
 
-## What it does
+There are two sources. They feed one status (`apps/api/src/integrations/listening.ts`), and a person needs one of them.
 
-When you connect Spotify, your chat status follows what you're playing — `🎵 Track — Artist` — and
-disappears when you stop. Peers see it live via the same `profile` frame that carries a name or
-avatar change.
+| | Your now service | Spotify account |
+|---|---|---|
+| What it is | An install of [RobyRew/now](https://github.com/RobyRew/now), linked by its address | Spotify's own API, through OAuth |
+| Set up by the operator | Nothing | An app in Spotify's dashboard and two settings (below) |
+| How soon a change shows | At once (server-sent events) | Within a minute (polling) |
+| While ChatForge is closed | Yes | No |
 
-## What it deliberately does not do
+A linked now service goes first; the poller skips people who have one.
+
+## Who sees it, and what is kept
+
+- The audience is that of the online status: everyone in a conversation with the person, only their contacts, or nobody (Settings → Privacy). A
+  blocked person, and someone whose message request is unanswered, see nothing. Hiding the online status removes the song from open chats at once.
+- The song is **not end-to-end encrypted**: the server reads it from the source and passes it on. It is held in memory, never written to the database or a log.
+- It is separate from the status people type themselves, which integrations no longer touch.
+- A song ends when its source says so, when the source cannot be reached again (first retry after 5 seconds), or two minutes past its length.
+
+## Linking a now service
+
+Enter its address, like `now.example.com`. The server asks `https://<host>/api/events` once and links it if a now service answers within 10 seconds.
+From then on it holds one connection per linked person, 200 at most, and reconnects after 5 s, 30 s, 2 min, then every 10 min.
+
+The now service is public and has no owner check, so nothing stops a person from linking someone else's address. The status then shows that person's songs.
+
+**The address is typed by a user and requested by the server**, which sits beside its database and other containers. `integrations/publicHttps.ts` therefore:
+
+- takes a host name only: https on port 443, no IP address, credentials, port or single-label name;
+- resolves the name itself, refuses it when any of its addresses is private, loopback, link-local, carrier-grade NAT (tailnets) or otherwise not public, and connects
+  to the address it checked, so a second lookup cannot answer differently;
+- follows no redirect, reads 64 KB per event at most, and gives up after 70 seconds of silence;
+- answers with one message for every kind of failure.
+
+Every field that arrives is checked: text is trimmed to 200 characters, the link must be a track or episode on `open.spotify.com`, and the cover an id on
+Spotify's picture host. Browsers load covers from `GET /api/integrations/cover/:id`, so Spotify does not see viewers' addresses and the
+page's content policy stays closed to other hosts. The server needs outbound HTTPS to the linked hosts and to `i.scdn.co`.
+
+## Connecting a Spotify account
+
+Off until configured: without credentials the routes answer `503` and the settings card does not offer it.
 
 | | |
 |---|---|
-| Scope requested | **`user-read-currently-playing` only** — it cannot control playback, read your library, or see anything else |
-| Where tokens live | Server-side, **encrypted at rest** (AES-256-GCM, key derived from `LOGTO_APP_SECRET` via HKDF). A leaked database dump does not hand over your Spotify account |
-| What the browser receives | Nothing. No token is ever sent to the client |
-| When it polls | Only while you have a **live WebSocket** — no polling for people who aren't using the app |
-| How often | Once a minute, sequentially across users |
-| Manual status | **Never overwritten.** The integration records the status it set; if the profile no longer matches, it backs off and leaves your text alone |
-
-## Setup
+| Scope requested | `user-read-currently-playing` only: no playback control, no library |
+| Where tokens live | On the server, encrypted at rest (AES-256-GCM, key derived from `LOGTO_APP_SECRET` via HKDF) |
+| What the browser receives | No token |
+| When it polls | Once a minute, for people with a live WebSocket |
 
 1. Create an app at [developer.spotify.com](https://developer.spotify.com/dashboard).
 2. Add the redirect URI **exactly**:
@@ -46,15 +77,15 @@ state — so a cross-session redirect can't attach someone else's Spotify accoun
 
 | Symptom | Cause |
 |---|---|
-| `Connect` button missing | `SPOTIFY_CLIENT_ID`/`SECRET` not set — the API reports the integration as unavailable |
-| Redirected back with `spotify=invalid` | The state expired (>10 min) or was tampered with. Just connect again |
-| Redirected back with `spotify=failed` | Spotify rejected the code exchange — usually a redirect URI that doesn't match character-for-character |
-| Connected, but status never updates | Status only updates while the app is open. Check the API log for `[spotify]` warnings |
-| Status stuck on an old track | You (or another device) set a status manually; the integration will not overwrite it |
-| All integrations broke after rotating `LOGTO_APP_SECRET` | Expected — the token encryption key derives from it. Reconnect |
+| "No now service answered at …" | The address does not answer `/api/events` over https with a now service's events, or its name leads to a private address |
+| Linked, but no song shows | Nothing is playing, the service lost its Spotify session, or the viewer may not see the online status. `curl https://<host>/api/now` shows what it reports |
+| No "Spotify account" row | `SPOTIFY_CLIENT_ID`/`SECRET` are not set |
+| Redirected back with `spotify=invalid` | The state expired (>10 min) or was tampered with. Connect again |
+| Redirected back with `spotify=failed` | Spotify rejected the code exchange, usually over a redirect URI that does not match character for character |
+| Spotify account connected, status does not change | It is polled only while the app is open. Check the API log for `[spotify]` warnings |
+| Accounts disconnected after rotating `LOGTO_APP_SECRET` | The token encryption key derives from it. Reconnect. Linked now services are not affected |
 
-## Adding another provider
+## Adding another source
 
-`apps/api/src/integrations/` is structured for it: `tokenCrypto.ts` is provider-agnostic, the
-`user_integrations` table is keyed by `(userId, provider)`, and the poller in `nowPlaying.ts` reads
-rows by provider. A new provider needs its own OAuth module plus one entry in the settings registry.
+Call `setListening(userId, song | null)` with a song built by `songOf()`; audience, end of the song and delivery follow from there. For a source with tokens,
+`tokenCrypto.ts` is provider-agnostic and `user_integrations` is keyed by `(userId, provider)`.

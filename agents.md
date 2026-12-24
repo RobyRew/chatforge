@@ -326,6 +326,7 @@ allowed to be trusted with?*
   server-stored "verified" flag would be worthless, since the server is what the check is aimed at.
   A previously-verified number that changes is surfaced loudly (usually a reinstall; also what
   interception looks like) and never silently accepted.
+- *(The status part below was replaced by ADR-0049.)*
 - **Spotify is read-only and server-side.** Scope is `user-read-currently-playing` and nothing else.
   Tokens never reach the browser and are **encrypted at rest** (AES-256-GCM, HKDF from
   `LOGTO_APP_SECRET` with a distinct info label) — the realistic threat is a leaked dump or backup,
@@ -1174,6 +1175,24 @@ ECDHE (measured 2026-12-24). SRTP is AES-128 in all of them. The relay (ADR-0046
 Frame sizes and timing of video stay visible to the relay. Frames replayed by someone who broke SRTP would open again; SRTP's own replay protection is what stops that today.
 **Status:** Accepted.
 
+## ADR-0049 — A live listening status, from a person's own now service (2026-12-24) · Accepted
+
+**Context:** ADR-0025 wrote the current track into the typed status once a minute, needed an app in Spotify's dashboard (never configured in
+production, no rows) and carried logic to leave a hand-written status alone. RobyRew/now reports every change of song over server-sent events, without credentials.
+**Decision:**
+- **The song is its own thing**, `ServerFrame` `listening`, held in memory (`integrations/listening.ts`). It never enters the typed status, the database or a log. The old
+  poller feeds the same status; `last_status_text` and its clobber logic are gone (migration `0023`).
+- **A person links their now service by address** (`user.now_host`, shown only to them). The server holds one stream per linked person, whether or not they are online.
+- **The audience is that of the online status** (`canSeePresence`), checked on every change and again when the visibility changes or someone is blocked.
+- **A request to a typed address goes only to the public internet** (`integrations/publicHttps.ts`): host names only, addresses checked in the connection's own lookup, no
+  redirects, one error message for all failures.
+- **Covers pass through the API** by id, so viewers' addresses stay from Spotify and `img-src` stays `'self'`.
+
+**Consequences:** The server learns the songs of those who link a source, which the now service already publishes. Nobody proves that an address is theirs. One API
+process holds the streams and songs; a second one would need to share them. A restart loses the songs until the streams reopen, within seconds.
+On narrow screens the chat header moved search, save contact and verify into the More menu to give the name and this line room; the verify button stays when a key changed.
+**Status:** Accepted. Replaces the status part of ADR-0025.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1247,4 +1266,5 @@ against (2026-06-01):
 - [x] **ADR-0046 — call relay with a cap** — Cloudflare Realtime TURN behind `GET /api/chat/ice`, ten-minute credentials that a relayed call renews, 990 GB over the last 31 days enforced by `calls/relay.ts` (no credentials from 765 GB read, unreadable usage counts at the worst rate).
 - [x] **ADR-0047 — post-quantum messages** — X-Wing (X25519 + ML-KEM-768) + AES-256 MLS suite for every new group, KeyPackages stored by suite, existing chats moved through their old group (offers, first group in `seq` order, same members and signature keys), padding, banner while a chat is classical. Migration `0022`.
 - [x] **ADR-0048 — sealed call media** — AES-256-GCM per frame in `worker/media.worker.ts`, a secret from each side in the sealed signals, VP8/Opus, no fallback.
+- [x] **ADR-0049 — listening status** — `listening` frame, now service by address or Spotify's API, cover route, settings card; migration `0023`. See `docs/integrations.md`.
 - [ ] Roadmap next: group calls (needs an SFU decision; it shares the relay's allowance, ADR-0046); server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

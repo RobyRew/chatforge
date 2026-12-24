@@ -1,7 +1,8 @@
 import type { IncomingMessage, Server } from 'node:http';
 import { ClientFrameSchema, DEVICE_PROTOCOL_PREFIX, MAX_CIPHERTEXT, type ServerFrame } from '@chatforge/types';
 import { WebSocket, WebSocketServer } from 'ws';
-import { setBroadcaster, setDeviceDisconnector, setDirectSender, setOnlineLister } from './broadcast';
+import { setBroadcaster, setDeviceDisconnector, setDirectSender, setOnlineLister, setViewerSharer } from './broadcast';
+import { listeningOf } from '../integrations/listening';
 import { take } from '../rateLimit';
 import { authenticateDevice } from './devices';
 import { canManage, type ChatRepo } from './repo';
@@ -160,6 +161,18 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
     })();
   });
 
+  // A song that began or stopped: seen by whoever sees this person online.
+  setViewerSharer(
+    (userId, frame) => void sharePresence(userId, frame).catch(() => undefined),
+    (userId) => {
+      const song = listeningOf(userId);
+      if (!song) return;
+      void (async () => {
+        for (const peer of await repo.conversationPeers(userId)) sendTo(peer, { t: 'listening', userId, song: (await canSeePresence(userId, peer)) ? song : null });
+      })().catch(() => undefined);
+    },
+  );
+
   // Deliver a frame to one specific user (group membership changes, not peer fan-out).
   setDirectSender((userId, frame) => sendTo(userId, frame));
 
@@ -295,6 +308,8 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                 // accepted this conversation yet (a request I sent them).
                 const visible = (await repo.memberAccepted(frame.conversationId, m)) && (await canSeePresence(m, uid));
                 send(ws, visible ? await presenceOf(m) : { t: 'presence', userId: m, online: false, state: 'offline' });
+                const song = visible ? listeningOf(m) : null;
+                if (song) send(ws, { t: 'listening', userId: m, song });
               }
             } else if (frame.t === 'send') {
               const kind = await repo.conversationKind(frame.conversationId);

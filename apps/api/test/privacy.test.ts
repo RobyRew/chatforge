@@ -10,6 +10,7 @@ import { sweepExpiredMessages } from '../src/chat/expiry';
 import { createChatGateway } from '../src/chat/gateway';
 import { MemoryChatRepo } from '../src/chat/memoryRepo';
 import { setChatRepo } from '../src/chat/repo';
+import { setListening } from '../src/integrations/listening';
 import { MemoryBlobRepo, setBlobRepo } from '../src/storage/blobRepo';
 import { stores } from '../src/stores';
 
@@ -186,6 +187,45 @@ describe('blocking', () => {
 });
 
 describe('privacy', () => {
+  it('shows a song to whoever sees the person online, to nobody else, and stops when that changes', async () => {
+    const id = await dm(A, B);
+    await rest(`/api/chat/conversations/${id}/settings`, 'PATCH', { accepted: true }, B);
+    const song = { title: 'Vestige', artist: 'MIRAJ' };
+    const songs = (c: ReturnType<typeof client>): unknown[] => c.frames.flatMap((f) => (f.t === 'listening' && f.userId === B ? [f.song] : []));
+    const a = client(A);
+    const b = client(B);
+    await Promise.all([a.ready, b.ready]);
+    await delay(60);
+    setListening(B, song);
+    setListening(B, { ...song }); // reported twice, sent once
+    await a.waitFor((f) => f.t === 'listening');
+    // Someone who connects later gets it with the presence.
+    const a2 = client(A);
+    await a2.ready;
+    a2.send({ t: 'sub', conversationId: id });
+    await a2.waitFor((f) => f.t === 'listening');
+
+    await rest('/api/chat/privacy', 'PATCH', { presenceVisibility: 'nobody' }, B);
+    await delay(80);
+    setListening(B, { title: 'Another', artist: '' });
+    const a3 = client(A);
+    await a3.ready;
+    a3.send({ t: 'sub', conversationId: id });
+    await a3.waitFor((f) => f.t === 'presence' && f.userId === B);
+    await delay(80);
+    expect([songs(a), songs(a2), songs(a3)]).toEqual([[song, null], [song, null], []]);
+
+    await rest('/api/chat/privacy', 'PATCH', { presenceVisibility: 'everyone' }, B);
+    await delay(80);
+    expect(songs(a).at(-1)).toMatchObject({ title: 'Another' });
+    await rest('/api/chat/blocks', 'POST', { userId: A }, B);
+    await delay(80);
+    expect(songs(a).at(-1)).toBeNull();
+    await rest(`/api/chat/blocks/${A}`, 'DELETE', undefined, B);
+    setListening(B, null);
+    for (const c of [a, a2, a3, b]) c.close();
+  });
+
   it('hides presence from everyone, or from people not saved, as chosen', async () => {
     const id = await dm(A, B);
     // This DM began as a request on B's side; presence is shared only once B accepts it.

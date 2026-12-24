@@ -4,7 +4,7 @@
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
 import { DEVICE_HEADER, MLS_SUITE, type DeviceDTO } from '@chatforge/types';
-import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, StorySettings, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
+import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, StorySettings, ContactDTO, ConversationSummary, IceConfig, InvitePreview, Listening, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Group permissions an admin changes. `slowModeSec`: one of SLOW_MODE_OPTIONS, or null for off. */
 export interface GroupPermissions {
@@ -101,6 +101,9 @@ export interface VaultItemFull extends VaultItem {
 }
 export interface Integrations {
   spotify: { available: boolean; connected: boolean };
+  /** The person's own now service, by its host. */
+  now: { host: string | null };
+  song: Listening | null;
 }
 export interface AdminUser {
   id: string;
@@ -291,6 +294,8 @@ export const api = {
 
   integrations: (): Promise<Integrations> => get<Integrations>('/api/integrations'),
   disconnectSpotify: (): Promise<{ ok: boolean }> => del('/api/integrations/spotify'),
+  linkNow: (address: string): Promise<Pick<Integrations, 'now' | 'song'>> => put('/api/integrations/now', { address }),
+  unlinkNow: (): Promise<{ ok: boolean }> => del('/api/integrations/now'),
 
   blobs: {
     /**

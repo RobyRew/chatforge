@@ -17,6 +17,24 @@ export function broadcastToPeers(userId: string, frame: ServerFrame): void {
   current?.(userId, frame);
 }
 
+/** Seam for a frame that only goes to those who may see the person online. */
+let toViewers: Broadcaster | null = null;
+let recheck: ((userId: string) => void) | null = null;
+
+export function setViewerSharer(b: Broadcaster | null, onVisibility: ((userId: string) => void) | null = null): void {
+  toViewers = b;
+  recheck = onVisibility;
+}
+
+/** The person changed who may see them online: whoever may not any more stops seeing their song too. */
+export function visibilityChanged(userId: string): void {
+  recheck?.(userId);
+}
+
+export function shareWithViewers(userId: string, frame: ServerFrame): void {
+  toViewers?.(userId, frame);
+}
+
 /** Send a frame to one specific user's connections (not their peers). */
 type DirectSender = (userId: string, frame: ServerFrame) => void;
 

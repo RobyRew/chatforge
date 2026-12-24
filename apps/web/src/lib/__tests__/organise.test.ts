@@ -28,6 +28,7 @@ const state = (conversations: ConversationSummary[], messages: Record<string, Ui
   conversations,
   messages,
   presence: {},
+  listening: {},
   profiles: {},
   typing: {},
   reads: {},

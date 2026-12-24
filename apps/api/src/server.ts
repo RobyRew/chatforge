@@ -35,8 +35,10 @@ if (env.s3.configured) {
   console.warn('[blobs] S3_ACCESS_KEY/S3_SECRET_KEY not set — attachments and avatar uploads are disabled');
 }
 
-// Spotify "now playing": polls only users with a live WebSocket. No-op without credentials.
+// Listening status (ADR-0049): Spotify's own API is polled for users with a live WebSocket, a no-op without credentials;
+// the now services people linked are followed all the time.
 void import('./integrations/nowPlaying').then(({ startNowPlayingPoller }) => startNowPlayingPoller());
+void import('./integrations/nowService').then(({ startFollowing }) => startFollowing());
 
 const server = serve({ fetch: app.fetch, port: env.port }, (info) => {
   // eslint-disable-next-line no-console

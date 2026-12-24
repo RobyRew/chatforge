@@ -1,4 +1,4 @@
-import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, MLS_SUITE, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type DeviceDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
+import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, MLS_SUITE, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type DeviceDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type Listening, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
 import { ApiError, api, getDeviceToken, setDeviceToken, type GroupPermissions } from './api';
 import { attachmentUrl, encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
@@ -91,6 +91,8 @@ export interface ChatState {
   conversations: ConversationSummary[];
   messages: Record<string, UiMessage[]>;
   presence: Record<string, { online: boolean; state?: PresenceState; lastSeenAt?: number }>;
+  /** What people are listening to right now, by user id. */
+  listening: Record<string, Listening>;
   profiles: Record<string, Partial<ConversationPeer>>; // live overlay over conversation.peers
   /** Per conversation, who is typing and until when (ms). */
   typing: Record<string, Record<string, number>>;
@@ -368,6 +370,7 @@ class ChatClient {
     conversations: [],
     messages: {},
     presence: {},
+    listening: {},
     profiles: {},
     typing: {},
     reads: {},
@@ -2475,6 +2478,7 @@ class ChatClient {
     const ws = token ? new WebSocket(`${proto}://${location.host}/ws`, [`cf-device.${token}`]) : new WebSocket(`${proto}://${location.host}/ws`);
     this.ws = ws;
     ws.onopen = () => {
+      this.emit({ listening: {} }); // songs that ended while I was away; the answers to these bring the others
       for (const c of this.allConversations()) this.wsSend({ t: 'sub', conversationId: c.id });
       this.awaySent = false;
       this.reportActive(document.hidden);
@@ -2564,6 +2568,13 @@ class ChatClient {
       case 'presence':
         this.emit({ presence: { ...this.state.presence, [f.userId]: { online: f.online, ...(f.state ? { state: f.state } : {}), ...(f.lastSeenAt ? { lastSeenAt: f.lastSeenAt } : {}) } } });
         break;
+      case 'listening': {
+        const listening = { ...this.state.listening };
+        if (f.song) listening[f.userId] = f.song;
+        else delete listening[f.userId];
+        this.emit({ listening });
+        break;
+      }
       case 'profile': {
         const next: Partial<ConversationPeer> = { ...(this.state.profiles[f.userId] ?? {}), id: f.userId };
         if (f.name !== undefined) next.name = f.name;

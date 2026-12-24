@@ -254,9 +254,7 @@ export const userPresence = pgTable('user_presence', {
  * Third-party integrations per user (P4) — currently Spotify "now playing".
  *
  * OAuth tokens are stored **encrypted at rest** (AES-256-GCM, key derived from `LOGTO_APP_SECRET`)
- * so a leaked database dump does not hand over access to the user's Spotify account. `statusText`
- * records the status *we* last wrote, so the poller can tell "the user changed their status by
- * hand" (leave it alone) from "our own stale status" (safe to replace or clear).
+ * so a leaked database dump does not hand over access to the user's Spotify account.
  */
 export const userIntegrations = pgTable(
   'user_integrations',
@@ -269,8 +267,6 @@ export const userIntegrations = pgTable(
     accessToken: text('access_token').notNull(), // sealed
     refreshToken: text('refresh_token').notNull(), // sealed
     expiresAt: timestamp('expires_at').notNull(),
-    /** The status string this integration last set, so we never clobber a manual one. */
-    lastStatusText: text('last_status_text'),
     createdAt: timestamp('created_at').notNull().defaultNow(),
     updatedAt: timestamp('updated_at').notNull().defaultNow(),
   },
