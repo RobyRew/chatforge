@@ -9,7 +9,20 @@ import { Sheet } from '../../ui/Sheet';
  * Safety-number panel. The number is derived from both parties' MLS signature keys, so comparing it
  * out-of-band proves nobody is sitting in the middle — including the server that relayed the keys.
  */
-export function VerifyKeys({ conversationId, peerId, peerLabel, onClose }: { conversationId: string; peerId: string; peerLabel: string; onClose: () => void }): ReactNode {
+export function VerifyKeys({
+  conversationId,
+  peerId,
+  peerLabel,
+  classical,
+  onClose,
+}: {
+  conversationId: string;
+  peerId: string;
+  peerLabel: string;
+  /** This chat has not moved to post-quantum encryption yet (ADR-0047). */
+  classical: boolean;
+  onClose: () => void;
+}): ReactNode {
   const [state, setState] = useState<VerificationState | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -75,6 +88,11 @@ export function VerifyKeys({ conversationId, peerId, peerLabel, onClose }: { con
             </button>
           </div>
 
+          <p className="cf-fineprint">
+            {classical
+              ? `This chat still uses ChatForge's earlier encryption (X25519, AES-128). It moves to post-quantum encryption by itself once ${peerLabel} opens the current version; this code stays the same.`
+              : 'Keys are agreed with X25519 and ML-KEM-768 together, so both would have to be broken, now or by a quantum computer later. Messages use AES-256.'}
+          </p>
           <p className="cf-fineprint">
             Verification is stored only on this device — never on the server, since the server is exactly what this check is meant to catch.
           </p>

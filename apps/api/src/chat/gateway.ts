@@ -1,5 +1,5 @@
 import type { IncomingMessage, Server } from 'node:http';
-import { ClientFrameSchema, DEVICE_PROTOCOL_PREFIX, type ServerFrame } from '@chatforge/types';
+import { ClientFrameSchema, DEVICE_PROTOCOL_PREFIX, MAX_CIPHERTEXT, type ServerFrame } from '@chatforge/types';
 import { WebSocket, WebSocketServer } from 'ws';
 import { setBroadcaster, setDeviceDisconnector, setDirectSender, setOnlineLister } from './broadcast';
 import { take } from '../rateLimit';
@@ -22,7 +22,7 @@ export interface GatewayOptions {
  * The server never inspects message bodies.
  */
 // ── Abuse limits (defence against a hostile client) ──
-const MAX_PAYLOAD = 256 * 1024; // bytes per frame — ws closes the socket (1009) if exceeded
+const MAX_PAYLOAD = MAX_CIPHERTEXT + 8 * 1024; // bytes per frame — ws closes the socket (1009) if exceeded
 const MAX_CONNECTIONS_PER_USER = 10; // multi-device, but bounded
 const RATE_BURST = 40; // token bucket: burst…
 const RATE_REFILL_PER_SEC = 20; // …and sustained messages/sec per socket
@@ -331,7 +331,7 @@ export function createChatGateway({ server, repo, authenticate, path = '/ws' }: 
                 sendTo(uid, { t: 'conversation', conversationId: frame.conversationId });
               }
               // Disappearing messages: the conversation's timer at the time it is stored.
-              const ttl = await repo.getMessageTtl(frame.conversationId);
+              const ttl = frame.keys ? null : await repo.getMessageTtl(frame.conversationId);
               const msg = await repo.appendMessage(frame.conversationId, uid, frame.ciphertext, { ttl, senderDevice: deviceOf.get(ws) ?? null, clientId: frame.clientId });
               if (msg.duplicate) {
                 // A resend of a frame already stored (its ack was lost): confirm it again, deliver nothing twice.

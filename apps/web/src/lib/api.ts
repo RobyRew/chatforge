@@ -3,7 +3,7 @@
  * so the Logto session cookie authenticates the admin endpoints. Errors surface the server's
  * `{ error }` message. The web treats permissions as opaque strings (the API is the source of truth).
  */
-import { DEVICE_HEADER, type DeviceDTO } from '@chatforge/types';
+import { DEVICE_HEADER, MLS_SUITE, type DeviceDTO } from '@chatforge/types';
 import type { BlockedUserDTO, ChatFolder, ChatMessageDTO, StorySettings, ContactDTO, ConversationSummary, IceConfig, InvitePreview, PublicProfile, PrivacySettings, ReportDTO, ReportEvidence, ReportReason, WelcomeDTO } from '@chatforge/types';
 
 /** Group permissions an admin changes. `slowModeSec`: one of SLOW_MODE_OPTIONS, or null for off. */
@@ -195,18 +195,20 @@ export const api = {
       return get<{ messages: ChatMessageDTO[] }>(`/api/chat/conversations/${conversationId}/messages?${q}`).then((r) => r.messages);
     },
 
-    keyPackageCount: (): Promise<number> => get<{ count: number }>('/api/chat/keypackages').then((r) => r.count),
-    /** Withdraw my unclaimed KeyPackages (their private halves are about to be deleted with this browser's data). */
-    withdrawKeyPackages: (): Promise<number> => del<{ withdrawn: number }>('/api/chat/keypackages').then((r) => r.withdrawn),
-    publishKeyPackages: (keyPackages: string[]): Promise<{ published: number }> => post('/api/chat/keypackages', { keyPackages }),
-    claimKeyPackage: (target: { userId?: string; email?: string; username?: string }): Promise<{ userId: string; keyPackage: string }> =>
-      post('/api/chat/keypackages/claim', target),
+    // KeyPackages are published, counted and claimed in the post-quantum suite only (ADR-0047).
+    keyPackageCount: (): Promise<number> => get<{ count: number }>(`/api/chat/keypackages?suite=${MLS_SUITE}`).then((r) => r.count),
+    /**
+     * Withdraw my unclaimed KeyPackages (their private halves are about to be deleted with this browser's data), or
+     * only those of one suite.
+     */
+    withdrawKeyPackages: (suite?: number): Promise<number> => del<{ withdrawn: number }>(`/api/chat/keypackages${suite ? `?suite=${suite}` : ''}`).then((r) => r.withdrawn),
+    publishKeyPackages: (keyPackages: string[]): Promise<{ published: number }> => post('/api/chat/keypackages', { keyPackages, suite: MLS_SUITE }),
     /** One KeyPackage per device of a person (`deviceId` null: someone who has no devices yet). */
     claimDevices: (
       target: { userId?: string; email?: string; username?: string },
       deviceIds?: string[],
     ): Promise<{ userId: string; packages: Array<{ deviceId: string | null; keyPackage: string }> }> =>
-      post('/api/chat/keypackages/claim-devices', { ...target, ...(deviceIds ? { deviceIds } : {}) }),
+      post('/api/chat/keypackages/claim-devices', { ...target, suite: MLS_SUITE, ...(deviceIds ? { deviceIds } : {}) }),
 
     registerDevice: (input: { name?: string; hasConversations?: boolean }): Promise<{ device: { id: string; approved: boolean; name?: string }; secret?: string; code?: string; codeExpiresAt?: number }> =>
       post('/api/chat/devices', input),

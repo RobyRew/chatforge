@@ -126,6 +126,11 @@ describe('disappearing messages', () => {
     const got = await c.waitFor((f) => f.t === 'message' && f.conversationId === id);
     expect(got.t === 'message' && got.expiresAt! - got.createdAt).toBe(300_000);
 
+    // A change to the group's keys is kept: a member who was away longer than the timer needs it to read on.
+    a.send({ t: 'send', conversationId: id, ciphertext: 'a2V5cw==', clientId: 'e2', control: true, keys: true });
+    const keys = await c.waitFor((f) => f.t === 'message' && f.ciphertext === 'a2V5cw==');
+    expect(keys.t === 'message' && keys.expiresAt).toBeUndefined();
+
     expect(await sweepExpiredMessages(repo, new Date(Date.now() + 299_000))).toBe(0);
     expect(await sweepExpiredMessages(repo, new Date(Date.now() + 301_000))).toBe(1);
     await c.waitFor((f) => f.t === 'deleted' && f.conversationId === id);

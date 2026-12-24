@@ -1,6 +1,6 @@
 import type { Server } from 'node:http';
 import { serve } from '@hono/node-server';
-import type { ClientFrame, ServerFrame } from '@chatforge/types';
+import { MLS_SUITE, type ClientFrame, type ServerFrame } from '@chatforge/types';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { WebSocket } from 'ws';
 import { createMlsProvider } from '@chatforge/crypto/mls';
@@ -356,5 +356,21 @@ describe('withdrawing KeyPackages (a browser deleting its chat data)', () => {
 
     // Leave the shared repo as the other tests expect it: no KeyPackage for the owner.
     await rest('/api/chat/keypackages', 'DELETE', undefined, 'owner-token');
+  });
+
+  it('keeps cipher suites apart: a claim gets a KeyPackage of its own suite or none, and clients that name none mean the classical one', async () => {
+    const count = async (q: string) => (await json<{ count: number }>(await rest(`/api/chat/keypackages${q}`, 'GET', undefined, 'user-token'))).count;
+    const claim = (suite?: number) => rest('/api/chat/keypackages/claim-devices', 'POST', { userId: B, ...(suite ? { suite } : {}) }, 'owner-token');
+    await rest('/api/chat/keypackages', 'POST', { keyPackages: ['b2xk'] }, 'user-token');
+    expect((await claim(MLS_SUITE)).status).toBe(409);
+    await rest('/api/chat/keypackages', 'POST', { keyPackages: ['cHEx', 'cHEy'], suite: MLS_SUITE }, 'user-token');
+    expect([await count(''), await count(`?suite=${MLS_SUITE}`)]).toEqual([1, 2]);
+
+    const got = await json<{ packages: Array<{ keyPackage: string }> }>(await claim(MLS_SUITE));
+    expect(got.packages.map((p) => p.keyPackage)).toEqual(['cHEx']);
+    // Withdrawing one suite leaves the other; without one, everything goes.
+    expect((await json<{ withdrawn: number }>(await rest('/api/chat/keypackages?suite=1', 'DELETE', undefined, 'user-token'))).withdrawn).toBe(1);
+    expect((await claim()).status).toBe(409);
+    expect((await json<{ withdrawn: number }>(await rest('/api/chat/keypackages', 'DELETE', undefined, 'user-token'))).withdrawn).toBe(1);
   });
 });

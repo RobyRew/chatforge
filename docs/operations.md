@@ -95,6 +95,10 @@ dump, so the API applies whatever migrations came after it on the next start.
 | Uploads 503 | No storage credentials reached the container | [configuration.md](configuration.md#object-storage-attachments--avatars) |
 | Every site on the box returns 000/connection refused while Traefik shows "Up" | ufw-docker gwbridge IP drift (host-wide, not ChatForge) | Self-heals via the 5-minute timer; see the infrastructure repo |
 | "X hasn't opened Chat yet (no encryption keys published)" | The peer has never loaded `/chat`, so has no MLS KeyPackages | Ask them to open Chat once |
+| "hasn't opened Chat since post-quantum encryption was added" | The peer's browser last ran a version before ADR-0047, so it has published no post-quantum KeyPackage | Ask them to open Chat once |
+| A chat keeps saying it uses the earlier encryption | A member, or one of a member's linked devices, has not opened the current version | Open Chat there, or remove a device no longer used (Settings → Chat → Devices) |
+| A call ends with "an older ChatForge open" | The other tab runs a version before ADR-0048 | Reload it |
+| Chat fails to open after rolling back to a version before ADR-0047 | The browser's chat database has moved to version 4, which older code refuses to open | Roll forward; there is no downgrade |
 | A message won't decrypt | A gap in the ratchet — MLS cannot decrypt out of order, and cannot re-decrypt old ciphertext on a new device | Expected behaviour of forward secrecy, not a bug |
 
 ## Things that are expected, not bugs

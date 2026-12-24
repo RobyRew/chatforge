@@ -6,9 +6,15 @@ import { z } from 'zod';
  *
  * Hard caps on every attacker-controlled field (defence in depth alongside the gateway's
  * `maxPayload` + per-connection rate limit): a conversation id is a UUID (36 chars), and a single
- * MLS application message base64-encodes to well under 256 KB.
+ * MLS application message base64-encodes to well under 256 KB. A commit can be larger: with post-quantum keys, taking
+ * someone out of a group of 200 devices is about 330 KB.
  */
-export const MAX_CIPHERTEXT = 262_144; // 256 KB of base64
+export const MAX_CIPHERTEXT = 524_288; // 512 KB of base64
+/**
+ * The MLS cipher suite KeyPackages are published and claimed in (ADR-0047): X-Wing, AES-256-GCM, SHA-512, Ed25519. The
+ * number is ts-mls's own until the IETF assigns one. Clients from before it name none, and the server takes that as 1.
+ */
+export const MLS_SUITE = 83;
 /** A sealed signaling message (an SDP is a few KB). */
 export const MAX_SIGNAL = 65_536;
 const convId = z.string().min(1).max(64);
@@ -34,6 +40,11 @@ export const ClientFrameSchema = z.discriminatedUnion('t', [
     control: z.boolean().optional(),
     /** Send without sound: the server sends recipients' push as silent, and their clients show it without a sound. */
     silent: z.boolean().optional(),
+    /**
+     * A change to the group's keys, which holds no content: it is stored without the disappearing-message timer, since a
+     * member who was away longer than the timer could read nothing after it.
+     */
+    keys: z.boolean().optional(),
   }),
   z.object({ t: z.literal('delete'), conversationId: convId, seq: z.number().int().positive().max(2_000_000_000) }),
   z.object({ t: z.literal('typing'), conversationId: convId }),

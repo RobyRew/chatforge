@@ -7,7 +7,7 @@ const dec = (b: Uint8Array) => new TextDecoder().decode(b);
 describe('MLS provider (ts-mls, 1:1 DM)', () => {
   it('forms a 2-member group and exchanges encrypted messages both ways', async () => {
     const mls = await createMlsProvider();
-    expect(mls.ciphersuite).toBe('MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519');
+    expect(mls.ciphersuite).toBe('MLS_256_XWING_AES256GCM_SHA512_Ed25519');
 
     // Each device generates a KeyPackage. In the app the public half is published, the private sealed.
     const alice = await mls.generateKeyPackage(enc('alice'));

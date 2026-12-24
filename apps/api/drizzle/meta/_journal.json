@@ -155,6 +155,13 @@
       "when": 1795740807193,
       "tag": "0021_message_client_id",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1798082832270,
+      "tag": "0022_post_quantum_key_packages",
+      "breakpoints": true
     }
   ]
 }

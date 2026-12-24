@@ -13,6 +13,7 @@
  */
 import {
   acceptAll,
+  ciphersuites,
   createApplicationMessage,
   createCommit,
   createGroup as mlsCreateGroup,
@@ -24,6 +25,7 @@ import {
   encodeGroupState,
   encodeMlsMessage,
   generateKeyPackage as mlsGenerateKeyPackage,
+  generateKeyPackageWithKey,
   getCiphersuiteFromName,
   getCiphersuiteImpl,
   joinGroup as mlsJoinGroup,
@@ -39,11 +41,19 @@ import {
   type Proposal,
 } from 'ts-mls';
 import { defaultClientConfig } from 'ts-mls/clientConfig.js';
+import { verifyKeyPackage } from 'ts-mls/keyPackage.js';
 import { decryptSenderData } from 'ts-mls/privateMessage.js';
 import { getCredentialFromLeafIndex } from 'ts-mls/ratchetTree.js';
 
-/** The ciphersuite chosen in ADR-0018: X25519 + AES-128-GCM + SHA-256 + Ed25519 (no extra deps). */
-export const MLS_CIPHERSUITE: CiphersuiteName = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519';
+/**
+ * What new groups and KeyPackages use (ADR-0047): X-Wing, which combines X25519 with the post-quantum ML-KEM-768 so that
+ * both have to be broken, then AES-256-GCM, SHA-512 and Ed25519 signatures.
+ */
+export const MLS_CIPHERSUITE = 'MLS_256_XWING_AES256GCM_SHA512_Ed25519' satisfies CiphersuiteName;
+/** Its number in ts-mls, which the server files KeyPackages under. The IETF draft has not had numbers assigned yet. */
+export const MLS_SUITE_ID: number = ciphersuites[MLS_CIPHERSUITE];
+/** Groups from before ADR-0047 (X25519, AES-128). They stay readable and move to a new group; none are made any more. */
+export const CLASSICAL_CIPHERSUITE = 'MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519' satisfies CiphersuiteName;
 
 /** A device's KeyPackage: the public half is published to the server; the private half is sealed client-side. */
 export interface KeyPackageBundle {
@@ -136,6 +146,27 @@ export interface MlsProvider {
   keyPackageIdentity(keyPackage: Uint8Array): Uint8Array | null;
   /** The MLS group id of a group state. */
   groupId(groupState: Uint8Array): Uint8Array;
+  /** The MLS group id a ciphertext was made for (readable without any key). */
+  messageGroupId(ciphertext: Uint8Array): Uint8Array;
+  /** Whether a group's key exchange is the post-quantum one. */
+  isPostQuantum(groupState: Uint8Array): boolean;
+  /** The same for a KeyPackage. */
+  isPostQuantumKeyPackage(publicPackage: Uint8Array): boolean;
+  /** The identity of this device's own leaf. */
+  selfIdentity(groupState: Uint8Array): Uint8Array;
+  /**
+   * Moving a classical group to a post-quantum one, step 1: this member's KeyPackage for the new group. It keeps the
+   * member's identity and signature key, so the others can tell it is theirs and safety numbers stay the same.
+   */
+  upgradeOffer(groupState: Uint8Array): Promise<KeyPackageBundle>;
+  /** Whether an offer belongs to the member with this identity: same signature key, valid signature, the new suite. */
+  isUpgradeOffer(groupState: Uint8Array, identity: Uint8Array, offer: Uint8Array): Promise<boolean>;
+  /** Step 2: the new group, holding this member and the ones who sent `offers`. `welcome` is null when alone in it. */
+  createUpgrade(groupState: Uint8Array, newGroupId: Uint8Array, self: KeyPackageBundle, offers: Uint8Array[]): Promise<{ groupState: Uint8Array; welcome: Uint8Array | null }>;
+  /** Whether everyone in `next` is in this group with the same signature key: the condition for taking it as its successor. */
+  isSuccessor(groupState: Uint8Array, next: Uint8Array): Promise<boolean>;
+  /** Step 3, for the others: join it. Refused unless it is a post-quantum successor. */
+  joinUpgrade(groupState: Uint8Array, welcome: Uint8Array, self: KeyPackageBundle): Promise<Uint8Array>;
 }
 
 /** One member of a group, as recorded in the ratchet tree's leaf node. */
@@ -227,6 +258,35 @@ function deserializeState(bytes: Uint8Array): ClientState {
   return { ...groupState, clientConfig: defaultClientConfig };
 }
 
+const same = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
+
+/**
+ * The length a message is padded to before encryption, so its size says less about what it holds: at least 256 bytes,
+ * then the next power of two, and from 4 KB on the next multiple of 4 KB. The 128 are for what MLS adds around the text.
+ */
+function paddedLength(plaintextLength: number): number {
+  const n = plaintextLength + 128;
+  return n > 4096 ? Math.ceil(n / 4096) * 4096 : Math.max(256, 2 ** Math.ceil(Math.log2(n)));
+}
+
+/** This device's own leaf (leaves sit at the even places of the tree). */
+function ownLeaf(state: ClientState) {
+  const own = state.ratchetTree[state.privatePath.leafIndex * 2];
+  if (own?.nodeType !== 'leaf') throw new Error('this device has no leaf in the group');
+  return own;
+}
+
+const impls = new Map<CiphersuiteName, Promise<CiphersuiteImpl>>();
+
+/** The implementation of a suite this app uses. Any other is refused, whatever a Welcome or a stored state names. */
+function implOf(name: CiphersuiteName): Promise<CiphersuiteImpl> {
+  if (name !== MLS_CIPHERSUITE && name !== CLASSICAL_CIPHERSUITE) return Promise.reject(new Error(`unsupported encryption: ${name}`));
+  let impl = impls.get(name);
+  if (!impl) impls.set(name, (impl = getCiphersuiteImpl(getCiphersuiteFromName(name))));
+  return impl;
+}
+
+/** Makes KeyPackages and groups in one suite (`impl`); an existing group is always worked on in its own. */
 class TsMlsProvider implements MlsProvider {
   constructor(private readonly impl: CiphersuiteImpl) {}
 
@@ -260,7 +320,7 @@ class TsMlsProvider implements MlsProvider {
   async addMember(groupState: Uint8Array, peerKeyPackage: Uint8Array): Promise<AddResult> {
     const state = deserializeState(groupState);
     const proposal: Proposal = { proposalType: 'add', add: { keyPackage: decodeKeyPackage(peerKeyPackage) } };
-    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: [proposal], ratchetTreeExtension: true });
+    const res = await createCommit({ state, cipherSuite: await implOf(state.groupContext.cipherSuite) }, { extraProposals: [proposal], ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     if (!res.welcome) throw new Error('Add commit produced no Welcome');
     return {
@@ -274,7 +334,7 @@ class TsMlsProvider implements MlsProvider {
     if (!keyPackages.length) throw new Error('addMembers needs at least one KeyPackage');
     const state = deserializeState(groupState);
     const proposals: Proposal[] = keyPackages.map((kp) => ({ proposalType: 'add', add: { keyPackage: decodeKeyPackage(kp) } }));
-    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: proposals, ratchetTreeExtension: true });
+    const res = await createCommit({ state, cipherSuite: await implOf(state.groupContext.cipherSuite) }, { extraProposals: proposals, ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     if (!res.welcome) throw new Error('Add commit produced no Welcome');
     return {
@@ -288,7 +348,7 @@ class TsMlsProvider implements MlsProvider {
     if (!leafIndexes.length) throw new Error('removeMembers needs at least one leaf');
     const state = deserializeState(groupState);
     const proposals: Proposal[] = leafIndexes.map((removed) => ({ proposalType: 'remove', remove: { removed } }));
-    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: proposals, ratchetTreeExtension: true });
+    const res = await createCommit({ state, cipherSuite: await implOf(state.groupContext.cipherSuite) }, { extraProposals: proposals, ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     return { groupState: serializeState(res.newState), commit: encodeMlsMessage(res.commit) };
   }
@@ -317,19 +377,16 @@ class TsMlsProvider implements MlsProvider {
     const [msg] = decoded;
     if (msg.wireformat !== 'mls_welcome') throw new Error(`expected mls_welcome, got ${msg.wireformat}`);
     // The committer set ratchetTreeExtension, so the Welcome is self-contained (no external tree needed).
-    const state = await mlsJoinGroup(
-      msg.welcome,
-      decodeKeyPackage(self.publicPackage),
-      unpackPrivate(self.privatePackage),
-      emptyPskIndex,
-      this.impl,
-    );
+    const keyPackage = decodeKeyPackage(self.publicPackage);
+    if (keyPackage.cipherSuite !== msg.welcome.cipherSuite) throw new Error('the Welcome is for a KeyPackage of another suite');
+    const state = await mlsJoinGroup(msg.welcome, keyPackage, unpackPrivate(self.privatePackage), emptyPskIndex, await implOf(msg.welcome.cipherSuite));
     return serializeState(state);
   }
 
   async encrypt(groupState: Uint8Array, plaintext: Uint8Array): Promise<EncryptResult> {
     const state = deserializeState(groupState);
-    const res = await createApplicationMessage(state, plaintext, this.impl);
+    const padded: ClientState = { ...state, clientConfig: { ...defaultClientConfig, paddingConfig: { kind: 'padUntilLength', padUntilLength: paddedLength(plaintext.length) } } };
+    const res = await createApplicationMessage(padded, plaintext, await implOf(state.groupContext.cipherSuite));
     res.consumed.forEach(zeroOutUint8Array);
     const ciphertext = encodeMlsMessage({ privateMessage: res.privateMessage, wireformat: 'mls_private_message', version: 'mls10' });
     return { groupState: serializeState(res.newState), ciphertext };
@@ -343,11 +400,12 @@ class TsMlsProvider implements MlsProvider {
     if (msg.wireformat !== 'mls_private_message' && msg.wireformat !== 'mls_public_message') {
       throw new Error(`unexpected wireformat ${msg.wireformat}`);
     }
+    const impl = await implOf(state.groupContext.cipherSuite);
     // Who sent it: the sender data names a leaf, and processMessage below verifies the signature with that leaf's key,
     // so its credential identity is the authenticated sender (the server's attribution is only a label).
     let senderIdentity: Uint8Array | undefined;
     if (msg.wireformat === 'mls_private_message') {
-      const sd = await decryptSenderData(msg.privateMessage, state.keySchedule.senderDataSecret, this.impl).catch(() => undefined);
+      const sd = await decryptSenderData(msg.privateMessage, state.keySchedule.senderDataSecret, impl).catch(() => undefined);
       if (sd) {
         try {
           const cred = getCredentialFromLeafIndex(state.ratchetTree, sd.leafIndex as Parameters<typeof getCredentialFromLeafIndex>[1]);
@@ -357,7 +415,7 @@ class TsMlsProvider implements MlsProvider {
         }
       }
     }
-    const result = await processMessage(msg, state, emptyPskIndex, acceptAll, this.impl);
+    const result = await processMessage(msg, state, emptyPskIndex, acceptAll, impl);
     result.consumed.forEach(zeroOutUint8Array);
     if (result.kind === 'applicationMessage') {
       return { type: 'application', groupState: serializeState(result.newState), plaintext: result.message, ...(senderIdentity ? { senderIdentity } : {}) };
@@ -368,7 +426,7 @@ class TsMlsProvider implements MlsProvider {
   async removeMember(groupState: Uint8Array, leafIndex: number): Promise<RemoveResult> {
     const state = deserializeState(groupState);
     const proposal: Proposal = { proposalType: 'remove', remove: { removed: leafIndex } };
-    const res = await createCommit({ state, cipherSuite: this.impl }, { extraProposals: [proposal], ratchetTreeExtension: true });
+    const res = await createCommit({ state, cipherSuite: await implOf(state.groupContext.cipherSuite) }, { extraProposals: [proposal], ratchetTreeExtension: true });
     res.consumed.forEach(zeroOutUint8Array);
     return { groupState: serializeState(res.newState), commit: encodeMlsMessage(res.commit) };
   }
@@ -382,9 +440,76 @@ class TsMlsProvider implements MlsProvider {
     return deserializeState(groupState).groupContext.groupId;
   }
 
+  messageGroupId(ciphertext: Uint8Array): Uint8Array {
+    const msg = decodeMlsMessage(ciphertext, 0)?.[0];
+    if (msg?.wireformat === 'mls_private_message') return msg.privateMessage.groupId;
+    if (msg?.wireformat === 'mls_public_message') return msg.publicMessage.content.groupId;
+    throw new Error('not a group message');
+  }
+
+  isPostQuantum(groupState: Uint8Array): boolean {
+    return deserializeState(groupState).groupContext.cipherSuite === MLS_CIPHERSUITE;
+  }
+
+  isPostQuantumKeyPackage(publicPackage: Uint8Array): boolean {
+    return decodeKeyPackage(publicPackage).cipherSuite === MLS_CIPHERSUITE;
+  }
+
+  selfIdentity(groupState: Uint8Array): Uint8Array {
+    const { leaf } = ownLeaf(deserializeState(groupState));
+    if (leaf.credential.credentialType !== 'basic') throw new Error('unsupported credential');
+    return leaf.credential.identity;
+  }
+
+  async upgradeOffer(groupState: Uint8Array): Promise<KeyPackageBundle> {
+    const state = deserializeState(groupState);
+    const own = ownLeaf(state);
+    const { publicPackage, privatePackage } = await generateKeyPackageWithKey(
+      own.leaf.credential,
+      defaultCapabilities(),
+      defaultLifetime,
+      [],
+      { signKey: state.signaturePrivateKey, publicKey: own.leaf.signaturePublicKey },
+      await implOf(MLS_CIPHERSUITE),
+    );
+    return { publicPackage: encodeKeyPackageWire(publicPackage), privatePackage: packPrivate(privatePackage) };
+  }
+
+  async isUpgradeOffer(groupState: Uint8Array, identity: Uint8Array, offer: Uint8Array): Promise<boolean> {
+    const kp = decodeKeyPackage(offer);
+    if (kp.cipherSuite !== MLS_CIPHERSUITE || kp.leafNode.credential.credentialType !== 'basic' || !same(kp.leafNode.credential.identity, identity)) return false;
+    const member = (await this.groupMembers(groupState)).some((m) => same(m.identity, identity) && same(m.signatureKey, kp.leafNode.signaturePublicKey));
+    // The signature over the whole package, by the key the member already has in the group.
+    return member && verifyKeyPackage(kp, (await implOf(MLS_CIPHERSUITE)).signature);
+  }
+
+  async createUpgrade(groupState: Uint8Array, newGroupId: Uint8Array, self: KeyPackageBundle, offers: Uint8Array[]): Promise<{ groupState: Uint8Array; welcome: Uint8Array | null }> {
+    for (const offer of offers) {
+      const id = this.keyPackageIdentity(offer);
+      if (!id || !(await this.isUpgradeOffer(groupState, id, offer))) throw new Error('an offer does not belong to a member');
+    }
+    const impl = await implOf(MLS_CIPHERSUITE);
+    const created = await mlsCreateGroup(newGroupId, decodeKeyPackage(self.publicPackage), unpackPrivate(self.privatePackage), [], impl);
+    if (!offers.length) return { groupState: serializeState(created), welcome: null };
+    const { groupState: next, welcome } = await this.addMembers(serializeState(created), offers);
+    return { groupState: next, welcome };
+  }
+
+  async joinUpgrade(groupState: Uint8Array, welcome: Uint8Array, self: KeyPackageBundle): Promise<Uint8Array> {
+    const next = await this.joinGroup(welcome, self);
+    if (!this.isPostQuantum(next)) throw new Error('the new group is not a post-quantum one');
+    if (!(await this.isSuccessor(groupState, next))) throw new Error('the new group holds someone who is not in this one');
+    return next;
+  }
+
+  async isSuccessor(groupState: Uint8Array, next: Uint8Array): Promise<boolean> {
+    const before = await this.groupMembers(groupState);
+    return (await this.groupMembers(next)).every((m) => before.some((b) => same(b.identity, m.identity) && same(b.signatureKey, m.signatureKey)));
+  }
+
   async exportSecret(groupState: Uint8Array, label: string, length: number): Promise<{ secret: Uint8Array; epoch: number }> {
     const state = deserializeState(groupState);
-    const secret = await mlsExporter(state.keySchedule.exporterSecret, label, new Uint8Array(0), length, this.impl);
+    const secret = await mlsExporter(state.keySchedule.exporterSecret, label, new Uint8Array(0), length, await implOf(state.groupContext.cipherSuite));
     return { secret, epoch: Number(state.groupContext.epoch) };
   }
 
@@ -405,8 +530,7 @@ class TsMlsProvider implements MlsProvider {
   }
 }
 
-/** Resolve the ciphersuite impl once and return a stateless provider bound to it. */
+/** A stateless provider making new KeyPackages and groups in `name`: the classical suite is for tests of the upgrade. */
 export async function createMlsProvider(name: CiphersuiteName = MLS_CIPHERSUITE): Promise<MlsProvider> {
-  const impl = await getCiphersuiteImpl(getCiphersuiteFromName(name));
-  return new TsMlsProvider(impl);
+  return new TsMlsProvider(await implOf(name));
 }

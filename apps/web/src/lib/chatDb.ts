@@ -22,12 +22,14 @@ import type { AttachmentRef } from './attachments';
 
 const LEGACY_DB_NAME = 'chatforge-chat';
 /** 2 adds `convState`. Opening an older database runs `createStores`, which adds only the stores it lacks. */
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 export interface StoredBundle {
   id?: number;
   pub: Uint8Array;
   priv: Uint8Array;
+  /** Classical ones only (ADR-0047): kept until then for a Welcome that was already on its way. */
+  until?: number;
 }
 
 /** A timeline notice: something that happened in the conversation rather than a message someone wrote. */
@@ -37,6 +39,8 @@ export type GroupEvent = 'add' | 'join' | 'remove' | 'leave' | 'promote' | 'demo
 export type ServiceNotice =
   | { kind: 'pin'; targetSeq: number; unpin?: boolean; excerpt: string }
   | { kind: 'timer'; seconds: number | null }
+  /** The conversation moved to post-quantum encryption. */
+  | { kind: 'pq' }
   | { kind: 'event'; event: GroupEvent; target?: string; value?: string };
 
 /**
@@ -133,6 +137,24 @@ export interface StoredConvState {
   draft?: string;
 }
 
+/** A frame of the move to post-quantum encryption, kept until the server stored it, to be sent again under the same id. */
+export interface StoredUpgradeFrame {
+  clientId: string;
+  ciphertext: string;
+}
+
+/** A conversation's move from its classical group to a post-quantum one (ADR-0047), as far as this device is with it. */
+export interface StoredUpgrade {
+  /** This device's KeyPackage for the new group, and the frame that offers it to the others. */
+  offer?: StoredBundle & { frame?: StoredUpgradeFrame; stored?: boolean };
+  /** The other members' offers, by MLS identity. */
+  offers: Record<string, Uint8Array>;
+  /** The new group this device made, until its frame comes round in the conversation: only the first one there counts. */
+  made?: { state: Uint8Array; frame: StoredUpgradeFrame };
+  /** After the move: the old group, which still reads messages encrypted before it, and when to delete it. */
+  old?: { state: Uint8Array; until: number };
+}
+
 /** A safety number the user confirmed out-of-band, so a later change can be detected. */
 export interface StoredVerification {
   safetyNumber: string;
@@ -196,6 +218,7 @@ export function closeChatDb(): void {
 function createStores(db: IDBDatabase): void {
   if (!db.objectStoreNames.contains('bundles')) db.createObjectStore('bundles', { keyPath: 'id', autoIncrement: true });
   if (!db.objectStoreNames.contains('groups')) db.createObjectStore('groups'); // key = conversationId
+  if (!db.objectStoreNames.contains('upgrades')) db.createObjectStore('upgrades'); // conversationId -> StoredUpgrade
   if (!db.objectStoreNames.contains('messages')) {
     const store = db.createObjectStore('messages', { keyPath: 'key' });
     store.createIndex('byConversation', 'conversationId', { unique: false });
@@ -254,6 +277,7 @@ export async function putDeviceRecord(d: StoredDevice | null): Promise<void> {
  */
 export async function clearKeyMaterial(): Promise<void> {
   await tx('groups', 'readwrite', (s) => s.clear());
+  await tx('upgrades', 'readwrite', (s) => s.clear());
   await tx('bundles', 'readwrite', (s) => s.clear());
 }
 
@@ -370,6 +394,7 @@ function tx<T>(store: string, mode: IDBTransactionMode, run: (s: IDBObjectStore)
 // ── bundles (worker) ──
 export const addBundle = (b: StoredBundle): Promise<IDBValidKey> => tx('bundles', 'readwrite', (s) => s.add(b));
 export const allBundles = (): Promise<StoredBundle[]> => tx('bundles', 'readonly', (s) => s.getAll() as IDBRequest<StoredBundle[]>);
+export const putBundle = (b: StoredBundle): Promise<IDBValidKey> => tx('bundles', 'readwrite', (s) => s.put(b));
 export const deleteBundle = (id: number): Promise<undefined> => tx('bundles', 'readwrite', (s) => s.delete(id));
 
 // ── groups (worker) ──
@@ -377,6 +402,24 @@ export const getGroup = (conversationId: string): Promise<Uint8Array | undefined
   tx('groups', 'readonly', (s) => s.get(conversationId) as IDBRequest<Uint8Array | undefined>);
 export const putGroup = (conversationId: string, state: Uint8Array): Promise<IDBValidKey> =>
   tx('groups', 'readwrite', (s) => s.put(state, conversationId));
+export const allGroups = (): Promise<Array<[string, Uint8Array]>> => openDb().then((db) => storeEntries<Uint8Array>(db, 'groups') as Promise<Array<[string, Uint8Array]>>);
+
+// ── upgrades (worker): the move to post-quantum encryption ──
+export const getUpgrade = (conversationId: string): Promise<StoredUpgrade | undefined> =>
+  tx('upgrades', 'readonly', (s) => s.get(conversationId) as IDBRequest<StoredUpgrade | undefined>);
+export const allUpgrades = (): Promise<Array<[string, StoredUpgrade]>> => openDb().then((db) => storeEntries<StoredUpgrade>(db, 'upgrades') as Promise<Array<[string, StoredUpgrade]>>);
+export const deleteUpgrade = (conversationId: string): Promise<undefined> => tx('upgrades', 'readwrite', (s) => s.delete(conversationId));
+/** A group's state and its upgrade record in one transaction: a ratchet that moved on without the record would lose an offer. */
+export async function putGroupAndUpgrade(conversationId: string, state: Uint8Array, upgrade: StoredUpgrade): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const t = db.transaction(['groups', 'upgrades'], 'readwrite');
+    t.objectStore('groups').put(state, conversationId);
+    t.objectStore('upgrades').put(upgrade, conversationId);
+    t.oncomplete = () => resolve();
+    t.onerror = t.onabort = () => reject(t.error ?? new Error('indexedDB write failed'));
+  });
+}
 
 // ── messages (main thread) ──
 export const putMessage = (m: StoredMessage): Promise<IDBValidKey> => tx('messages', 'readwrite', (s) => s.put(m));
@@ -421,7 +464,7 @@ export const allOutbox = (): Promise<OutboxEntry[]> =>
 // ── backup and restore (lib/backup.ts) ──
 
 /** Stores a backup carries. The outbox is left out: unsent frames belong to the browser that encrypted them. */
-const BACKUP_STORES = ['bundles', 'groups', 'messages', 'cursors', 'verifications', 'convState', 'meta', 'stickers', 'scheduled'] as const;
+const BACKUP_STORES = ['bundles', 'groups', 'upgrades', 'messages', 'cursors', 'verifications', 'convState', 'meta', 'stickers', 'scheduled'] as const;
 export type BackupStoreName = (typeof BACKUP_STORES)[number];
 
 /** Every record of the account's database, as [key, value] pairs per store. */

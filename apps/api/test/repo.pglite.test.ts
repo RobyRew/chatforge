@@ -213,6 +213,15 @@ describe('DrizzleChatRepo on PGlite', () => {
     expect(await repo.countKeyPackages('u-eve', d1.id)).toBe(2);
     expect((await repo.claimDeviceKeyPackages('u-eve')).map((p) => p.keyPackage).sort()).toEqual(['k1a', 'k2a']);
     expect(await repo.claimDeviceKeyPackages('u-eve', [d2.id])).toEqual([]);
+    // Per cipher suite: nobody is handed a KeyPackage of another one (ADR-0047). One classical package (k1b) is left.
+    await repo.publishKeyPackages('u-eve', d1.id, ['pq1', 'pq2', 'pq3'], 83);
+    expect([await repo.countKeyPackages('u-eve', d1.id, 83), await repo.countKeyPackages('u-eve', d1.id, 1)]).toEqual([3, 1]);
+    expect(await repo.claimDeviceKeyPackages('u-eve', [d1.id], 83)).toEqual([{ deviceId: d1.id, keyPackage: 'pq1' }]);
+    expect(await repo.claimKeyPackage('u-eve', 83)).toBe('pq2');
+    expect(await repo.claimKeyPackage('u-eve')).toBe('k1b');
+    expect(await repo.claimKeyPackage('u-eve')).toBeNull();
+    expect(await repo.withdrawKeyPackages('u-eve', d1.id, 1)).toBe(0);
+    expect(await repo.withdrawKeyPackages('u-eve', d1.id, 83)).toBe(1);
     expect(await repo.renameDevice('u-eve', d2.id, 'Work phone')).toBe(true);
     const { id: conv } = await repo.createDm('u-eve', 'u-ana');
     await repo.storeWelcome(conv, 'u-eve', 'u-ana', 'w-d2', d2.id);

@@ -27,12 +27,22 @@ export type ChatWorkerRequest =
   /** The MLS identities in the group (`<user id>` or `<user id>/<device id>`). */
   | { id: string; type: 'memberIdentities'; conversationId: string }
   | { id: string; type: 'sealSignal'; conversationId: string; plaintext: string }
-  | { id: string; type: 'openSignal'; conversationId: string; sealed: string };
+  | { id: string; type: 'openSignal'; conversationId: string; sealed: string }
+  // The move from a classical group to a post-quantum one (ADR-0047; the steps are described in the worker).
+  /** The conversations still in a classical group, and how many classical KeyPackages are left. Deletes what is past its time. */
+  | { id: string; type: 'classical' }
+  /** The frames this device has to send for the move; `users` is who is in the conversation, `create` allows making the group. */
+  | { id: string; type: 'upgrade'; conversationId: string; users: string[]; create: boolean }
+  /** One of this device's own frames was reached in the conversation, in order. */
+  | { id: string; type: 'ownFrame'; conversationId: string; ciphertext: string };
 
 // The worker treats the payload as an opaque string; the structured `ChatPayload` (replies,
 // reactions, attachments) is built/parsed on the main thread (see lib/chatPayload.ts).
-/** `senderIdentity`: the MLS identity of the leaf that sent it (authenticated), when it could be read. */
-export type DecryptResult = { kind: 'application'; plaintext: string; senderIdentity?: string } | { kind: 'handshake'; senderIdentity?: string };
+/**
+ * `senderIdentity`: the MLS identity of the leaf that sent it (authenticated), when it could be read. `upgrade`: a step of
+ * the move to post-quantum encryption, which the worker acted on; `moved` when the conversation is in the new group now.
+ */
+export type DecryptResult = { kind: 'application'; plaintext: string; senderIdentity?: string } | { kind: 'handshake'; senderIdentity?: string } | { kind: 'upgrade'; moved: boolean };
 
 export type ChatWorkerResponse =
   | { id: string; ok: true; result: unknown }

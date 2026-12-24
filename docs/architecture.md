@@ -57,8 +57,8 @@ These are often confused. They are separate, and each can fail without breaking 
    → admin-defined custom roles → per-user allow/deny grants (delegation). Effective permissions =
    role ∪ allow − deny; `owner` is omnipotent and unlockable. Enforced **server-side on every route**;
    the UI only hides what the server already refuses.
-3. **Confidentiality** — *what can be read*. Client-side only. MLS (RFC 9420) for live chat, AES-GCM
-   for the vault and attachments. The server is not a participant and holds no keys. Because the
+3. **Confidentiality** — *what can be read*. Client-side only. MLS (RFC 9420) with a post-quantum
+   cipher suite for live chat, AES-GCM for the vault, attachments and call media. The server is not a participant and holds no keys. Because the
    server *relays* the KeyPackages that bootstrap a conversation, it is the natural place for a
    man-in-the-middle — which is what **safety numbers** exist to detect (see below).
 
@@ -80,6 +80,17 @@ permission, because there is no mechanism that could implement one.
 - **MLS runs in a dedicated Web Worker.** Key material and per-conversation group state live in the
   worker and IndexedDB — never on the main thread, never on the wire in plaintext. The worker processes
   operations **strictly serially** so the ratchet never races.
+- **The cipher suite is `MLS_256_XWING_AES256GCM_SHA512_Ed25519`** (ADR-0047): keys are agreed with X-Wing, which
+  combines X25519 and ML-KEM-768 so that both have to be broken, and content is sealed with AES-256-GCM. Someone who
+  records ciphertext today and has a quantum computer later faces ML-KEM. Signatures are still Ed25519: forging one
+  takes a quantum computer at the time of the attack, not later. Plaintext is padded to 256 bytes, then to powers of two, then
+  to multiples of 4 KB, so the stored size gives away little about a message.
+- **Chats from before that move by themselves.** A conversation's classical group cannot change its suite, so its
+  devices make a second group next to it: each sends an *offer* (a post-quantum KeyPackage) through the old group,
+  signed with the key it already has there; whoever holds every offer first makes the new group and sends it the same
+  way; the first such message in `seq` order wins. A device only accepts a new group whose members, identity and
+  signature key, are all in the old one, so the server can add nobody and safety numbers stay the same. Until every
+  device of every member has opened the current version, the chat stays classical and says so above the messages.
 - **One local database per account** (`chatforge-chat:<userId>`, ADR-0034): accounts that share a
   browser never share keys or cached messages. The database every account shared before is emptied
   account by account on first start. Signing out offers to delete this browser's chat data; that
@@ -183,6 +194,12 @@ video).
   **MLS exporter secret** (label `chatforge-signal-v1`, bound to the conversation id and epoch). The server relays
   them to the other member's connections and never stores them, so it cannot substitute a fingerprint. Exporting
   does not touch the message ratchet.
+- **The media has its own encryption under DTLS-SRTP** (`lib/mediaCrypto.ts`, `worker/media.worker.ts`, ADR-0048): each
+  side puts 32 random bytes in its sealed offer or answer, both go through HKDF-SHA-512 with the call id, and every
+  encoded frame is sealed with AES-256-GCM, one key per direction, before the browser packetizes it. What the browser
+  negotiates varies (Safari 27: DTLS 1.2 with a classical key exchange; Chrome 156: X25519MLKEM768), this layer does
+  not. Readable on the wire below SRTP: the first 3 or 10 bytes of a VP8 frame (its type and size). Audio frames are padded to one size.
+  Codecs are VP8 and Opus. A browser without `RTCRtpScriptTransform`, or a peer whose app sends no secret, gets no call.
 - The gateway drops a signal to a non-member, to someone who blocked the caller, or into an unanswered message
   request (a stranger's call does not ring).
 - **ICE servers come only from configuration** (`GET /api/chat/ice`): none by default, so no third-party STUN
@@ -347,7 +364,8 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 
 | Data | Server sees | Why |
 |---|---|---|
-| Message bodies, replies, reactions | **Ciphertext only** | MLS; the server holds no keys |
+| Message bodies, replies, reactions | **Ciphertext only** | MLS with post-quantum key agreement; the server holds no keys. It sees a padded size |
+| Whether a chat uses the classical or the post-quantum suite | **Yes** | KeyPackages are stored and handed out by suite |
 | Chat attachments (the bytes) | **Ciphertext only** | Per-file AES-256-GCM key, carried in the MLS payload |
 | Attachment filename + MIME type | **No** | Deliberately kept out of the DB — they're in the encrypted payload |
 | Vault (saved imported chats) | **Ciphertext only** | Device key or passphrase-derived key |
@@ -357,7 +375,7 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 | What an attachment is (photo, video, voice note), its preview, length or waveform | **No** | Inside the encrypted payload, with its key and name |
 | Call signaling (offers, answers, ICE candidates) | **No** | Sealed with an MLS-exported key; relayed live, never stored |
 | That a call is being set up between two members, and when | **Yes** | The relay sees signal frames pass between them |
-| Call audio and video | **No** | Peer to peer under DTLS-SRTP; a TURN relay, if configured, forwards ciphertext |
+| Call audio and video | **No** | Peer to peer, sealed per frame under DTLS-SRTP; a TURN relay, if configured, forwards ciphertext and sees packet sizes and timing |
 | Addresses of people calling, and when, with Cloudflare's relay on | **Cloudflare** | It answers STUN and forwards ciphertext; it gets no user id, and the server keeps no record of relay credentials |
 | Call history entries | **No** | An encrypted message like any other |
 | Push subscriptions; that a message or call notification was sent, and when | **Yes** | The push service (Google, Mozilla, Apple, Microsoft) sees that too; the payload is encrypted to the browser and carries no content |
@@ -383,6 +401,17 @@ The honest table. Anything not listed as encrypted is stored in the clear.
 
 **Metadata is not protected.** ChatForge protects content, not the social graph. If that distinction
 matters for a given threat model, this is not the right tool.
+
+**What encryption does not cover:**
+
+- **The ends.** The other person, malware, an assistant or extension that reads the screen, and an unlocked device all
+  see plaintext. Group state and the message cache in IndexedDB are not sealed at rest.
+- **The code.** The browser loads the app from this server on each visit. Whoever controls the server, or the build, can
+  serve a version that leaks keys; end-to-end encryption in a web app does not defend against that.
+- **The library.** `ts-mls` has had no independent audit that this project knows of, and the MLS post-quantum suites are an IETF
+  draft; a later version may change their encoding.
+- **Active attacks with a quantum computer.** Ed25519 signatures would fall to one that exists during the attack.
+- **Weak passphrases.** The vault and backups are as strong as the passphrase they are sealed with.
 
 ## Data model (Postgres, via Drizzle)
 

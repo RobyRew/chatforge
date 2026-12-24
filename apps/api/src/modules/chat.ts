@@ -807,10 +807,19 @@ chatModule.delete('/conversations/:id/device-adds/:deviceId', requirePermission(
 
 // ── CH-3 MLS bootstrap: publish/claim public KeyPackages + relay Welcomes (opaque base64). ──
 
+/**
+ * The MLS cipher suite a client asks for or publishes (ADR-0047). A claim gets KeyPackages of its own suite only, so a
+ * client without post-quantum keys is never handed one it cannot use, nor the reverse. A client from before says none: 1.
+ */
+const suiteOf = (v: unknown): number => {
+  const n = Number(v);
+  return Number.isInteger(n) && n > 0 && n <= 0xffff ? n : 1;
+};
+
 /** Publish this device's public KeyPackages so others can add it to conversations. */
 chatModule.post('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  const body = (await c.req.json().catch(() => ({}))) as { keyPackages?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { keyPackages?: unknown; suite?: unknown };
   const device = await thisDevice(c, me.id);
   // Before linked devices a client sent no device; its packages are kept under 'legacy' until it reloads. Once the
   // account has a device, a request without a valid one (an old tab, or a removed device) cannot publish.
@@ -823,7 +832,7 @@ chatModule.post('/keypackages', requirePermission('chat:use'), async (c) => {
   if (packages.length > 100) return c.json({ error: 'too many key packages (max 100)' }, 413);
   if (packages.some((p) => p.length > 32_768)) return c.json({ error: 'key package too large' }, 413);
   if ((await getChatRepo().countKeyPackages(me.id, deviceId)) + packages.length > 200) return c.json({ error: 'too many unclaimed key packages for this device' }, 413);
-  await getChatRepo().publishKeyPackages(me.id, deviceId, packages);
+  await getChatRepo().publishKeyPackages(me.id, deviceId, packages, suiteOf(body.suite));
   return c.json({ published: packages.length });
 });
 
@@ -831,19 +840,20 @@ chatModule.post('/keypackages', requirePermission('chat:use'), async (c) => {
 chatModule.get('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const device = await thisDevice(c, me.id);
-  return c.json({ count: await getChatRepo().countKeyPackages(me.id, device?.id) });
+  return c.json({ count: await getChatRepo().countKeyPackages(me.id, device?.id, suiteOf(c.req.query('suite'))) });
 });
 
 /**
- * Withdraw this device's unclaimed KeyPackages (all of mine without a device). A browser that deletes its chat data
- * (ADR-0034) calls this: their private halves went with it.
+ * Withdraw this device's unclaimed KeyPackages (all of mine without a device), of one cipher suite when `suite` is
+ * given. A browser that deletes its chat data (ADR-0034) calls this: their private halves went with it.
  */
 chatModule.delete('/keypackages', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
   const device = await thisDevice(c, me.id);
   // Without a device this would withdraw every device's packages; once the account has devices, it needs one.
   if (!device && (await getChatRepo().approvedDeviceIds(me.id)).length) return c.json({ error: 'reload ChatForge to set this browser up as a device' }, 409);
-  return c.json({ withdrawn: await getChatRepo().withdrawKeyPackages(me.id, device?.id) });
+  const suite = c.req.query('suite');
+  return c.json({ withdrawn: await getChatRepo().withdrawKeyPackages(me.id, device?.id, suite ? suiteOf(suite) : undefined) });
 });
 
 /** Claim (and consume) one of a peer's KeyPackages (clients from before linked devices). */
@@ -866,7 +876,7 @@ chatModule.post('/keypackages/claim', requirePermission('chat:use'), async (c) =
  */
 chatModule.post('/keypackages/claim-devices', requirePermission('chat:use'), async (c) => {
   const me = c.get('user')!;
-  const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string; deviceIds?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as { userId?: string; email?: string; username?: string; deviceIds?: unknown; suite?: unknown };
   const peerId = await resolvePeerId(body);
   if (!peerId) return c.json({ error: 'userId, email or username required' }, 400);
   const repo = getChatRepo();
@@ -874,12 +884,13 @@ chatModule.post('/keypackages/claim-devices', requirePermission('chat:use'), asy
   // to someone they blocked.
   if (!take(`claim:${me.id}`, 60, 60_000) || !take(`claim:${me.id}:${peerId}`, 12, 60_000)) return c.json({ error: 'too many requests; try again in a minute' }, 429);
   if (peerId !== me.id && (await repo.isBlocked(peerId, me.id))) return c.json({ error: 'no key package available for that user' }, 409);
+  const suite = suiteOf(body.suite);
   const only = Array.isArray(body.deviceIds) ? body.deviceIds.filter((x): x is string => typeof x === 'string').slice(0, MAX_DEVICES) : undefined;
   const current = peerId === me.id ? await thisDevice(c, me.id) : null;
   const devices = (await repo.approvedDeviceIds(peerId)).filter((d) => d !== current?.id && (!only || only.includes(d)));
-  let packages: Array<{ deviceId: string | null; keyPackage: string }> = devices.length ? await repo.claimDeviceKeyPackages(peerId, devices) : [];
+  let packages: Array<{ deviceId: string | null; keyPackage: string }> = devices.length ? await repo.claimDeviceKeyPackages(peerId, devices, suite) : [];
   if (!packages.length && !(await repo.approvedDeviceIds(peerId)).length && peerId !== me.id) {
-    const legacy = await repo.claimKeyPackage(peerId);
+    const legacy = await repo.claimKeyPackage(peerId, suite);
     if (legacy) packages = [{ deviceId: null, keyPackage: legacy }];
   }
   if (!packages.length && peerId !== me.id) return c.json({ error: 'no key package available for that user' }, 409);
@@ -893,7 +904,7 @@ chatModule.post('/welcomes', requirePermission('chat:use'), async (c) => {
   if (!body.conversationId || !body.recipientId || !body.welcome) {
     return c.json({ error: 'conversationId, recipientId, welcome required' }, 400);
   }
-  if (body.welcome.length > 262_144) return c.json({ error: 'welcome too large' }, 413);
+  if (body.welcome.length > 1_048_576) return c.json({ error: 'welcome too large' }, 413);
   const repo = getChatRepo();
   if (!(await repo.isMember(body.conversationId, me.id))) return c.json({ error: 'forbidden' }, 403);
   if (!(await repo.isMember(body.conversationId, body.recipientId))) return c.json({ error: 'recipient is not a member' }, 400);

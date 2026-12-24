@@ -70,12 +70,14 @@ export function CallOverlay(): ReactNode {
       callManager.clearError();
     } else if (call.last && Date.now() - call.last.at < 1500 && call.phase === 'idle') {
       const { status, dur } = call.last;
-      setNotice(status === 'ended' ? `Call ended · ${formatDuration(dur)}` : status === 'declined' ? 'Call declined' : status === 'busy' ? 'They are on another call' : status === 'missed' ? 'No answer' : null);
+      const text = status === 'ended' ? `Call ended · ${formatDuration(dur)}` : status === 'declined' ? 'Call declined' : status === 'busy' ? 'They are on another call' : status === 'missed' ? 'No answer' : null;
+      // A failed call has its reason on screen already, from the error above.
+      if (text) setNotice(text);
     }
   }, [call.error, call.last, call.phase]);
   useEffect(() => {
     if (!notice) return;
-    const t = setTimeout(() => setNotice(null), 3500);
+    const t = setTimeout(() => setNotice(null), Math.max(3500, notice.length * 60));
     return () => clearTimeout(t);
   }, [notice]);
 
@@ -171,7 +173,7 @@ export function CallOverlay(): ReactNode {
         )}
       </div>
       <p className="cf-call__e2e">
-        <Icon name="lock" size={12} /> End-to-end encrypted
+        <Icon name="lock" size={12} /> {state.classical.includes(call.conversationId ?? '') ? 'End-to-end encrypted' : 'End-to-end encrypted, post-quantum'}
       </p>
     </div>
   );

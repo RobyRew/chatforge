@@ -8,7 +8,7 @@ import { searchMessages } from '../../lib/chatSearch';
 import { contactLabel, contactsStore, handleFor, useContacts } from '../../lib/contacts';
 import { conversationLabel, peerLabel } from '../../lib/displayPref';
 import { loadVerification, type VerificationStatus } from '../../lib/keyVerification';
-import { IconButton } from '../../ui/controls';
+import { Banner, IconButton } from '../../ui/controls';
 import { Icon } from '../../ui/Icon';
 import type { MenuEntry } from '../../ui/Sheet';
 import { Avatar, GroupMark, PresenceDot, presenceKind, SavedMark } from './Avatar';
@@ -665,6 +665,13 @@ export function Thread({
               </div>
             ),
           )}
+          {state.classical.includes(convId) && (
+            <Banner icon="lock">
+              This chat still uses ChatForge’s earlier encryption. It moves to post-quantum encryption by itself once{' '}
+              {isGroup ? 'everyone in it has' : conversation.kind === 'self' ? 'each of your devices has' : `${peer ? contactLabel(peer, contacts) : 'the other person'} has`} opened the
+              current version.
+            </Banner>
+          )}
           {typists.length > 0 && (
             <div className="cf-typing">
               <span className="cf-typing__dots" aria-hidden="true">
@@ -803,6 +810,7 @@ export function Thread({
           conversationId={convId}
           peerId={base.id}
           peerLabel={peer ? peerLabel(peer) : 'them'}
+          classical={state.classical.includes(convId)}
           onClose={() => {
             setVerifying(false);
             void loadVerification(convId, base.id).then((v) => setVerifyStatus(v.status));

@@ -196,16 +196,16 @@ export interface ChatRepo {
   getLastSeen(userId: string): Promise<number | null>;
   // ── CH-3 MLS public artifacts (ciphertext/public-only) ──
   /** Publish a device's public KeyPackages so peers can claim one to start a DM. */
-  publishKeyPackages(userId: string, deviceId: string, packages: string[]): Promise<void>;
-  /** Claim and consume one of a user's KeyPackages (single-use, for forward secrecy). */
-  claimKeyPackage(userId: string): Promise<string | null>;
+  publishKeyPackages(userId: string, deviceId: string, packages: string[], suite?: number): Promise<void>;
+  /** Claim and consume one of a user's KeyPackages of a cipher suite (single-use, for forward secrecy). */
+  claimKeyPackage(userId: string, suite?: number): Promise<string | null>;
   /** How many unclaimed KeyPackages the user has left (so a client knows when to replenish). */
-  countKeyPackages(userId: string, deviceId?: string): Promise<number>;
+  countKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number>;
   /**
    * Delete all of the user's unclaimed KeyPackages; returns how many. Used when a browser deletes its
    * chat data (ADR-0034): the private halves are gone, so a peer claiming one could never be joined.
    */
-  withdrawKeyPackages(userId: string, deviceId?: string): Promise<number>;
+  withdrawKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number>;
   /** Relay an MLS Welcome to a recipient. */
   storeWelcome(conversationId: string, recipientId: string, senderId: string, welcome: string, recipientDeviceId?: string | null): Promise<{ id: string }>;
   /** List the Welcomes waiting for a recipient. */
@@ -232,7 +232,7 @@ export interface ChatRepo {
   touchDevice(deviceId: string, at: number): Promise<void>;
   approvedDeviceIds(userId: string): Promise<string[]>;
   /** One KeyPackage per approved device of the user (or of the listed ones), consumed. Devices with none are left out. */
-  claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>>;
+  claimDeviceKeyPackages(userId: string, deviceIds?: string[], suite?: number): Promise<Array<{ deviceId: string; keyPackage: string }>>;
   /** Take the lock for adding a device to a conversation's MLS group; false if it is taken (or done). */
   lockDeviceAdd(conversationId: string, deviceId: string): Promise<boolean>;
   releaseDeviceAdd(conversationId: string, deviceId: string): Promise<void>;
@@ -657,7 +657,7 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows.map((r) => r.id);
   }
 
-  async claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>> {
+  async claimDeviceKeyPackages(userId: string, deviceIds?: string[], suite = 1): Promise<Array<{ deviceId: string; keyPackage: string }>> {
     const approved = await this.approvedDeviceIds(userId);
     const targets = deviceIds ? approved.filter((d) => deviceIds.includes(d)) : approved;
     const out: Array<{ deviceId: string; keyPackage: string }> = [];
@@ -666,7 +666,7 @@ export class DrizzleChatRepo implements ChatRepo {
         const rows = await tx
           .select({ id: keyPackages.id, kp: keyPackages.keyPackage })
           .from(keyPackages)
-          .where(and(eq(keyPackages.userId, userId), eq(keyPackages.deviceId, deviceId)))
+          .where(and(eq(keyPackages.userId, userId), eq(keyPackages.deviceId, deviceId), eq(keyPackages.cipherSuite, suite)))
           .orderBy(asc(keyPackages.createdAt))
           .limit(1)
           .for('update', { skipLocked: true });
@@ -948,18 +948,18 @@ export class DrizzleChatRepo implements ChatRepo {
     return rows[0] ? rows[0].lastSeenAt.getTime() : null;
   }
 
-  async publishKeyPackages(userId: string, deviceId: string, packages: string[]): Promise<void> {
+  async publishKeyPackages(userId: string, deviceId: string, packages: string[], suite = 1): Promise<void> {
     if (!packages.length) return;
-    await this.db.insert(keyPackages).values(packages.map((keyPackage) => ({ userId, deviceId, keyPackage })));
+    await this.db.insert(keyPackages).values(packages.map((keyPackage) => ({ userId, deviceId, keyPackage, cipherSuite: suite })));
   }
 
-  async claimKeyPackage(userId: string): Promise<string | null> {
+  async claimKeyPackage(userId: string, suite = 1): Promise<string | null> {
     return this.db.transaction(async (tx) => {
       // Lock + skip-locked so concurrent claims hand out distinct packages rather than the same one.
       const rows = await tx
         .select({ id: keyPackages.id, kp: keyPackages.keyPackage })
         .from(keyPackages)
-        .where(eq(keyPackages.userId, userId))
+        .where(and(eq(keyPackages.userId, userId), eq(keyPackages.cipherSuite, suite)))
         .orderBy(asc(keyPackages.createdAt))
         .limit(1)
         .for('update', { skipLocked: true });
@@ -970,18 +970,18 @@ export class DrizzleChatRepo implements ChatRepo {
     });
   }
 
-  async countKeyPackages(userId: string, deviceId?: string): Promise<number> {
+  async countKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number> {
     const agg = await this.db
       .select({ n: sql<number>`count(*)::int` })
       .from(keyPackages)
-      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined));
+      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined, suite ? eq(keyPackages.cipherSuite, suite) : undefined));
     return agg[0]?.n ?? 0;
   }
 
-  async withdrawKeyPackages(userId: string, deviceId?: string): Promise<number> {
+  async withdrawKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number> {
     const rows = await this.db
       .delete(keyPackages)
-      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined))
+      .where(and(eq(keyPackages.userId, userId), deviceId ? eq(keyPackages.deviceId, deviceId) : undefined, suite ? eq(keyPackages.cipherSuite, suite) : undefined))
       .returning({ id: keyPackages.id });
     return rows.length;
   }

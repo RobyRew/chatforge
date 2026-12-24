@@ -16,6 +16,8 @@ function phrase(n: ServiceNotice, actor: string, nameOf: (userId: string) => str
       return `${actor} ${n.unpin ? 'unpinned' : 'pinned'} “${n.excerpt}”`;
     case 'timer':
       return n.seconds ? `${actor} set messages to disappear after ${ttlLabel(n.seconds)}` : `${actor} turned off disappearing messages`;
+    case 'pq':
+      return 'this chat moved to post-quantum encryption';
     case 'event': {
       const who = n.target ? nameOf(n.target) : 'someone';
       switch (n.event) {

@@ -32,6 +32,7 @@ const state = (conversations: ConversationSummary[], messages: Record<string, Ui
   typing: {},
   reads: {},
   delivered: {},
+  classical: [],
   myRead: {},
   local: {},
   blocked: [],

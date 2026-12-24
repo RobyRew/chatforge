@@ -1,3 +1,4 @@
+import type { StoredUpgradeFrame } from './chatDb';
 import type { ChatWorkerRequest, ChatWorkerResponse, DecryptResult } from './chatProtocol';
 
 /** Main-thread proxy for the MLS chat worker (request/response correlation by id). */
@@ -60,5 +61,10 @@ export const chatWorker = {
   memberIdentities: (conversationId: string): Promise<{ identities: string[] }> => call({ id: rid(), type: 'memberIdentities', conversationId }),
   /** Seal call signaling with a key exported from the group's current epoch (the message ratchet is untouched). */
   sealSignal: (conversationId: string, plaintext: string): Promise<{ sealed: string }> => call({ id: rid(), type: 'sealSignal', conversationId, plaintext }),
+  classical: (): Promise<{ groups: string[]; bundles: number }> => call({ id: rid(), type: 'classical' }),
+  upgrade: (conversationId: string, users: string[], create: boolean): Promise<{ frames: StoredUpgradeFrame[] }> =>
+    call({ id: rid(), type: 'upgrade', conversationId, users, create }),
+  ownFrame: (conversationId: string, ciphertext: string): Promise<{ moved: boolean; again: boolean }> =>
+    call({ id: rid(), type: 'ownFrame', conversationId, ciphertext }),
   openSignal: (conversationId: string, sealed: string): Promise<{ plaintext: string }> => call({ id: rid(), type: 'openSignal', conversationId, sealed }),
 };

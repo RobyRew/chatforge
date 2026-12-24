@@ -345,6 +345,8 @@ export const keyPackages = pgTable(
       .references(() => user.id, { onDelete: 'cascade' }),
     deviceId: text('device_id').notNull(),
     keyPackage: text('key_package').notNull(), // base64 wire-encoded public KeyPackage
+    /** Its MLS cipher suite, as the client states it (ADR-0047). 1 = the classical one, before post-quantum keys. */
+    cipherSuite: integer('cipher_suite').notNull().default(1),
     createdAt: timestamp('created_at').notNull().defaultNow(),
   },
   (t) => ({ byUser: index('key_packages_user_idx').on(t.userId) }),

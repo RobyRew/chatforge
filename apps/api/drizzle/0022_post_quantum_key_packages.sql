@@ -1,0 +1,1 @@
+ALTER TABLE "key_packages" ADD COLUMN "cipher_suite" integer DEFAULT 1 NOT NULL;

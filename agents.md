@@ -1120,6 +1120,60 @@ relay is stopped by it.
 One person can use up the month's allowance for everyone; that costs nothing, and calls fall back to direct paths.
 **Status:** Accepted.
 
+## ADR-0047 — Post-quantum encryption for messages (2026-12-24) · Accepted
+
+**Context:** `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` agrees keys with X25519 alone. Ciphertext recorded today
+could be opened by a future quantum computer ("harvest now, decrypt later"). The owner asked for chats that stay sealed
+against that. AES, SHA-2 and PBKDF2, which protect attachments, the vault and backups, are not affected at 256 bits.
+**Decision:**
+- **Suite `MLS_256_XWING_AES256GCM_SHA512_Ed25519`** (ts-mls id 83, `draft-ietf-mls-pq-ciphersuites`): X-Wing, a hybrid of
+  X25519 and ML-KEM-768, so a flaw in the younger algorithm alone opens nothing. A suite with ML-DSA signatures was not taken:
+  signatures only matter against an attacker with a quantum computer at the time, they are 3 KB each, and changing the
+  signature key would void every compared safety number.
+- **`packages/crypto` knows two suites and no others.** Existing classical groups go on in theirs; every new group, and every
+  KeyPackage published, is post-quantum. A Welcome in another suite than the KeyPackage it answers is refused.
+- **`key_packages.cipher_suite`** (migration `0022`, default 1, the classical id): older apps go on claiming classical KeyPackages and
+  never receive one they cannot parse.
+- **Existing chats move through their old group.** MLS's ReInit proposal is not in ts-mls, and a new group started by
+  a plain Welcome would have to trust the server for who is in it. Instead: an *offer* (`pq-offer`, a post-quantum
+  KeyPackage signed with the device's present signature key) goes through the classical group; a device holding every
+  other device's offer creates the group and sends its Welcome through the classical group too (`pq-group`). The first valid one in `seq` order wins, on
+  every device including its maker's. Valid means: every member is in the old group with the same signature key.
+  Offers and groups already sent are repeated after a reload, never made anew.
+- **Group ids differ** (`<conversation>/pq1`), so a Welcome for one cannot pass for the other.
+- **The old group is kept for 30 days** for messages encrypted before the move and stored after it, read only from people who are still in the new
+  group; its private KeyPackages go after the same time.
+- **Nobody is added to a classical group** any more, and it says above the messages that it is one. Stories needed nothing: no released version made classical ones.
+- **Padding**: 256 bytes, powers of two to 4 KB, multiples of 4 KB after that.
+- `MAX_CIPHERTEXT` is 512 KB and a Welcome 1 MB: with 200 members a removal takes 325 KB and a Welcome 715 KB (22 KB and 107 KB before; measured).
+- Key changes (`send` with `keys: true`) are stored without the disappearing timer: a device offline for longer than the timer would have missed one and lost the chat.
+
+**Consequences:** a DM's KeyPackage is 4 KB and its Welcome 6 KB; a short message has the size it had. The
+browser database moves to version 4, which earlier versions refuse to open. A chat with someone who never comes back
+stays classical. The draft may still change its encoding, which would need another move of the same kind.
+**Status:** Accepted.
+
+## ADR-0048 — Call media sealed by ChatForge, not only by the browser (2026-12-24) · Accepted
+
+**Context:** ADR-0041 rests call media on DTLS-SRTP. Whether that key exchange is post-quantum is the browser's choice:
+Chrome 156 offers X25519MLKEM768, Firefox turned it off for WebRTC in 158, and Safari 27.2 negotiated DTLS 1.2 with
+ECDHE (measured 2026-12-24). SRTP is AES-128 in all of them. The relay (ADR-0046) and anyone on the path can record it.
+**Decision:**
+- **Every encoded frame is sealed with AES-256-GCM** in a worker (`RTCRtpScriptTransform`) before it is packetized. The two
+  directions have a key each, from HKDF-SHA-512 over 32 random bytes of each side, salted with the call id. The bytes travel in the offer and answer,
+  sealed with the conversation's MLS exporter key, so they inherit its post-quantum key agreement.
+- **Both sides contribute**, because one offer rings several devices: two that answer at once would otherwise seal with the same key.
+- **Nonces are a counter in one worker per call**, for all tracks, never reset; a second set of keys for that worker is ignored. Relay renewals, camera
+  changes and screen sharing keep the connection, the worker and the keys.
+- **The worker derives the keys** from the secrets it is sent. Cloning a `CryptoKey` into a worker made WebKit ask for an entry in the system keychain.
+- **VP8 and Opus only**: packetizers of other video codecs parse the frame. VP8's first bytes (10 of a key frame, 3 of any other) stay readable and are
+  authenticated. Audio is padded to multiples of 160 bytes, since Opus sizes follow the speech.
+- **No fallback**: a browser without the API, or a peer whose signal has no secret, ends the attempt with a message.
+
+**Consequences:** H.264 hardware encoding is not used, so video takes more CPU. A receiver drops what does not open, so a wrong key is silence, not noise.
+Frame sizes and timing of video stay visible to the relay. Frames replayed by someone who broke SRTP would open again; SRTP's own replay protection is what stops that today.
+**Status:** Accepted.
+
 # Conventions
 - **TypeScript strict** everywhere (`noUncheckedIndexedAccess`, `noUnusedLocals`, etc.) — see
   `tsconfig.base.json`. Parsers must be defensive: never assume a regex group/array index exists.
@@ -1191,4 +1245,6 @@ against (2026-06-01):
 - [x] **ADR-0044 — stories** — one story conversation per person (24 h, owner-only posting, no pushes), audience from story settings with a server connection check, viewers kept apart (summaries, peers, receipts), views from read receipts, replies to the DM. Migration `0019`.
 - [x] **ADR-0045 — linked devices** — a device per browser with its own MLS leaves, approval by code from an existing device, every device added in one commit, sender device on messages, removal revokes and removes leaves, safety numbers over all devices. Migration `0020`.
 - [x] **ADR-0046 — call relay with a cap** — Cloudflare Realtime TURN behind `GET /api/chat/ice`, ten-minute credentials that a relayed call renews, 990 GB over the last 31 days enforced by `calls/relay.ts` (no credentials from 765 GB read, unreadable usage counts at the worst rate).
+- [x] **ADR-0047 — post-quantum messages** — X-Wing (X25519 + ML-KEM-768) + AES-256 MLS suite for every new group, KeyPackages stored by suite, existing chats moved through their old group (offers, first group in `seq` order, same members and signature keys), padding, banner while a chat is classical. Migration `0022`.
+- [x] **ADR-0048 — sealed call media** — AES-256-GCM per frame in `worker/media.worker.ts`, a secret from each side in the sealed signals, VP8/Opus, no fallback.
 - [ ] Roadmap next: group calls (needs an SFU decision; it shares the relay's allowance, ADR-0046); server-enforced commit ordering, device-at-rest sealing of chat group state, Argon2id vault KDF, api-client codegen.

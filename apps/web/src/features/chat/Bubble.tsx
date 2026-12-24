@@ -208,7 +208,7 @@ export function ServiceRow({ m, actor, onJump, nameOf }: { m: UiMessage; actor: 
   return (
     <div className="cf-service" id={id}>
       <span>
-        <Icon name={n.kind === 'timer' ? 'timer' : 'users'} size={13} />
+        <Icon name={n.kind === 'timer' ? 'timer' : n.kind === 'pq' ? 'shield' : 'users'} size={13} />
         {noticeText(n, actor, nameOf)}
       </span>
     </div>

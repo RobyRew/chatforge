@@ -17,7 +17,8 @@ See [`agents.md`](./agents.md) for the architecture decision log — the source 
   inbox for multi-chat exports; edit, preview and convert on the device) plus **Save to Vault**; chat, settings, admin.
   Built on the house design system (`@robyrew/ui` via `@robyrew/web-config`) in chat-converter's app-frame layout,
   with Auto / Light / Dark themes (ADR-0033).
-- **End-to-end encrypted chat** (MLS, RFC 9420; the server stores ciphertext only):
+- **End-to-end encrypted chat** (MLS, RFC 9420, with post-quantum key agreement: X25519 + ML-KEM-768; the server stores
+  ciphertext only):
   - DMs, groups with owner/admins, channels, invite links (with optional approval), Saved messages.
   - Replies, reactions with any emoji, edits with history, delete for everyone, forwarding, pins, stars, @mentions,
     formatting (bold, italic, strike, code, spoilers, quotes, links), drafts, local search per chat and across chats.
@@ -29,8 +30,8 @@ See [`agents.md`](./agents.md) for the architecture decision log — the source 
   - Slow mode in groups, send without sound, send later, stickers (your own, kept on the device), reply threads.
   - Stories that last a day, for an audience you choose, with views and private replies.
   - Several devices per account: each browser has its own keys and is linked with a code from one you already use.
-  - 1:1 voice and video calls with screen sharing (WebRTC; signaling sealed with an MLS-exported key), with an
-    optional Cloudflare relay under a monthly traffic cap.
+  - 1:1 voice and video calls with screen sharing (WebRTC; signaling sealed with an MLS-exported key, every media frame
+    sealed again with AES-256-GCM), with an optional Cloudflare relay under a monthly traffic cap.
   - Web Push with no content, an installable PWA, encrypted chat backups to move browsers, export of a live chat
     to WhatsApp / Telegram / HTML / Markdown / UniversalChat or the Vault, safety-number verification.
 - **Crypto** (`@chatforge/crypto`): zero-knowledge `seal`/`open` (Argon2id + XChaCha20-Poly1305), BIP39 recovery,

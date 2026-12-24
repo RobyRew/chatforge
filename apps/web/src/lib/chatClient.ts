@@ -1,4 +1,4 @@
-import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type DeviceDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
+import { DEFAULT_PRIVACY, DEFAULT_STORY_SETTINGS, MLS_SUITE, STORY_TTL_SECONDS, type ChatFolder, type ChatMessageDTO, type DeviceDTO, type StorySettings, type ClientFrame, type ConversationPeer, type ConversationSummary, type PresenceState, type PrivacySettings, type ReportEvidence, type ReportReason, type ServerFrame } from '@chatforge/types';
 import { ApiError, api, getDeviceToken, setDeviceToken, type GroupPermissions } from './api';
 import { attachmentUrl, encryptAndUpload, forgetAttachmentUrl, reuploadAttachment, type AttachmentExtras, type AttachmentRef } from './attachments';
 import {
@@ -121,6 +121,8 @@ export interface ChatState {
   device: { id: string; approved: boolean; code?: string; codeExpiresAt?: number } | null;
   /** Bumped when my device list changes, so Settings refetches it. */
   devicesVersion: number;
+  /** Conversations whose encryption is still the one from before post-quantum keys (ADR-0047), until everyone moved. */
+  classical: string[];
   /** Chat is running in another tab of this browser for this account; this tab stays idle until "Use here". */
   otherTab: boolean;
 }
@@ -218,6 +220,12 @@ export function ttlLabel(seconds: number): string {
 }
 
 const KEY_PACKAGE_TARGET = 5;
+/** The MLS suite KeyPackages had before post-quantum ones (ADR-0047). */
+const CLASSICAL_SUITE = 1;
+/** How long (up to twice as long) a device leaves it to another to make the new group once every offer is in. */
+const UPGRADE_WAIT_MS = 10_000;
+const noKeys = (who: string): string =>
+  `${who} hasn't opened Chat since post-quantum encryption was added, so there are no keys to encrypt to yet. Ask them to open the Chat page once, then try again.`;
 /** Messages per history request when catching up (the API allows up to 200). */
 const PAGE = 100;
 /** No `delivered` for the frame on the wire by then: look for it on the server, then send it again. */
@@ -340,6 +348,8 @@ class ChatClient {
   private lastStamp = 0;
   /** Where opened call signals go (lib/calls.ts registers itself). */
   private signalHandler: ((conversationId: string, from: string, plaintext: string) => void) | null = null;
+  /** Conversations where this device will make the post-quantum group if nobody else did meanwhile. */
+  private upgradeTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Join requests this client is adding right now (`conversation:user`), so a refresh does not add them twice. */
   private joining = new Set<string>();
   /** Delivery receipts waiting to go out, per conversation (the highest seq), sent together shortly after. */
@@ -372,6 +382,7 @@ class ChatClient {
     storySettings: { ...DEFAULT_STORY_SETTINGS },
     device: null,
     devicesVersion: 0,
+    classical: [],
     otherTab: false,
   };
   /** Held while this tab is the one running chat for the account (navigator.locks). */
@@ -440,7 +451,7 @@ class ChatClient {
       // withdrawal failed, or when the shared pre-ADR-0034 database went with another account's bundles.
       // With none here at all, withdraw them and publish a fresh set.
       if (serverCount > 0 && (await chatWorker.bundleCount()).count === 0) {
-        await api.chat.withdrawKeyPackages();
+        await api.chat.withdrawKeyPackages(MLS_SUITE);
         serverCount = 0;
       }
       const need = Math.max(0, KEY_PACKAGE_TARGET - serverCount);
@@ -452,6 +463,8 @@ class ChatClient {
       if (!device.approved) await this.waitForApproval();
       await this.processWelcomes();
       await this.refreshConversations();
+      // Nobody can claim a classical KeyPackage of mine from now on; a Welcome already made with one still opens.
+      if ((await this.findClassical()).bundles) await api.chat.withdrawKeyPackages(CLASSICAL_SUITE);
       const [privacy, blocked] = await Promise.all([api.chat.getPrivacy().catch(() => null), api.chat.listBlocked().catch(() => null)]);
       if (privacy) this.emit({ privacy });
       if (blocked) this.emit({ blocked: blocked.map((b) => b.id) });
@@ -479,6 +492,7 @@ class ChatClient {
       this.installAway();
       await this.syncAll();
       this.emit({ ready: true });
+      for (const id of this.state.classical) void this.serial(id, () => this.upgrade(id, true));
       void this.syncMyDevices().catch(() => undefined);
     } catch (e) {
       this.emit({ ready: true, error: e instanceof Error ? e.message : String(e) });
@@ -565,6 +579,7 @@ class ChatClient {
   async addRequested(conversationId: string, userId: string): Promise<void> {
     const key = `${conversationId}:${userId}`;
     if (this.joining.has(key)) return;
+    this.assertUpgraded(conversationId);
     this.joining.add(key);
     try {
       await api.chat.addRequested(conversationId, userId);
@@ -609,12 +624,73 @@ class ChatClient {
         // A Welcome for a group I am still in is never useful: drop it. One that does not match the roster stays pending
         // (a group can briefly hold the leaves of someone who left); the server caps how many can pile up.
         if (joined || reason === 'exists') await api.chat.ackWelcome(w.id);
+        if (joined && (await this.findClassical()).groups.includes(w.conversationId)) void this.serial(w.conversationId, () => this.upgrade(w.conversationId, true));
         // eslint-disable-next-line no-console
         if (reason === 'mismatch') console.warn('chat: refused a Welcome that does not match its conversation', w.conversationId);
       } catch {
         // leave the welcome pending for a later retry
       }
     }
+  }
+
+  // ── from the classical encryption to the post-quantum one (ADR-0047; the worker describes the steps) ──
+
+  private async findClassical(): Promise<{ groups: string[]; bundles: number }> {
+    const found = await chatWorker.classical();
+    this.emit({ classical: found.groups });
+    return found;
+  }
+
+  /**
+   * Send what this device has to send for a conversation's move: its offer or, with `create`, the new group once everyone's
+   * offer is here. Not for a request I have not answered (sending would accept it) or someone I blocked. Stories are left
+   * out: they came after the last release with classical groups.
+   */
+  private async upgrade(conversationId: string, create: boolean): Promise<void> {
+    const conv = this.convById(conversationId);
+    if (this.stopped || !this.me || !conv || conv.kind === 'story' || !this.state.classical.includes(conversationId)) return;
+    if (conv.settings?.accepted === false || (conv.kind === 'dm' && conv.peers.some((p) => this.state.blocked.includes(p.id)))) return;
+    const { frames } = await chatWorker.upgrade(conversationId, [this.me.id, ...conv.peers.map((p) => p.id)], create);
+    for (const f of frames) {
+      if (this.outbox.some((e) => e.clientId === f.clientId)) continue;
+      await this.enqueue({ clientId: f.clientId, conversationId, ciphertext: f.ciphertext, kind: 'commit', createdAt: Date.now(), attempts: 0 });
+    }
+  }
+
+  /**
+   * Someone else's offer came in. Whoever sent the last one makes the new group when it is stored; if they do not (they
+   * closed the page), this device does a little later. Two groups made at once are settled by their order.
+   */
+  private upgradeLater(conversationId: string): void {
+    if (this.upgradeTimers.has(conversationId)) return;
+    const timer = setTimeout(
+      () => {
+        this.upgradeTimers.delete(conversationId);
+        void this.serial(conversationId, () => this.upgrade(conversationId, true));
+      },
+      UPGRADE_WAIT_MS * (1 + Math.random()),
+    );
+    this.upgradeTimers.set(conversationId, timer);
+  }
+
+  /** A frame of mine, reached in the conversation's order: it may be a step of the move. */
+  private async ownFrame(conversationId: string, ciphertext: string, seq: number): Promise<void> {
+    if (!this.me || !this.state.classical.includes(conversationId)) return;
+    const { moved, again } = await chatWorker.ownFrame(conversationId, ciphertext);
+    if (moved) await this.upgraded(conversationId, seq, this.me.id);
+    else if (again) await this.upgrade(conversationId, true);
+  }
+
+  private async upgraded(conversationId: string, seq: number, by: string): Promise<void> {
+    this.emit({ classical: this.state.classical.filter((id) => id !== conversationId) });
+    await this.addNotice(conversationId, seq, by, Date.now(), { kind: 'pq' });
+    void this.syncMyDevices().catch(() => undefined); // devices linked meanwhile were waiting for this
+  }
+
+  /** Nobody can be added to a classical group: KeyPackages are post-quantum only. */
+  private assertUpgraded(conversationId: string): void {
+    if (!this.state.classical.includes(conversationId)) return;
+    throw new Error('This chat is still moving to the new encryption. Everyone in it has to open ChatForge once; then you can add people.');
   }
 
   /** Whether the authenticated MLS sender (`<user id>[/<device id>]`) is who the server says sent the message. */
@@ -776,6 +852,7 @@ class ChatClient {
     if (m.senderId === this.me?.id && (!m.senderDevice || m.senderDevice === this.state.device?.id)) {
       // My own send. Still in the outbox means its `delivered` never arrived (the socket dropped first):
       // this copy on the server is the confirmation, so settle it instead of sending it again.
+      if (m.ciphertext) await this.ownFrame(conversationId, m.ciphertext, m.seq);
       const entry = m.ciphertext ? this.outbox.find((e) => e.conversationId === conversationId && e.ciphertext === m.ciphertext) : undefined;
       if (entry) await this.settle(entry, m.seq, m.expiresAt);
       if (!holding) await setCursor(conversationId, m.seq);
@@ -788,6 +865,13 @@ class ChatClient {
     }
     try {
       const res = await chatWorker.decrypt(conversationId, m.ciphertext);
+      if (res.kind === 'upgrade') {
+        if (res.moved) await this.upgraded(conversationId, m.seq, m.senderId);
+        else this.upgradeLater(conversationId);
+        await setCursor(conversationId, m.seq);
+        this.queueRecv(conversationId, m.seq);
+        return 'decrypted';
+      }
       // The server labels who sent each message; MLS authenticates it. A message whose label does not match its
       // authenticated sender is dropped (a server relabelling one member's message as another's).
       if (res.senderIdentity && !this.senderMatches(m, res.senderIdentity)) {
@@ -994,6 +1078,7 @@ class ChatClient {
    * just created) — the joiners get the state from the Welcome. Resolves to how many devices were added.
    */
   private async mlsAddDevices(conversationId: string, targets: Array<{ userId: string; deviceIds?: string[] }>, opts: { commit: boolean }): Promise<number> {
+    this.assertUpgraded(conversationId);
     const claims: Array<{ userId: string; deviceId: string | null; keyPackage: string }> = [];
     for (const t of targets) {
       try {
@@ -1003,7 +1088,7 @@ class ChatClient {
         // My own other devices may have no keys yet; they are added when they do. Anyone else must have some.
         if (t.userId === this.me?.id) continue;
         if (e instanceof ApiError && e.status === 409) {
-          throw new Error(`That person hasn't opened Chat yet (no encryption keys published). Ask them to open the Chat page once, then try again.`);
+          throw new Error(noKeys('That person'));
         }
         throw e;
       }
@@ -1048,6 +1133,7 @@ class ChatClient {
 
   /** Add someone to an existing group (owner or admin — the server enforces it). */
   async addGroupMember(conversationId: string, handle: string): Promise<void> {
+    this.assertUpgraded(conversationId);
     const { userId } = await api.chat.addMember(conversationId, handle);
     await this.mlsAddMember(conversationId, userId);
     await this.groupEvent(conversationId, 'add', userId);
@@ -1192,7 +1278,7 @@ class ChatClient {
     for (const c of this.allConversations()) {
       if (!(await chatWorker.hasGroup(c.id).catch(() => ({ has: false }))).has) continue;
       const ids = new Set((await chatWorker.memberIdentities(c.id)).identities);
-      const missing = approved.filter((d) => d.id !== current.id && !ids.has(`${me.id}/${d.id}`) && !(d.legacy && ids.has(me.id)));
+      const missing = this.state.classical.includes(c.id) ? [] : approved.filter((d) => d.id !== current.id && !ids.has(`${me.id}/${d.id}`) && !(d.legacy && ids.has(me.id)));
       // Removals are committed by one device only, my oldest approved one, or every online device of mine would commit
       // the same removal at the same epoch and split the group. (A removed device can no longer connect or fetch
       // anything meanwhile.)
@@ -1475,6 +1561,21 @@ class ChatClient {
    * commit; if that does not happen in time, the commit stays queued and this throws.
    */
   async removeGroupMember(conversationId: string, userId: string): Promise<void> {
+    const classical = this.state.classical.includes(conversationId);
+    await this.revoke(conversationId, userId);
+    if (classical) {
+      // The group may have moved to post-quantum encryption just before that commit, with them still in it.
+      await this.serial(conversationId, () => this.catchUp(conversationId));
+      if (this.state.classical.includes(conversationId)) this.upgradeLater(conversationId); // theirs may be the offer that was missing
+      else await this.revoke(conversationId, userId);
+    }
+    await api.chat.removeMember(conversationId, userId);
+    await this.refreshConversations();
+    await this.groupEvent(conversationId, 'remove', userId);
+  }
+
+  /** The MLS commit that takes a person's devices out; resolves once the server stored it. */
+  private async revoke(conversationId: string, userId: string): Promise<void> {
     const { commit } = await chatWorker.removeMember(conversationId, userId).catch(() => ({ commit: null }));
     if (!commit && this.outbox.some((e) => e.conversationId === conversationId && e.kind === 'commit')) {
       // No new commit (they are already out of the MLS group) while an earlier one is still queued, most
@@ -1495,9 +1596,6 @@ class ChatClient {
         clearTimeout(timer);
       }
     }
-    await api.chat.removeMember(conversationId, userId);
-    await this.refreshConversations();
-    await this.groupEvent(conversationId, 'remove', userId);
   }
 
   /** Leave a group (anyone but the owner). The goodbye notice goes out first, while I can still send. */
@@ -1529,7 +1627,7 @@ class ChatClient {
       peer = await api.chat.claimDevices(target);
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
-        throw new Error(`${label} hasn't opened Chat yet (no encryption keys published). Ask them to open the Chat page once, then try again.`);
+        throw new Error(noKeys(label));
       }
       throw e;
     }
@@ -2063,6 +2161,7 @@ class ChatClient {
   async acceptRequest(conversationId: string): Promise<void> {
     await api.chat.updateSettings(conversationId, { accepted: true });
     await this.refreshConversations();
+    void this.serial(conversationId, () => this.upgrade(conversationId, true));
     // The reads and deliveries made while it was a request were kept quiet; share them now.
     const last = (this.state.messages[conversationId] ?? []).reduce((n, m) => Math.max(n, !m.mine && m.seq ? m.seq : 0), 0);
     if (last) {
@@ -2086,6 +2185,11 @@ class ChatClient {
   async unblock(userId: string): Promise<void> {
     await api.chat.unblock(userId);
     this.emit({ blocked: this.state.blocked.filter((x) => x !== userId) });
+    // What they sent meanwhile comes in now, and with it any step of the move to post-quantum encryption.
+    for (const c of this.state.conversations) {
+      if (c.kind !== 'dm' || !this.state.classical.includes(c.id) || !c.peers.some((p) => p.id === userId)) continue;
+      void this.serial(c.id, () => this.catchUp(c.id).then(() => this.upgrade(c.id, true)));
+    }
   }
 
   async setPrivacy(patch: Partial<PrivacySettings>): Promise<void> {
@@ -2194,6 +2298,7 @@ class ChatClient {
       ...(entry.blobIds?.length ? { blobIds: entry.blobIds } : {}),
       // Everything but a message is a control frame, which members may send even in announcement mode.
       ...(entry.kind !== 'message' ? { control: true } : {}),
+      ...(entry.kind === 'commit' ? { keys: true } : {}),
       ...(entry.silent ? { silent: true } : {}),
     };
     ws.send(JSON.stringify(frame));
@@ -2300,10 +2405,15 @@ class ChatClient {
 
   private async onDelivered(conversationId: string, clientId: string, seq: number, expiresAt?: number): Promise<void> {
     const entry = this.outbox.find((e) => e.clientId === clientId);
+    const cursor = (await getCursor(conversationId)) ?? 0;
+    if (entry?.kind === 'commit' && this.state.classical.includes(conversationId)) {
+      // A step of the move to post-quantum encryption counts in its place among everyone's: read what came before it first.
+      if (seq > cursor + 1) return this.catchUp(conversationId);
+      await this.ownFrame(conversationId, entry.ciphertext, seq);
+    }
     if (entry) await this.settle(entry, seq, expiresAt);
     // Keep the cursor contiguous through my own messages, so the next message from a peer arrives in order
     // (seq = cursor + 1) and needs no catch-up fetch.
-    const cursor = (await getCursor(conversationId)) ?? 0;
     if (seq === cursor + 1) await setCursor(conversationId, seq);
   }
 

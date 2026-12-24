@@ -78,7 +78,7 @@ export class MemoryChatRepo implements ChatRepo {
   private msgs = new Map<string, ChatMessageDTO[]>(); // conv -> messages
   private seq = new Map<string, number>(); // conv -> last seq
   private seen = new Map<string, number>(); // user -> lastSeen ms
-  private kps = new Map<string, Array<{ deviceId: string; kp: string }>>(); // userId -> FIFO queue
+  private kps = new Map<string, Array<{ deviceId: string; kp: string; suite: number }>>(); // userId -> FIFO queue
   private welcomes: Array<WelcomeDTO & { recipientId: string; recipientDeviceId: string | null }> = [];
   private devices = new Map<
     string,
@@ -298,23 +298,25 @@ export class MemoryChatRepo implements ChatRepo {
     return this.seen.get(userId) ?? null;
   }
 
-  async publishKeyPackages(userId: string, deviceId: string, packages: string[]): Promise<void> {
+  async publishKeyPackages(userId: string, deviceId: string, packages: string[], suite = 1): Promise<void> {
     const arr = this.kps.get(userId) ?? [];
-    arr.push(...packages.map((kp) => ({ deviceId, kp })));
+    arr.push(...packages.map((kp) => ({ deviceId, kp, suite })));
     this.kps.set(userId, arr);
   }
 
-  async claimKeyPackage(userId: string): Promise<string | null> {
-    return this.kps.get(userId)?.shift()?.kp ?? null;
-  }
-
-  async countKeyPackages(userId: string, deviceId?: string): Promise<number> {
-    return (this.kps.get(userId) ?? []).filter((k) => !deviceId || k.deviceId === deviceId).length;
-  }
-
-  async withdrawKeyPackages(userId: string, deviceId?: string): Promise<number> {
+  async claimKeyPackage(userId: string, suite = 1): Promise<string | null> {
     const arr = this.kps.get(userId) ?? [];
-    const keep = arr.filter((k) => deviceId && k.deviceId !== deviceId);
+    const i = arr.findIndex((k) => k.suite === suite);
+    return i === -1 ? null : arr.splice(i, 1)[0]!.kp;
+  }
+
+  async countKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number> {
+    return (this.kps.get(userId) ?? []).filter((k) => (!deviceId || k.deviceId === deviceId) && (!suite || k.suite === suite)).length;
+  }
+
+  async withdrawKeyPackages(userId: string, deviceId?: string, suite?: number): Promise<number> {
+    const arr = this.kps.get(userId) ?? [];
+    const keep = arr.filter((k) => (deviceId && k.deviceId !== deviceId) || (suite && k.suite !== suite));
     this.kps.set(userId, keep);
     return arr.length - keep.length;
   }
@@ -414,13 +416,13 @@ export class MemoryChatRepo implements ChatRepo {
       .map((d) => d.id);
   }
 
-  async claimDeviceKeyPackages(userId: string, deviceIds?: string[]): Promise<Array<{ deviceId: string; keyPackage: string }>> {
+  async claimDeviceKeyPackages(userId: string, deviceIds?: string[], suite = 1): Promise<Array<{ deviceId: string; keyPackage: string }>> {
     const approved = await this.approvedDeviceIds(userId);
     const targets = deviceIds ? approved.filter((d) => deviceIds.includes(d)) : approved;
     const arr = this.kps.get(userId) ?? [];
     const out: Array<{ deviceId: string; keyPackage: string }> = [];
     for (const deviceId of targets) {
-      const i = arr.findIndex((k) => k.deviceId === deviceId);
+      const i = arr.findIndex((k) => k.deviceId === deviceId && k.suite === suite);
       if (i === -1) continue;
       out.push({ deviceId, keyPackage: arr.splice(i, 1)[0]!.kp });
     }

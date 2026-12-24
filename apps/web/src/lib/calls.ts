@@ -6,6 +6,9 @@
  * secret, in the worker; see chatClient.sendSignal). The server relays the sealed signals and never stores them, so
  * it cannot swap a fingerprint to sit in the middle.
  *
+ * Under DTLS-SRTP every frame carries ChatForge's own encryption (mediaCrypto.ts, ADR-0048), with keys made from a secret
+ * of each side that travels in the same sealed signals. A call is refused rather than made without it.
+ *
  * ICE servers come from the server's configuration only (`/api/chat/ice`). With none configured, calls connect where a
  * direct path exists (the same network, or open NATs); a TURN server is needed for the rest. A call that runs through one
  * renews its credential on the way (`renewRelay`).
@@ -14,6 +17,7 @@ import type { IceConfig } from '@chatforge/types';
 import { api } from './api';
 import { chatClient } from './chatClient';
 import type { CallStatus } from './chatDb';
+import { newMediaSecret, type MediaKeyInput, type MediaKind, type MediaTransformOptions } from './mediaCrypto';
 import { notify } from './notifications';
 
 export type CallPhase = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'active';
@@ -43,9 +47,10 @@ export interface CallState {
 }
 
 type Signal =
+  /** `key` (base64), in the offer and answer that start a call: that side's half of the media secret. */
   /** `re`: a change to a running call. `renew`: it moves to new relay credentials, so the other side takes one too. */
-  | { k: 'offer'; id: string; sdp: string; video: boolean; re?: boolean; renew?: boolean }
-  | { k: 'answer'; id: string; sdp: string; re?: boolean }
+  | { k: 'offer'; id: string; sdp: string; video: boolean; re?: boolean; renew?: boolean; key?: string }
+  | { k: 'answer'; id: string; sdp: string; re?: boolean; key?: string }
   | { k: 'ice'; id: string; c: RTCIceCandidateInit }
   | { k: 'ringing'; id: string }
   | { k: 'decline'; id: string }
@@ -61,11 +66,29 @@ const CONNECT_MS = 30_000;
 const NO_PATH = 'The call could not connect between these two networks.';
 /** A connection that drops is given this long to come back before the call ends. */
 const RECONNECT_MS = 12_000;
+const OLD_APP = 'They have an older ChatForge open, which does not encrypt calls the way this one does. Once they reload it, call again.';
 const FAKE_MEDIA_KEY = 'chatforge:fakeMedia';
 
 /** Asked for at every call, since a relay credential lives for minutes. Without an answer the call still tries the direct path. */
 function iceConfig(): Promise<IceConfig> {
   return api.chat.ice().catch(() => ({ iceServers: [] }));
+}
+
+const toB64 = (u: Uint8Array): string => btoa(String.fromCharCode(...u));
+/** The other side's half of the media secret, or null when its app sent none. */
+function theirSecret(key: unknown): Uint8Array | null {
+  try {
+    const u = Uint8Array.from(atob(String(key)), (c) => c.charCodeAt(0));
+    return u.length === 32 ? u : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The codecs whose frames can be sealed: VP8, which every browser has, and Opus. The others look inside a frame to send it. */
+function sealable(kind: MediaKind): RTCRtpCodec[] {
+  const want = kind === 'audio' ? ['audio/opus'] : ['video/vp8', 'video/rtx', 'video/red', 'video/ulpfec'];
+  return (RTCRtpReceiver.getCapabilities(kind)?.codecs ?? []).filter((c) => want.includes(c.mimeType.toLowerCase()));
 }
 
 /** How often a call checks whether its relay credential is due, and how long an unanswered renewal waits for its next try. */
@@ -201,6 +224,10 @@ class CallManager {
   /** When this side's relay credential is due for renewal, and the interval between renewals: half a credential's life. */
   private renewAt = Infinity;
   private renewEvery = Infinity;
+  /** Seals and opens this call's frames; made with the connection, never replaced during a call (it counts nonces). */
+  private cipher: Worker | null = null;
+  private secret: Uint8Array | null = null;
+  private peerSecret: Uint8Array | null = null;
   /** True while a renewal is under way: addresses belonging to the new round wait until its description is in place. */
   private renewing = false;
 
@@ -243,9 +270,12 @@ class CallManager {
       for (const t of local.getTracks()) pc.addTrack(t, local);
       // An audio call still offers to receive video, so either side can turn a camera on later.
       if (!video) pc.addTransceiver('video', { direction: 'recvonly' });
+      this.sealTracks(pc);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      const offerSignal: Signal = { k: 'offer', id: callId, sdp: offer.sdp ?? '', video };
+      const secret = newMediaSecret();
+      this.secret = secret;
+      const offerSignal: Signal = { k: 'offer', id: callId, sdp: offer.sdp ?? '', video, key: toB64(secret) };
       this.send(offerSignal);
       this.ringer.start('ringback');
       this.ringTimer = setTimeout(() => this.finish('missed', true), RING_MS);
@@ -276,10 +306,13 @@ class CallManager {
       await pc.setRemoteDescription({ type: 'offer', sdp: this.pendingOffer });
       this.pendingOffer = null;
       for (const t of local.getTracks()) pc.addTrack(t, local);
+      this.sealTracks(pc);
+      const secret = newMediaSecret();
+      this.cipher?.postMessage([callId, this.peerSecret!, secret, false] satisfies MediaKeyInput);
       await this.flushIce();
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      this.send({ k: 'answer', id: callId, sdp: answer.sdp ?? '' });
+      this.send({ k: 'answer', id: callId, sdp: answer.sdp ?? '', key: toB64(secret) });
     } catch (e) {
       this.send({ k: 'hangup', id: callId });
       this.finish('failed', false, e instanceof Error ? e.message : String(e));
@@ -379,6 +412,7 @@ class CallManager {
     } else {
       pc.addTrack(track, this.state.local ?? new MediaStream([track]));
     }
+    this.sealTracks(pc);
     await this.renegotiate();
   }
 
@@ -427,8 +461,21 @@ class CallManager {
     this.ringTimer = setTimeout(() => this.finish('failed', this.state.caller === true, NO_PATH), CONNECT_MS);
   }
 
+  /** Put every track, both ways, through the call's own encryption. Runs before each description this side makes. */
+  private sealTracks(pc: RTCPeerConnection): void {
+    const through = (op: MediaTransformOptions['op'], kind: MediaKind) => new RTCRtpScriptTransform(this.cipher!, { op, kind } satisfies MediaTransformOptions);
+    for (const t of pc.getTransceivers()) {
+      const kind = t.receiver.track.kind as MediaKind;
+      t.sender.transform ??= through('seal', kind);
+      t.receiver.transform ??= through('open', kind);
+      t.setCodecPreferences(sealable(kind));
+    }
+  }
+
   private async makePc(): Promise<RTCPeerConnection> {
+    if (!('RTCRtpScriptTransform' in globalThis)) throw new Error("This browser cannot add ChatForge's encryption to a call. Update it, then call again.");
     const ice = await iceConfig();
+    this.cipher = new Worker(new URL('../worker/media.worker.ts', import.meta.url), { type: 'module' });
     const pc = new RTCPeerConnection({ iceServers: ice.iceServers });
     this.pc = pc;
     this.dueAfter(ice);
@@ -439,6 +486,7 @@ class CallManager {
       if (e.candidate && this.state.callId) this.send({ k: 'ice', id: this.state.callId, c: e.candidate.toJSON() });
     };
     pc.ontrack = (e) => {
+      this.sealTracks(pc);
       const stream = this.state.remote ?? new MediaStream();
       if (!stream.getTracks().includes(e.track)) stream.addTrack(e.track);
       const updateVideo = (): void => this.set({ remoteVideo: stream.getVideoTracks().some((t) => !t.muted && t.readyState === 'live'), remote: stream });
@@ -495,6 +543,7 @@ class CallManager {
             if (!this.pc) return;
           }
           await this.pc.setRemoteDescription({ type: 'offer', sdp: s.sdp }).finally(() => (this.renewing = false));
+          this.sealTracks(this.pc);
           await this.flushIce();
           const answer = await this.pc.createAnswer();
           await this.pc.setLocalDescription(answer);
@@ -503,6 +552,12 @@ class CallManager {
         }
         if (st.phase !== 'idle') {
           if (!same) void chatClient.sendSignal(conversationId, from, JSON.stringify({ k: 'busy', id: s.id } satisfies Signal));
+          return;
+        }
+        this.peerSecret = theirSecret(s.key);
+        if (!this.peerSecret) {
+          void chatClient.sendSignal(conversationId, from, JSON.stringify({ k: 'decline', id: s.id } satisfies Signal));
+          this.set({ error: OLD_APP });
           return;
         }
         this.pendingOffer = s.sdp;
@@ -516,6 +571,15 @@ class CallManager {
       }
       case 'answer':
         if (!same || !this.pc) return;
+        if (!s.re) {
+          const theirs = theirSecret(s.key);
+          if (!theirs) {
+            this.send({ k: 'hangup', id: s.id });
+            this.finish('failed', true, OLD_APP);
+            return;
+          }
+          this.cipher?.postMessage([s.id, this.secret!, theirs, true] satisfies MediaKeyInput);
+        }
         await this.pc.setRemoteDescription({ type: 'answer', sdp: s.sdp });
         if (s.re) {
           this.renegotiating = false;
@@ -578,6 +642,10 @@ class CallManager {
     this.camera = null;
     this.pc?.close();
     this.pc = null;
+    this.cipher?.terminate();
+    this.cipher = null;
+    this.secret = null;
+    this.peerSecret = null;
     this.pendingOffer = null;
     this.queuedIce = [];
     this.renegotiating = false;
